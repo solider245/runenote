@@ -1810,6 +1810,16 @@ fn git_l4_init_template_debounce_history_and_missing_identity() {
     assert!(vault.join(".git").exists());
     assert!(rt.state.git.auto_commit);
     assert!(rt.state.git.last_commit.is_none(), "no commit yet");
+    // Keep this test independent of the host/CI git identity: configure the temp repo locally.
+    for (key, val) in [("user.name", "RuneNote Test"), ("user.email", "test@example.com")] {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&vault)
+            .args(["config", key, val])
+            .status()
+            .unwrap()
+            .success());
+    }
 
     // #66 + #69: the template and the 0.5s debounce are both honoured.
     rt.update(|s, _| {
