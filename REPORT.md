@@ -21,7 +21,7 @@ RuneNote v0.1 已按 `BRIEF.md` 完成 M1–M6：可编译、93 个测试全绿�
 ## 怎么跑（命令）
 
 ```bash
-cd ~/AlmaProjects/runenote
+cd ~/runenote
 
 # 1) 编译检查 + 全部测试（93 passed）
 cargo check --bin runenote
