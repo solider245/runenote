@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.0 (in progress)
+
+- **Sync hub (`runenote serve`)**: the same binary now ships a windowless sync hub —
+  `runenote serve --bind 127.0.0.1:8787 --data <dir> --token <token>` (token also via
+  `RUNENOTE_HUB_TOKEN`). Authoritative `seq` change log in `<data>/.runenote/state.json`,
+  per-seq history snapshots in `<data>/.runenote/history/<seq>/`, Bearer-token auth on
+  `/api/*` + `/events` (`/health` stays open), and a `GET /events?since=<seq>` SSE stream.
+  Settings → 同步 gained **Hub URL / Hub Token / 传播删除**: a non-empty `sync.hub_url`
+  switches sync to Hub mode (delta pull by `seq`, sha-based push, `*.conflict-*` copies,
+  deletions conservative unless `sync.hub_delete` is on) while the S3 path is unchanged.
+  Protocol and client rules: `docs/serve-hub.md`.
+
 ## v0.1.2 — 2026-12-18
 
 Pre-publish demo polish:

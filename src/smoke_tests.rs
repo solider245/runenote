@@ -82,6 +82,7 @@ fn real_s3_smoke() {
         prefix: std::env::var("RUNENOTE_SMOKE_S3_PREFIX").unwrap_or_else(|_| "smoke/".into()),
         access_key: env_required("RUNENOTE_SMOKE_S3_ACCESS_KEY"),
         secret_key: env_required("RUNENOTE_SMOKE_S3_SECRET_KEY"),
+        ..crate::state::SyncConfig::default()
     };
     let client = crate::sync::S3Client::from_config(&cfg);
 

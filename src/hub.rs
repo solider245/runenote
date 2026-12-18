@@ -1,0 +1,1640 @@
+//! `runenote serve` — a minimal sync hub (VPS-friendly single-token HTTP + SSE server) and the
+//! matching client side that syncs a local vault against it.
+//!
+//! Server (`runenote serve --bind 127.0.0.1:8787 --data <dir> --token <token>`):
+//!   * `GET /health`               — open, returns `{ok, seq, version}`
+//!   * `GET /api/notes?since=<seq>` — `{seq, changes:[{seq, path, deleted, mtime, content?}]}`
+//!   * `GET /api/note?path=<rel>`  — raw Markdown body (`text/markdown`)
+//!   * `PUT /api/note?path=<rel>`  — raw body → atomic write, `seq+1`, history snapshot
+//!   * `DELETE /api/note?path=`    — tombstone, `seq+1` (idempotent when already gone)
+//!   * `GET /events?since=<seq>`   — SSE (`text/event-stream`), one `change` event per change
+//! Everything under `/api/*` and `/events` requires `Authorization: Bearer <token>`.
+//!
+//! Storage layout under the data directory: plain `.md` files at `<data>/<rel>`,
+//! authoritative state at `<data>/.runenote/state.json` (seq + per-file metadata/tombstones),
+//! rollback snapshots at `<data>/.runenote/history/<seq>/<rel>` (plus `event.json`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::state::SyncConfig;
+use crate::sync::{self, SyncFile, SyncManifest, SyncReport};
+use crate::vault;
+
+pub const DEFAULT_BIND: &str = "127.0.0.1:8787";
+/// Env fallback for `--token` and for the client's `sync.hub_token`.
+pub const TOKEN_ENV: &str = "RUNENOTE_HUB_TOKEN";
+/// Env fallback for the data directory.
+pub const DATA_ENV: &str = "RUNENOTE_HUB_DATA";
+
+const META_DIR: &str = ".runenote";
+const STATE_FILE: &str = "state.json";
+const HISTORY_DIR: &str = "history";
+/// Only the newest `HISTORY_KEEP` history directories are retained.
+const HISTORY_KEEP: u64 = 200;
+const MAX_BODY: usize = 8 * 1024 * 1024;
+const MAX_HEADERS: usize = 100;
+const SSE_POLL_MS: u64 = 250;
+const SSE_HEARTBEAT_SECS: u64 = 15;
+/// Hard cap on a single SSE connection so abandoned connections cannot pile up forever.
+const SSE_MAX_SECS: u64 = 60;
+/// How many events one SSE connection may push before it asks the client to reconnect.
+const SSE_MAX_EVENTS: usize = 2000;
+
+static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+// ---------------------------------------------------------------------------
+// Path safety
+// ---------------------------------------------------------------------------
+
+/// Accept only vault-relative `.md` paths: no `..`, no leading `/`, no dot-entries,
+/// no backslashes, and no `*.conflict-*` copies (those stay local, like in S3 sync).
+pub fn safe_hub_rel(rel: &str) -> Option<String> {
+    let rel = rel.trim();
+    if rel.is_empty() || rel.len() > 1024 {
+        return None;
+    }
+    if rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+        return None;
+    }
+    for comp in rel.split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return None;
+        }
+        if comp.starts_with('.') {
+            return None;
+        }
+    }
+    if !rel.ends_with(".md") {
+        return None;
+    }
+    let name = rel.rsplit('/').next().unwrap_or("");
+    if name == ".md" || name.contains(".conflict-") {
+        return None;
+    }
+    Some(rel.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Wire types
+// ---------------------------------------------------------------------------
+
+/// One entry of the hub change log. `content` is inline for non-deleted notes (so a client
+/// only needs `GET /api/notes?since=` per round); `GET /api/note?path=` exists as well.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HubChange {
+    pub seq: u64,
+    pub path: String,
+    pub deleted: bool,
+    pub mtime: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HubDelta {
+    pub seq: u64,
+    pub changes: Vec<HubChange>,
+}
+
+/// Per-path metadata kept in `.runenote/state.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HubFile {
+    pub seq: u64,
+    pub mtime: i64,
+    pub deleted: bool,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// Authoritative hub state: the highest issued `seq` plus the latest record per path.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HubStore {
+    pub seq: u64,
+    pub files: BTreeMap<String, HubFile>,
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem helpers
+// ---------------------------------------------------------------------------
+
+pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}-{n}", std::process::id()));
+    fs::write(&tmp, data)?;
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+pub fn state_path(root: &Path) -> PathBuf {
+    root.join(META_DIR).join(STATE_FILE)
+}
+
+pub fn history_dir(root: &Path, seq: u64) -> PathBuf {
+    root.join(META_DIR).join(HISTORY_DIR).join(seq.to_string())
+}
+
+pub fn load_store(root: &Path) -> HubStore {
+    fs::read_to_string(state_path(root))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_store(root: &Path, s: &HubStore) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
+    atomic_write(&state_path(root), text.as_bytes()).map_err(|e| format!("写入 state.json 失败: {e}"))
+}
+
+fn prune_history(root: &Path, seq: u64) {
+    let Some(cut) = seq.checked_sub(HISTORY_KEEP) else { return };
+    if cut == 0 {
+        return;
+    }
+    let dir = root.join(META_DIR).join(HISTORY_DIR);
+    let Ok(read) = fs::read_dir(&dir) else { return };
+    for entry in read.flatten() {
+        if let Some(n) = entry.file_name().to_str().and_then(|s| s.parse::<u64>().ok()) {
+            if n <= cut {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server
+// ---------------------------------------------------------------------------
+
+pub struct HubServer {
+    pub root: PathBuf,
+    token: String,
+    store: Mutex<HubStore>,
+    stop: AtomicBool,
+}
+
+impl HubServer {
+    /// Open (or create) the data directory and load `.runenote/state.json`.
+    pub fn open(root: &Path, token: &str) -> Result<Arc<Self>, String> {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err("serve 需要 --token（或环境变量 RUNENOTE_HUB_TOKEN）".into());
+        }
+        fs::create_dir_all(root).map_err(|e| format!("创建数据目录失败: {e}"))?;
+        let store = load_store(root);
+        Ok(Arc::new(Self {
+            root: root.to_path_buf(),
+            token: token.to_string(),
+            store: Mutex::new(store),
+            stop: AtomicBool::new(false),
+        }))
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.store.lock().map(|s| s.seq).unwrap_or(0)
+    }
+
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Write `rel` with `bytes`, bump the seq, snapshot history, persist state.
+    pub fn put_note(&self, rel: &str, bytes: &[u8]) -> Result<u64, String> {
+        if bytes.len() > MAX_BODY {
+            return Err("正文过大".into());
+        }
+        let mut store = self.store.lock().map_err(|_| "state lock poisoned".to_string())?;
+        let path = self.root.join(rel);
+        atomic_write(&path, bytes).map_err(|e| format!("写入 {rel} 失败: {e}"))?;
+        let seq = store.seq + 1;
+        store.seq = seq;
+        store.files.insert(
+            rel.to_string(),
+            HubFile {
+                seq,
+                mtime: sync::now_secs(),
+                deleted: false,
+                sha256: sync::sha256_hex(bytes),
+                size: bytes.len() as u64,
+            },
+        );
+        self.record_history(seq, rel, Some(bytes), false)?;
+        save_store(&self.root, &store)?;
+        prune_history(&self.root, seq);
+        Ok(seq)
+    }
+
+    /// Tombstone `rel`. Idempotent: if the path is unknown and already absent nothing bumps.
+    pub fn delete_note(&self, rel: &str) -> Result<u64, String> {
+        let mut store = self.store.lock().map_err(|_| "state lock poisoned".to_string())?;
+        let path = self.root.join(rel);
+        let existing = fs::read(&path).ok();
+        let live = store.files.get(rel).map(|f| !f.deleted).unwrap_or(false);
+        if existing.is_none() && !live {
+            return Ok(store.seq);
+        }
+        if existing.is_some() {
+            let _ = fs::remove_file(&path);
+        }
+        let seq = store.seq + 1;
+        store.seq = seq;
+        store.files.insert(
+            rel.to_string(),
+            HubFile { seq, mtime: sync::now_secs(), deleted: true, sha256: String::new(), size: 0 },
+        );
+        self.record_history(seq, rel, existing.as_deref(), true)?;
+        save_store(&self.root, &store)?;
+        prune_history(&self.root, seq);
+        Ok(seq)
+    }
+
+    /// Changes with `seq > since`, oldest first, with the current content inlined.
+    pub fn changes_since(&self, since: u64) -> (u64, Vec<HubChange>) {
+        let Ok(store) = self.store.lock() else { return (0, Vec::new()) };
+        let mut items: Vec<(String, HubFile)> = store
+            .files
+            .iter()
+            .filter(|(_, f)| f.seq > since)
+            .map(|(p, f)| (p.clone(), f.clone()))
+            .collect();
+        let seq = store.seq;
+        drop(store);
+        items.sort_by(|a, b| a.1.seq.cmp(&b.1.seq).then_with(|| a.0.cmp(&b.0)));
+        let changes = items
+            .into_iter()
+            .map(|(path, f)| {
+                let content = if f.deleted { None } else { fs::read_to_string(self.root.join(&path)).ok() };
+                HubChange { seq: f.seq, path, deleted: f.deleted, mtime: f.mtime, content }
+            })
+            .collect();
+        (seq, changes)
+    }
+
+    /// Current body of a live note.
+    pub fn note_content(&self, rel: &str) -> Option<String> {
+        let store = self.store.lock().ok()?;
+        if store.files.get(rel).map(|f| f.deleted).unwrap_or(true) {
+            return None;
+        }
+        drop(store);
+        fs::read_to_string(self.root.join(rel)).ok()
+    }
+
+    fn record_history(&self, seq: u64, rel: &str, content: Option<&[u8]>, deleted: bool) -> Result<(), String> {
+        let dir = history_dir(&self.root, seq);
+        fs::create_dir_all(&dir).map_err(|e| format!("创建历史目录失败: {e}"))?;
+        if let Some(bytes) = content {
+            atomic_write(&dir.join(rel), bytes).map_err(|e| format!("写入历史失败: {e}"))?;
+        }
+        let event = json!({
+            "seq": seq,
+            "path": rel,
+            "deleted": deleted,
+            "mtime": sync::now_secs(),
+        });
+        atomic_write(&dir.join("event.json"), event.to_string().as_bytes())
+            .map_err(|e| format!("写入历史事件失败: {e}"))
+    }
+}
+
+/// A running hub: `stop()` shuts the accept loop down and releases the port (used by tests).
+pub struct ServerHandle {
+    pub addr: String,
+    /// Ephemeral bind port, kept for tests and diagnostics.
+    #[allow(dead_code)]
+    pub port: u16,
+    pub server: Arc<HubServer>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ServerHandle {
+    /// Bind `bind` (e.g. `127.0.0.1:8787`, `127.0.0.1:0` for an ephemeral port) and start serving.
+    pub fn start(bind: &str, root: &Path, token: &str) -> Result<Self, String> {
+        let server = HubServer::open(root, token)?;
+        let listener = TcpListener::bind(bind).map_err(|e| format!("绑定 {bind} 失败: {e}"))?;
+        let local = listener.local_addr().map_err(|e| e.to_string())?;
+        let srv = Arc::clone(&server);
+        let join = std::thread::spawn(move || accept_loop(listener, srv));
+        Ok(Self {
+            addr: local.to_string(),
+            port: local.port(),
+            server,
+            join: Some(join),
+        })
+    }
+
+    /// Base URL of the running hub (`http://<addr>`).
+    #[allow(dead_code)]
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn stop(&mut self) {
+        self.server.shutdown();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn accept_loop(listener: TcpListener, srv: Arc<HubServer>) {
+    let _ = listener.set_nonblocking(true);
+    loop {
+        if srv.stopped() {
+            break;
+        }
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                let _ = stream.set_nonblocking(false);
+                let srv = Arc::clone(&srv);
+                std::thread::spawn(move || handle_conn(stream, srv));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+struct Request {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    fn authorized(&self, token: &str) -> bool {
+        if token.is_empty() {
+            return false;
+        }
+        let Some(raw) = self.header("authorization") else { return false };
+        let given = raw
+            .strip_prefix("Bearer ")
+            .or_else(|| raw.strip_prefix("bearer "))
+            .unwrap_or("")
+            .trim();
+        // Length-checked byte compare; not a side-channel-hardened comparison.
+        given.len() == token.len() && given.as_bytes() == token.as_bytes()
+    }
+}
+
+enum Parsed {
+    Ok(Request),
+    TooBig,
+    Bad,
+}
+
+fn read_request(reader: &mut BufReader<TcpStream>) -> Parsed {
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) | Err(_) => return Parsed::Bad,
+        Ok(_) => {}
+    }
+    let mut parts = line.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else { return Parsed::Bad };
+    let method = method.to_ascii_uppercase();
+    let target = target.to_string();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    loop {
+        let mut h = String::new();
+        match reader.read_line(&mut h) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let text = h.trim_end_matches(['\r', '\n']);
+        if text.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = text.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+        if headers.len() > MAX_HEADERS {
+            break;
+        }
+    }
+    let len = headers
+        .iter()
+        .find(|(k, _)| k == "content-length")
+        .and_then(|(_, v)| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = Vec::new();
+    if len > MAX_BODY {
+        return Parsed::TooBig;
+    }
+    if len > 0 {
+        body.resize(len, 0);
+        if reader.read_exact(&mut body).is_err() {
+            return Parsed::Bad;
+        }
+    }
+    Parsed::Ok(Request { method, target, headers, body })
+}
+
+fn split_target(target: &str) -> (String, Vec<(String, String)>) {
+    let (path, raw) = match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (target, ""),
+    };
+    let mut query = Vec::new();
+    for part in raw.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = match part.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (part, ""),
+        };
+        query.push((url_decode(k), url_decode(v)));
+    }
+    (if path.is_empty() { "/".into() } else { path.to_string() }, query)
+}
+
+fn query_get(query: &[(String, String)], key: &str) -> Option<String> {
+    query.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+}
+
+/// Percent-decode a query component. `+` stays a literal `+` (callers encode spaces as `%20`).
+pub fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn respond_bytes(stream: &mut TcpStream, status: u16, reason: &str, ctype: &str, body: &[u8]) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn respond_json(stream: &mut TcpStream, status: u16, reason: &str, body: &serde_json::Value) -> std::io::Result<()> {
+    let text = serde_json::to_string(body).unwrap_or_else(|_| "{}".into());
+    respond_bytes(stream, status, reason, "application/json; charset=utf-8", text.as_bytes())
+}
+
+fn handle_conn(stream: TcpStream, srv: Arc<HubServer>) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut out = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(stream);
+    let req = match read_request(&mut reader) {
+        Parsed::Ok(r) => r,
+        Parsed::TooBig => {
+            let _ = respond_json(&mut out, 413, "Payload Too Large", &json!({"error": "body too large"}));
+            return;
+        }
+        Parsed::Bad => {
+            let _ = respond_json(&mut out, 400, "Bad Request", &json!({"error": "bad request"}));
+            return;
+        }
+    };
+    let (path, query) = split_target(&req.target);
+
+    if path == "/health" && req.method == "GET" {
+        let body = json!({
+            "ok": true,
+            "seq": srv.seq(),
+            "service": "runenote-hub",
+            "version": crate::state::APP_VERSION,
+        });
+        let _ = respond_json(&mut out, 200, "OK", &body);
+        return;
+    }
+
+    if path.starts_with("/api/") || path == "/events" {
+        if !req.authorized(srv.token()) {
+            let _ = respond_json(&mut out, 401, "Unauthorized", &json!({"error": "unauthorized"}));
+            return;
+        }
+    }
+
+    match (req.method.as_str(), path.as_str()) {
+        ("GET", "/api/notes") => {
+            let since = query_get(&query, "since").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let (seq, changes) = srv.changes_since(since);
+            let body = json!(HubDelta { seq, changes });
+            let _ = respond_json(&mut out, 200, "OK", &body);
+        }
+        ("GET", "/api/note") => {
+            let Some(rel) = query_get(&query, "path").and_then(|p| safe_hub_rel(&p)) else {
+                let _ = respond_json(&mut out, 400, "Bad Request", &json!({"error": "bad path"}));
+                return;
+            };
+            match srv.note_content(&rel) {
+                Some(text) => {
+                    let _ = respond_bytes(&mut out, 200, "OK", "text/markdown; charset=utf-8", text.as_bytes());
+                }
+                None => {
+                    let _ = respond_json(&mut out, 404, "Not Found", &json!({"error": "not found"}));
+                }
+            }
+        }
+        ("PUT", "/api/note") => {
+            let Some(rel) = query_get(&query, "path").and_then(|p| safe_hub_rel(&p)) else {
+                let _ = respond_json(&mut out, 400, "Bad Request", &json!({"error": "bad path"}));
+                return;
+            };
+            if std::str::from_utf8(&req.body).is_err() {
+                let _ = respond_json(&mut out, 400, "Bad Request", &json!({"error": "body must be UTF-8"}));
+                return;
+            }
+            match srv.put_note(&rel, &req.body) {
+                Ok(seq) => {
+                    let body = json!({
+                        "seq": seq,
+                        "path": rel,
+                        "sha256": sync::sha256_hex(&req.body),
+                        "size": req.body.len(),
+                    });
+                    let _ = respond_json(&mut out, 200, "OK", &body);
+                }
+                Err(e) => {
+                    let _ = respond_json(&mut out, 500, "Internal Server Error", &json!({"error": e}));
+                }
+            }
+        }
+        ("DELETE", "/api/note") => {
+            let Some(rel) = query_get(&query, "path").and_then(|p| safe_hub_rel(&p)) else {
+                let _ = respond_json(&mut out, 400, "Bad Request", &json!({"error": "bad path"}));
+                return;
+            };
+            match srv.delete_note(&rel) {
+                Ok(seq) => {
+                    let _ = respond_json(&mut out, 200, "OK", &json!({"seq": seq, "path": rel, "deleted": true}));
+                }
+                Err(e) => {
+                    let _ = respond_json(&mut out, 500, "Internal Server Error", &json!({"error": e}));
+                }
+            }
+        }
+        ("GET", "/events") => {
+            let since = query_get(&query, "since").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            handle_sse(out, srv, since);
+        }
+        _ => {
+            let _ = respond_json(&mut out, 404, "Not Found", &json!({"error": "not found"}));
+        }
+    }
+}
+
+/// Server-sent events: replay everything after `since`, then keep the stream open with
+/// heartbeats until the peer disconnects (write error), the event cap, or `SSE_MAX_SECS`.
+fn handle_sse(mut out: TcpStream, srv: Arc<HubServer>, since: u64) {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\
+Connection: close\r\nX-Accel-Buffering: no\r\n\r\n";
+    if out.write_all(head.as_bytes()).is_err() || out.flush().is_err() {
+        return;
+    }
+    let mut cursor = since;
+    let started = Instant::now();
+    let mut last_beat = Instant::now();
+    let mut sent = 0usize;
+    while !srv.stopped() {
+        let (_, changes) = srv.changes_since(cursor);
+        if !changes.is_empty() {
+            for c in &changes {
+                let payload = serde_json::to_string(c).unwrap_or_else(|_| "{}".into());
+                if writeln!(out, "event: change\ndata: {payload}\n").is_err() {
+                    return;
+                }
+                cursor = cursor.max(c.seq);
+                sent += 1;
+            }
+            if out.flush().is_err() {
+                return;
+            }
+            last_beat = Instant::now();
+        }
+        if sent >= SSE_MAX_EVENTS || started.elapsed() >= Duration::from_secs(SSE_MAX_SECS) {
+            return;
+        }
+        if last_beat.elapsed() >= Duration::from_secs(SSE_HEARTBEAT_SECS) {
+            if out.write_all(b": keepalive\n\n").is_err() || out.flush().is_err() {
+                return;
+            }
+            last_beat = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(SSE_POLL_MS));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server CLI
+// ---------------------------------------------------------------------------
+
+pub fn serve_help() -> String {
+    format!(
+        "RuneNote serve — sync hub (HTTP + SSE)\n\n\
+USAGE:\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n\n\
+OPTIONS:\n  --bind <addr>    listen address (default {DEFAULT_BIND})\n  \
+--data <dir>     data directory: notes + .runenote/state.json + history\n  \
+--token <token>  bearer token required by /api/* and /events (or env {TOKEN_ENV})\n  \
+-h, --help       print this help and exit\n\n\
+API:\n  GET    /health              (open)  -> {{ok, seq, version}}\n  \
+GET    /api/notes?since=<n>          -> {{seq, changes:[{{seq,path,deleted,mtime,content?}}]}}\n  \
+GET    /api/note?path=<rel>          -> raw markdown body\n  \
+PUT    /api/note?path=<rel>          -> write body, seq+1 -> {{seq}}\n  \
+DELETE /api/note?path=<rel>          -> tombstone, seq+1 -> {{seq}}\n  \
+GET    /events?since=<n>             -> text/event-stream of changes\n"
+    )
+}
+
+/// Parse `serve` arguments, run the server and never return (except on error/--help).
+/// Returns a process exit code; 0 means the server exited cleanly.
+pub fn cli_serve(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{}", serve_help());
+        return 0;
+    }
+    let mut bind = DEFAULT_BIND.to_string();
+    let mut data: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let flag = match arg {
+            "--bind" | "--data" | "--token" => arg,
+            other => {
+                eprintln!("未知参数: {other}\n\n{}", serve_help());
+                return 2;
+            }
+        };
+        let Some(value) = args.get(i + 1).cloned() else {
+            eprintln!("错误: {flag} 需要一个值");
+            return 2;
+        };
+        match flag {
+            "--bind" => bind = value,
+            "--data" => data = Some(value),
+            _ => token = Some(value),
+        }
+        i += 2;
+    }
+    let token = token
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| std::env::var(TOKEN_ENV).ok().filter(|t| !t.trim().is_empty()));
+    let Some(token) = token else {
+        eprintln!("错误: 需要 --token <token> 或环境变量 {TOKEN_ENV}");
+        return 2;
+    };
+    let data = data
+        .filter(|d| !d.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var(DATA_ENV).ok().filter(|d| !d.trim().is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| crate::state::app_dir().join("hub"));
+    let handle = match ServerHandle::start(&bind, &data, &token) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("错误: {e}");
+            return 1;
+        }
+    };
+    println!("RuneNote serve {} listening on http://{}", crate::state::APP_VERSION, handle.addr);
+    println!("data: {}", handle.server.root.display());
+    println!("auth: Authorization: Bearer <token>（/api/* 与 /events）；/health 开放");
+    // The accept loop runs on its own thread; keep the handle alive so it is never dropped.
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------
+
+pub struct HubClient {
+    pub base: String,
+    pub token: String,
+    pub agent: ureq::Agent,
+}
+
+fn http_err(what: &str) -> impl Fn(ureq::Error) -> String + '_ {
+    move |e| match e {
+        ureq::Error::Status(code, _) => format!("{what}: HTTP {code}"),
+        ureq::Error::Transport(t) => format!("{what}: {t}"),
+    }
+}
+
+impl HubClient {
+    pub fn from_config(cfg: &SyncConfig) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(60))
+            .timeout_write(Duration::from_secs(60))
+            .build();
+        let raw = cfg.hub_url.trim().trim_end_matches('/').to_string();
+        let base = if raw.contains("://") { raw } else { format!("http://{raw}") };
+        Self { base, token: cfg.effective_hub_token().trim().to_string(), agent }
+    }
+
+    fn auth(&self, req: ureq::Request) -> ureq::Request {
+        if self.token.is_empty() {
+            req
+        } else {
+            req.set("Authorization", &format!("Bearer {}", self.token))
+        }
+    }
+
+    pub fn health_seq(&self) -> Result<u64, String> {
+        let url = format!("{}/health", self.base);
+        let resp = self.agent.get(&url).call().map_err(http_err("/health"))?;
+        let text = resp.into_string().map_err(|e| format!("/health 读取失败: {e}"))?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("/health 解析失败: {e}"))?;
+        Ok(v["seq"].as_u64().unwrap_or(0))
+    }
+
+    pub fn delta(&self, since: u64) -> Result<HubDelta, String> {
+        let url = format!("{}/api/notes?since={since}", self.base);
+        let resp = self.auth(self.agent.get(&url)).call().map_err(http_err("/api/notes"))?;
+        let text = resp.into_string().map_err(|e| format!("/api/notes 读取失败: {e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("/api/notes 解析失败: {e}"))
+    }
+
+    /// Fetch a single note body (`GET /api/note`); the delta already inlines content.
+    #[allow(dead_code)]
+    pub fn fetch_note(&self, rel: &str) -> Result<String, String> {
+        let url = format!("{}/api/note?path={}", self.base, sync::uri_encode(rel, true));
+        let resp = self.auth(self.agent.get(&url)).call().map_err(http_err("/api/note"))?;
+        resp.into_string().map_err(|e| format!("/api/note 读取失败: {e}"))
+    }
+
+    pub fn put_note(&self, rel: &str, body: &str) -> Result<u64, String> {
+        let url = format!("{}/api/note?path={}", self.base, sync::uri_encode(rel, true));
+        let resp = self
+            .auth(self.agent.put(&url))
+            .set("Content-Type", "text/markdown; charset=utf-8")
+            .send_bytes(body.as_bytes())
+            .map_err(http_err("PUT /api/note"))?;
+        let text = resp.into_string().map_err(|e| format!("PUT 读取失败: {e}"))?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("PUT 解析失败: {e}"))?;
+        Ok(v["seq"].as_u64().unwrap_or(0))
+    }
+
+    pub fn delete_note(&self, rel: &str) -> Result<u64, String> {
+        let url = format!("{}/api/note?path={}", self.base, sync::uri_encode(rel, true));
+        let resp = self.auth(self.agent.request("DELETE", &url)).call().map_err(http_err("DELETE /api/note"))?;
+        let text = resp.into_string().map_err(|e| format!("DELETE 读取失败: {e}"))?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("DELETE 解析失败: {e}"))?;
+        Ok(v["seq"].as_u64().unwrap_or(0))
+    }
+
+    /// SSE endpoint for `since` (`GET /events`), used by tools/tests to follow changes live.
+    #[allow(dead_code)]
+    pub fn events_url(&self, since: u64) -> String {
+        format!("{}/events?since={since}", self.base)
+    }
+
+    /// Connection test: `/health` (open) + one authorized delta read.
+    pub fn test(&self) -> Result<usize, String> {
+        let seq = self.health_seq()?;
+        let d = self.delta(seq)?;
+        Ok(d.changes.len())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HubAction {
+    /// The local copy is untouched since the last sync → take the hub version.
+    ApplyRemote,
+    /// Both sides moved since the last sync → keep local, park the hub copy.
+    Conflict,
+}
+
+/// Decide what to do with a path that changed remotely since `last_seq` and still exists
+/// locally with a different sha: only a local sha change since the last sync conflicts.
+fn decide_hub(local_changed: bool) -> HubAction {
+    if local_changed { HubAction::Conflict } else { HubAction::ApplyRemote }
+}
+
+/// Everything `apply_changes` needs besides the manifest/report.
+struct ApplyCtx<'a> {
+    root: &'a Path,
+    /// Deletions are applied only when the user opted in (`sync.hub_delete`).
+    delete_enabled: bool,
+    stamp: &'a str,
+    /// Paths this round already pushed: a differing hub copy becomes a conflict copy instead
+    /// of silently overwriting the content we just uploaded.
+    pushed: &'a BTreeSet<String>,
+}
+
+fn local_map(root: &Path) -> BTreeMap<String, (String, i64)> {
+    sync::local_files(root).into_iter().map(|(n, sha, mt)| (n.rel, (sha, mt))).collect()
+}
+
+/// Apply one hub delta to the local vault. Returns the set of syncable paths the delta covered.
+fn apply_changes(
+    ctx: &ApplyCtx,
+    manifest: &mut SyncManifest,
+    changes: &[HubChange],
+    report: &mut SyncReport,
+) -> BTreeSet<String> {
+    let local = local_map(ctx.root);
+    let mut settled: BTreeSet<String> = BTreeSet::new();
+    for ch in changes {
+        let rel = ch.path.as_str();
+        if !sync::syncable_rel(rel) || safe_hub_rel(rel).is_none() {
+            continue;
+        }
+        settled.insert(ch.path.clone());
+        let Some(path) = vault::note_path(ctx.root, rel) else {
+            report.errors.push(format!("非法路径: {rel}"));
+            continue;
+        };
+        if ch.deleted {
+            match local.get(rel) {
+                Some(_) if ctx.delete_enabled => match fs::remove_file(&path) {
+                    Ok(()) => {
+                        report.downloaded += 1;
+                        manifest.files.remove(rel);
+                    }
+                    Err(e) => report.errors.push(format!("删除 {rel} 失败: {e}")),
+                },
+                Some(_) => report.skipped += 1,
+                None => {
+                    report.skipped += 1;
+                    manifest.files.remove(rel);
+                }
+            }
+            continue;
+        }
+        let content = ch.content.clone().unwrap_or_default();
+        let rsha = sync::sha256_hex(content.as_bytes());
+        match local.get(rel) {
+            Some((lsha, _)) if *lsha == rsha => {
+                report.skipped += 1;
+                manifest.files.insert(ch.path.clone(), SyncFile { sha256: rsha, last_synced_mtime: ch.mtime });
+            }
+            None => match atomic_write(&path, content.as_bytes()) {
+                Ok(()) => {
+                    report.downloaded += 1;
+                    manifest.files.insert(ch.path.clone(), SyncFile { sha256: rsha, last_synced_mtime: ch.mtime });
+                }
+                Err(e) => report.errors.push(format!("写入 {rel} 失败: {e}")),
+            },
+            Some((lsha, _)) => {
+                let local_changed = ctx.pushed.contains(rel)
+                    || manifest.files.get(rel).map(|f| f.sha256 != *lsha).unwrap_or(true);
+                match decide_hub(local_changed) {
+                    // Manifest still matches → the local copy is untouched, take the hub version.
+                    HubAction::ApplyRemote => match atomic_write(&path, content.as_bytes()) {
+                        Ok(()) => {
+                            report.downloaded += 1;
+                            manifest.files.insert(ch.path.clone(), SyncFile { sha256: rsha, last_synced_mtime: ch.mtime });
+                        }
+                        Err(e) => report.errors.push(format!("写入 {rel} 失败: {e}")),
+                    },
+                    // Both sides moved: keep the local file, park the hub copy as *.conflict-*.
+                    HubAction::Conflict => match vault::note_path(ctx.root, &sync::conflict_rel(rel, ctx.stamp)) {
+                        Some(cpath) => match atomic_write(&cpath, content.as_bytes()) {
+                            Ok(()) => report.conflicts += 1,
+                            Err(e) => report.errors.push(format!("写入冲突副本失败: {e}")),
+                        },
+                        None => report.errors.push(format!("冲突副本路径非法: {rel}")),
+                    },
+                }
+            }
+        }
+    }
+    settled
+}
+
+/// Two-way sync of `.md` files against a hub. `seq`-based delta pull, sha-based push,
+/// conflict copies for paths touched on both sides, deletions only when `hub_delete` is on.
+///
+/// Two delta reads per round: the first drives what we apply, the second (taken *after* our
+/// own pushes) advances `hub_seq` without skipping anything another client pushed in
+/// between — our own writes simply come back as sha-identical `skipped` entries.
+pub fn sync_hub_vault(
+    root: &Path,
+    cfg: &SyncConfig,
+    manifest: &mut SyncManifest,
+    stamp: &str,
+) -> Result<SyncReport, String> {
+    let client = HubClient::from_config(cfg);
+    let mut report = SyncReport::default();
+    let known: Vec<String> = manifest
+        .files
+        .keys()
+        .filter(|r| sync::syncable_rel(r) && safe_hub_rel(r).is_some())
+        .cloned()
+        .collect();
+
+    // 1. Apply the hub delta accumulated since the last round.
+    let delta = client.delta(manifest.hub_seq)?;
+    let none: BTreeSet<String> = BTreeSet::new();
+    let ctx = ApplyCtx { root, delete_enabled: cfg.hub_delete, stamp, pushed: &none };
+    let settled = apply_changes(&ctx, manifest, &delta.changes, &mut report);
+
+    // 2. Push local additions/modifications the delta did not cover.
+    let local = local_map(root);
+    let mut pushed: BTreeSet<String> = BTreeSet::new();
+    for (rel, (lsha, lmt)) in &local {
+        if settled.contains(rel) {
+            continue;
+        }
+        if manifest.files.get(rel).map(|f| f.sha256 == *lsha).unwrap_or(false) {
+            report.skipped += 1;
+            continue;
+        }
+        let bytes = fs::read(root.join(rel)).unwrap_or_default();
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            report.errors.push(format!("{rel} 不是合法的 UTF-8 文本，跳过"));
+            continue;
+        };
+        match client.put_note(rel, text) {
+            Ok(_) => {
+                report.uploaded += 1;
+                manifest.files.insert(rel.clone(), SyncFile { sha256: lsha.clone(), last_synced_mtime: *lmt });
+                pushed.insert(rel.clone());
+            }
+            Err(e) => report.errors.push(e),
+        }
+    }
+
+    // 3. Propagate local deletions only when explicitly enabled (default: conservative).
+    if cfg.hub_delete {
+        for rel in &known {
+            if local.contains_key(rel) || settled.contains(rel) || !manifest.files.contains_key(rel) {
+                continue;
+            }
+            match client.delete_note(rel) {
+                Ok(_) => {
+                    report.uploaded += 1;
+                    manifest.files.remove(rel);
+                    pushed.insert(rel.clone());
+                }
+                Err(e) => report.errors.push(e),
+            }
+        }
+    }
+
+    // 4. Second delta read: everything that landed while we were pushing (our own writes and
+    //    any concurrent push) is applied and the cursor advances past it.
+    let tail = client.delta(delta.seq)?;
+    let ctx2 = ApplyCtx { root, delete_enabled: cfg.hub_delete, stamp, pushed: &pushed };
+    apply_changes(&ctx2, manifest, &tail.changes, &mut report);
+    manifest.hub_seq = tail.seq;
+    manifest.last_sync = sync::now_secs();
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("runenote-hub-{name}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const TOKEN: &str = "hub-test-token";
+
+    struct Hub {
+        handle: ServerHandle,
+        root: PathBuf,
+        data: PathBuf,
+    }
+
+    impl Hub {
+        fn start(name: &str) -> Self {
+            let root = tmp_dir(name);
+            let data = root.join("data");
+            let handle = ServerHandle::start("127.0.0.1:0", &data, TOKEN).unwrap();
+            Self { handle, root, data }
+        }
+        fn url(&self) -> String {
+            self.handle.url()
+        }
+        fn cfg(&self) -> SyncConfig {
+            let mut c = SyncConfig::default();
+            c.enabled = true;
+            c.hub_url = self.url();
+            c.hub_token = TOKEN.to_string();
+            c
+        }
+        fn client(&self) -> HubClient {
+            HubClient::from_config(&self.cfg())
+        }
+    }
+
+    impl Drop for Hub {
+        fn drop(&mut self) {
+            self.handle.stop();
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn raw_get(url: &str, token: Option<&str>) -> Result<String, String> {
+        let agent = ureq::AgentBuilder::new().timeout_read(Duration::from_secs(5)).build();
+        let mut req = agent.get(url);
+        if let Some(t) = token {
+            req = req.set("Authorization", &format!("Bearer {t}"));
+        }
+        match req.call() {
+            Ok(r) => r.into_string().map_err(|e| e.to_string()),
+            Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn raw_put(url: &str, token: &str, body: &str) -> Result<String, String> {
+        let agent = ureq::AgentBuilder::new().timeout_read(Duration::from_secs(5)).build();
+        match agent
+            .put(url)
+            .set("Authorization", &format!("Bearer {token}"))
+            .send_bytes(body.as_bytes())
+        {
+            Ok(r) => r.into_string().map_err(|e| e.to_string()),
+            Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    #[test]
+    fn safe_hub_rel_accepts_vault_relative_md_only() {
+        assert_eq!(safe_hub_rel("a.md").as_deref(), Some("a.md"));
+        assert_eq!(safe_hub_rel("sub/dir/b.md").as_deref(), Some("sub/dir/b.md"));
+        assert_eq!(safe_hub_rel("欢迎.md").as_deref(), Some("欢迎.md"));
+        for bad in [
+            "",
+            "   ",
+            "/abs/a.md",
+            "../a.md",
+            "sub/../../a.md",
+            "sub/../a.md",
+            "./a.md",
+            ".obsidian/a.md",
+            ".trash/a.md",
+            ".runenote/a.md",
+            "a.txt",
+            "noext",
+            "a\\b.md",
+            "b.conflict-20261218-120000.md",
+            "sub/a.conflict-20260101-000000.md",
+        ] {
+            assert!(safe_hub_rel(bad).is_none(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn url_decode_handles_percent_and_keeps_plus() {
+        assert_eq!(url_decode("a%2Fb.md"), "a/b.md");
+        assert_eq!(url_decode("%E6%AC%A2%E8%BF%8E.md"), "欢迎.md");
+        assert_eq!(url_decode("a%20b.md"), "a b.md");
+        assert_eq!(url_decode("a+b.md"), "a+b.md");
+        assert_eq!(url_decode("%zz%2"), "%zz%2");
+        assert_eq!(url_decode("plain.md"), "plain.md");
+    }
+
+    #[test]
+    fn health_is_open_and_tracks_seq() {
+        let hub = Hub::start("health");
+        let body = raw_get(&format!("{}/health", hub.url()), None).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["seq"], 0);
+        assert!(v["version"].is_string());
+
+        let seq = hub.client().put_note("a.md", "A\n").unwrap();
+        assert_eq!(seq, 1);
+        let body = raw_get(&format!("{}/health", hub.url()), None).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["seq"], 1);
+    }
+
+    #[test]
+    fn api_and_events_require_bearer_token() {
+        let hub = Hub::start("auth");
+        let base = hub.url();
+        assert_eq!(raw_get(&format!("{base}/api/notes?since=0"), None), Err("HTTP 401".into()));
+        assert_eq!(
+            raw_get(&format!("{base}/api/notes?since=0"), Some("wrong-token")),
+            Err("HTTP 401".into())
+        );
+        assert!(raw_get(&format!("{base}/api/notes?since=0"), Some(TOKEN)).is_ok());
+        assert_eq!(raw_get(&format!("{base}/events?since=0"), None), Err("HTTP 401".into()));
+        assert_eq!(
+            raw_get(&format!("{base}/api/note?path=a.md"), Some("nope")),
+            Err("HTTP 401".into())
+        );
+        // /health stays open.
+        assert!(raw_get(&format!("{base}/health"), None).is_ok());
+    }
+
+    #[test]
+    fn put_get_notes_and_seq_increments() {
+        let hub = Hub::start("put");
+        let client = hub.client();
+        assert_eq!(client.put_note("a.md", "A-v1\n").unwrap(), 1);
+        assert_eq!(client.put_note("sub/b.md", "B-v1\n").unwrap(), 2);
+        assert_eq!(fs::read_to_string(hub.data.join("a.md")).unwrap(), "A-v1\n");
+        assert_eq!(fs::read_to_string(hub.data.join("sub/b.md")).unwrap(), "B-v1\n");
+        assert_eq!(client.fetch_note("sub/b.md").unwrap(), "B-v1\n");
+
+        let d = client.delta(0).unwrap();
+        assert_eq!(d.seq, 2);
+        assert_eq!(d.changes.len(), 2);
+        assert_eq!(d.changes[0].path, "a.md");
+        assert_eq!(d.changes[0].seq, 1);
+        assert_eq!(d.changes[0].content.as_deref(), Some("A-v1\n"));
+        assert_eq!(d.changes[1].path, "sub/b.md");
+
+        // Rewrite bumps the seq and replaces the single change for that path.
+        assert_eq!(client.put_note("a.md", "A-v2\n").unwrap(), 3);
+        let d = client.delta(0).unwrap();
+        assert_eq!(d.seq, 3);
+        assert_eq!(d.changes.len(), 2);
+        assert_eq!(d.changes[0].path, "sub/b.md");
+        assert_eq!(d.changes[1].path, "a.md");
+        assert_eq!(d.changes[1].seq, 3);
+        assert_eq!(d.changes[1].content.as_deref(), Some("A-v2\n"));
+        assert_eq!(hub.handle.server.seq(), 3);
+    }
+
+    #[test]
+    fn delete_creates_tombstone_and_bumps_seq_once() {
+        let hub = Hub::start("delete");
+        let client = hub.client();
+        assert_eq!(client.put_note("a.md", "A\n").unwrap(), 1);
+        assert_eq!(client.delete_note("a.md").unwrap(), 2);
+        assert!(!hub.data.join("a.md").exists(), "file should be removed from disk");
+        let d = client.delta(1).unwrap();
+        assert_eq!(d.changes.len(), 1);
+        assert!(d.changes[0].deleted);
+        assert!(d.changes[0].content.is_none());
+        // Idempotent: deleting an already-tombstoned path does not bump the seq.
+        assert_eq!(client.delete_note("a.md").unwrap(), 2);
+        // Deleting something that never existed is a no-op too.
+        assert_eq!(client.delete_note("ghost.md").unwrap(), 2);
+        assert_eq!(client.fetch_note("a.md").unwrap_err().contains("404"), true);
+    }
+
+    #[test]
+    fn traversal_and_bad_paths_are_rejected() {
+        let hub = Hub::start("paths");
+        let base = hub.url();
+        for bad in ["../evil.md", "sub/../../evil.md", "/etc/passwd", "", "a.txt", ".hidden/a.md"] {
+            let url = format!("{base}/api/note?path={}", sync::uri_encode(bad, true));
+            let put = raw_put(&url, TOKEN, "x").unwrap_err();
+            assert!(put.contains("400"), "PUT {bad:?} -> {put}");
+            let get = raw_get(&url, Some(TOKEN)).unwrap_err();
+            assert!(get.contains("400"), "GET {bad:?} -> {get}");
+        }
+        // Untouched filesystem outside the data dir.
+        assert!(!hub.root.join("evil.md").exists());
+        assert!(!hub.root.parent().unwrap().join("evil.md").exists());
+        assert_eq!(hub.handle.server.seq(), 0);
+        // A valid nested path still works.
+        assert_eq!(hub.client().put_note("sub/ok.md", "ok\n").unwrap(), 1);
+    }
+
+    #[test]
+    fn since_returns_only_newer_changes() {
+        let hub = Hub::start("since");
+        let client = hub.client();
+        client.put_note("a.md", "A\n").unwrap();
+        client.put_note("b.md", "B\n").unwrap();
+        client.put_note("c.md", "C\n").unwrap();
+        let d = client.delta(2).unwrap();
+        assert_eq!(d.seq, 3);
+        assert_eq!(d.changes.len(), 1);
+        assert_eq!(d.changes[0].path, "c.md");
+        assert!(client.delta(3).unwrap().changes.is_empty());
+        assert_eq!(client.delta(0).unwrap().changes.len(), 3);
+    }
+
+    #[test]
+    fn history_snapshot_is_written_per_seq() {
+        let hub = Hub::start("history");
+        let client = hub.client();
+        client.put_note("a.md", "A-v1\n").unwrap();
+        client.put_note("a.md", "A-v2\n").unwrap();
+        client.delete_note("a.md").unwrap();
+        assert_eq!(fs::read_to_string(history_dir(&hub.data, 1).join("a.md")).unwrap(), "A-v1\n");
+        assert_eq!(fs::read_to_string(history_dir(&hub.data, 2).join("a.md")).unwrap(), "A-v2\n");
+        // The delete snapshot keeps the last content so the removal can be rolled back.
+        assert_eq!(fs::read_to_string(history_dir(&hub.data, 3).join("a.md")).unwrap(), "A-v2\n");
+        let event: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(history_dir(&hub.data, 3).join("event.json")).unwrap()).unwrap();
+        assert_eq!(event["seq"], 3);
+        assert_eq!(event["path"], "a.md");
+        assert_eq!(event["deleted"], true);
+    }
+
+    #[test]
+    fn store_survives_a_server_restart() {
+        let root = tmp_dir("restart");
+        let data = root.join("data");
+        {
+            let mut handle = ServerHandle::start("127.0.0.1:0", &data, TOKEN).unwrap();
+            let mut cfg = SyncConfig::default();
+            cfg.hub_url = handle.url();
+            cfg.hub_token = TOKEN.into();
+            let client = HubClient::from_config(&cfg);
+            client.put_note("a.md", "A\n").unwrap();
+            client.put_note("nested/b.md", "B\n").unwrap();
+            assert_eq!(client.delta(0).unwrap().seq, 2);
+            handle.stop();
+            // State file is on disk in the documented place.
+            let raw = fs::read_to_string(state_path(&data)).unwrap();
+            let store: HubStore = serde_json::from_str(&raw).unwrap();
+            assert_eq!(store.seq, 2);
+            assert!(store.files.contains_key("a.md"));
+        }
+        // Second process/boot on the same data dir keeps seq, metadata and contents.
+        let handle = ServerHandle::start("127.0.0.1:0", &data, TOKEN).unwrap();
+        let mut cfg = SyncConfig::default();
+        cfg.hub_url = handle.url();
+        cfg.hub_token = TOKEN.into();
+        let client = HubClient::from_config(&cfg);
+        let d = client.delta(0).unwrap();
+        assert_eq!(d.seq, 2);
+        assert_eq!(d.changes.len(), 2);
+        assert_eq!(d.changes[0].content.as_deref(), Some("A\n"));
+        assert_eq!(client.fetch_note("nested/b.md").unwrap(), "B\n");
+        assert_eq!(client.put_note("c.md", "C\n").unwrap(), 3);
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sse_streams_changes_after_since() {
+        let hub = Hub::start("sse");
+        let client = hub.client();
+        client.put_note("a.md", "A\n").unwrap();
+        let agent = ureq::AgentBuilder::new().timeout_read(Duration::from_secs(5)).build();
+        let resp = agent
+            .get(&client.events_url(0))
+            .set("Authorization", &format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(resp.header("content-type").unwrap_or("").starts_with("text/event-stream"));
+        let mut reader = BufReader::new(resp.into_reader());
+        let mut seen = String::new();
+        let mut found = false;
+        for _ in 0..40 {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            seen.push_str(&line);
+            if line.starts_with("data:") && line.contains("a.md") {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "no change event received; saw:\n{seen}");
+        assert!(seen.contains("event: change"), "missing event name; saw:\n{seen}");
+        assert!(seen.contains("\"seq\":1"), "missing seq; saw:\n{seen}");
+    }
+
+    // ---- client side -------------------------------------------------------
+
+    fn write(dir: &Path, rel: &str, text: &str) {
+        let path = dir.join(rel);
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(path, text).unwrap();
+    }
+
+    fn read(dir: &Path, rel: &str) -> Option<String> {
+        fs::read_to_string(dir.join(rel)).ok()
+    }
+
+    #[test]
+    fn hub_sync_pushes_local_notes_and_persists_last_seq() {
+        let hub = Hub::start("push");
+        let root = tmp_dir("push-vault");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        write(&vault, "a.md", "A\n");
+        write(&vault, "sub/b.md", "B\n");
+        write(&vault, "b.conflict-20261218-000000.md", "local only\n");
+
+        let mut manifest = SyncManifest::default();
+        let r = sync_hub_vault(&vault, &hub.cfg(), &mut manifest, "20261218-100000").unwrap();
+        assert!(r.errors.is_empty(), "{r:?}");
+        // The two pushes come back in the tail delta as sha-identical `skipped` entries.
+        assert_eq!((r.uploaded, r.downloaded, r.skipped, r.conflicts), (2, 0, 2, 0), "{r:?}");
+        assert_eq!(manifest.hub_seq, 2);
+        assert!(!manifest.files.contains_key("b.conflict-20261218-000000.md"));
+
+        let d = hub.client().delta(0).unwrap();
+        assert_eq!(d.seq, 2);
+        assert_eq!(d.changes.len(), 2);
+        assert_eq!(d.changes[0].path, "a.md");
+
+        // last_seq + per-file metadata survive a manifest round-trip (sync-state.json).
+        let state = root.join("sync-state.json");
+        sync::save_manifest(&state, &manifest).unwrap();
+        let reloaded = sync::load_manifest(&state);
+        assert_eq!(reloaded.hub_seq, 2);
+        assert!(reloaded.files.contains_key("sub/b.md"));
+
+        // A second round with no changes uploads nothing (own writes come back as skips).
+        let mut m2 = reloaded;
+        let r2 = sync_hub_vault(&vault, &hub.cfg(), &mut m2, "20261218-100100").unwrap();
+        assert_eq!((r2.uploaded, r2.downloaded, r2.conflicts), (0, 0, 0), "{r2:?}");
+        assert_eq!(r2.skipped, 2);
+        assert_eq!(m2.hub_seq, 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_sync_pulls_remote_additions_and_modifications() {
+        let hub = Hub::start("pull");
+        let root = tmp_dir("pull-vault");
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        write(&a, "a.md", "A-v1\n");
+        write(&a, "b.md", "B-v1\n");
+
+        let mut ma = SyncManifest::default();
+        sync_hub_vault(&a, &hub.cfg(), &mut ma, "20261218-100000").unwrap();
+
+        // Fresh client: downloads both notes.
+        let mut mb = SyncManifest::default();
+        let rb = sync_hub_vault(&b, &hub.cfg(), &mut mb, "20261218-100100").unwrap();
+        assert_eq!((rb.uploaded, rb.downloaded), (0, 2), "{rb:?}");
+        assert_eq!(read(&b, "a.md").as_deref(), Some("A-v1\n"));
+        assert_eq!(read(&b, "sub/none").as_deref(), None);
+        assert_eq!(mb.hub_seq, 2);
+
+        // A modifies a.md; B picks it up, leaving b.md untouched.
+        write(&a, "a.md", "A-v2\n");
+        let ra = sync_hub_vault(&a, &hub.cfg(), &mut ma, "20261218-100200").unwrap();
+        assert_eq!(ra.uploaded, 1, "{ra:?}");
+        let rb2 = sync_hub_vault(&b, &hub.cfg(), &mut mb, "20261218-100300").unwrap();
+        assert_eq!((rb2.uploaded, rb2.downloaded, rb2.skipped), (0, 1, 1), "{rb2:?}");
+        assert_eq!(read(&b, "a.md").as_deref(), Some("A-v2\n"));
+        assert_eq!(read(&b, "b.md").as_deref(), Some("B-v1\n"));
+        assert_eq!(mb.hub_seq, 3);
+        assert!(rb2.errors.is_empty(), "{rb2:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_sync_conflict_writes_conflict_copy_and_keeps_local() {
+        let hub = Hub::start("conflict");
+        let root = tmp_dir("conflict-vault");
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        write(&a, "note.md", "base\n");
+        let mut ma = SyncManifest::default();
+        let mut mb = SyncManifest::default();
+        sync_hub_vault(&a, &hub.cfg(), &mut ma, "20261218-100000").unwrap();
+        sync_hub_vault(&b, &hub.cfg(), &mut mb, "20261218-100000").unwrap();
+        assert_eq!(read(&b, "note.md").as_deref(), Some("base\n"));
+
+        // Both sides edit: hub has "remote", local has "local".
+        write(&a, "note.md", "remote\n");
+        sync_hub_vault(&a, &hub.cfg(), &mut ma, "20261218-101000").unwrap();
+        write(&b, "note.md", "local\n");
+        let rb = sync_hub_vault(&b, &hub.cfg(), &mut mb, "20261218-102000").unwrap();
+        assert_eq!(rb.conflicts, 1, "{rb:?}");
+        assert_eq!(rb.uploaded, 0, "conflict must not overwrite the hub: {rb:?}");
+        assert_eq!(read(&b, "note.md").as_deref(), Some("local\n"));
+        let copy = read(&b, "note.conflict-20261218-102000.md");
+        assert_eq!(copy.as_deref(), Some("remote\n"));
+        // The hub keeps the remote version; the conflict copy is not pushed.
+        assert_eq!(hub.client().fetch_note("note.md").unwrap(), "remote\n");
+        assert!(!manifest_has(&mb, "note.conflict-20261218-102000.md"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn manifest_has(m: &SyncManifest, rel: &str) -> bool {
+        m.files.contains_key(rel)
+    }
+
+    #[test]
+    fn hub_sync_keeps_deletions_local_by_default() {
+        let hub = Hub::start("del-off");
+        let root = tmp_dir("del-off-vault");
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        write(&a, "a.md", "A\n");
+        write(&a, "keep.md", "K\n");
+        let mut ma = SyncManifest::default();
+        let mut mb = SyncManifest::default();
+        sync_hub_vault(&a, &hub.cfg(), &mut ma, "20261218-100000").unwrap();
+        sync_hub_vault(&b, &hub.cfg(), &mut mb, "20261218-100000").unwrap();
+
+        // Local delete on A does not reach the hub (default hub_delete = false).
+        fs::remove_file(a.join("a.md")).unwrap();
+        let ra = sync_hub_vault(&a, &hub.cfg(), &mut ma, "20261218-101000").unwrap();
+        assert!(ra.errors.is_empty(), "{ra:?}");
+        assert_eq!(ra.uploaded, 0, "{ra:?}");
+        let d = hub.client().delta(0).unwrap();
+        assert_eq!(d.changes.len(), 2, "{d:?}");
+        assert!(d.changes.iter().all(|c| !c.deleted));
+        assert!(a.join("a.md").is_file() == false);
+
+        // Remote delete is not applied locally either.
+        hub.client().delete_note("a.md").unwrap();
+        let rb = sync_hub_vault(&b, &hub.cfg(), &mut mb, "20261218-102000").unwrap();
+        assert!(rb.errors.is_empty(), "{rb:?}");
+        assert_eq!(read(&b, "a.md").as_deref(), Some("A\n"), "conservative mode keeps the local file");
+        assert!(rb.skipped >= 1, "{rb:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_sync_propagates_deletions_when_enabled() {
+        let hub = Hub::start("del-on");
+        let root = tmp_dir("del-on-vault");
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        write(&a, "a.md", "A\n");
+        write(&a, "keep.md", "K\n");
+        let mut cfg = hub.cfg();
+        cfg.hub_delete = true;
+        let mut ma = SyncManifest::default();
+        let mut mb = SyncManifest::default();
+        sync_hub_vault(&a, &cfg, &mut ma, "20261218-100000").unwrap();
+        sync_hub_vault(&b, &cfg, &mut mb, "20261218-100000").unwrap();
+
+        fs::remove_file(a.join("a.md")).unwrap();
+        let ra = sync_hub_vault(&a, &cfg, &mut ma, "20261218-101000").unwrap();
+        assert!(ra.errors.is_empty(), "{ra:?}");
+        assert_eq!(ra.uploaded, 1, "deletion push is reported as an upload: {ra:?}");
+        assert!(!hub.data.join("a.md").exists(), "hub removed the note");
+        let d = hub.client().delta(0).unwrap();
+        let a_change = d.changes.iter().find(|c| c.path == "a.md").unwrap();
+        assert!(a_change.deleted);
+
+        let rb = sync_hub_vault(&b, &cfg, &mut mb, "20261218-102000").unwrap();
+        assert!(rb.errors.is_empty(), "{rb:?}");
+        assert_eq!(read(&b, "a.md"), None, "B deleted the note to match the hub");
+        assert_eq!(read(&b, "keep.md").as_deref(), Some("K\n"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_config_selects_hub_mode_only_when_configured() {
+        let mut cfg = SyncConfig::default();
+        assert!(!cfg.hub_mode());
+        assert!(!cfg.configured());
+
+        cfg.endpoint = "http://127.0.0.1:9000".into();
+        cfg.bucket = "b".into();
+        cfg.access_key = "k".into();
+        cfg.secret_key = "s".into();
+        assert!(cfg.configured(), "S3 config still works");
+        assert!(!cfg.hub_mode());
+
+        cfg.hub_url = "http://127.0.0.1:8787".into();
+        assert!(cfg.hub_mode());
+        assert!(!cfg.configured(), "hub mode needs a token");
+        cfg.hub_token = "t".into();
+        assert!(cfg.configured());
+        assert!(SyncConfig::default().hub_url.is_empty());
+        assert!(!SyncConfig::default().hub_delete);
+    }
+
+    #[test]
+    fn client_base_url_gets_a_scheme_and_strips_trailing_slash() {
+        let mut cfg = SyncConfig::default();
+        cfg.hub_url = "127.0.0.1:8787/".into();
+        cfg.hub_token = "t".into();
+        let c = HubClient::from_config(&cfg);
+        assert_eq!(c.base, "http://127.0.0.1:8787");
+        assert_eq!(c.events_url(7), "http://127.0.0.1:8787/events?since=7");
+    }
+
+    #[test]
+    fn spawn_sync_runs_a_hub_round_in_the_background() {
+        let hub = Hub::start("spawn");
+        let root = tmp_dir("spawn-vault");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        write(&vault, "a.md", "A\n");
+        let state = root.join("sync-state.json");
+        // `spawn_sync` is the production entry point (S3 vs Hub is picked from `hub_url`).
+        let slot = sync::spawn_sync(vault.clone(), hub.cfg(), state.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut result = None;
+        while Instant::now() < deadline {
+            if let Some(r) = slot.lock().unwrap().take() {
+                result = Some(r);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let report = result.expect("hub sync thread did not finish").unwrap();
+        assert_eq!(report.uploaded, 1, "{report:?}");
+        let manifest = sync::load_manifest(&state);
+        assert_eq!(manifest.hub_seq, 1);
+        assert!(manifest.files.contains_key("a.md"));
+        assert_eq!(hub.client().fetch_note("a.md").unwrap(), "A\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spawn_test_connection_uses_the_hub_when_hub_url_is_set() {
+        let hub = Hub::start("test-conn-spawn");
+        let slot = sync::spawn_test_connection(hub.cfg());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut result = None;
+        while Instant::now() < deadline {
+            if let Some(r) = slot.lock().unwrap().take() {
+                result = Some(r);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(result.expect("connection test did not finish"), Ok(0));
+        let mut cfg = hub.cfg();
+        cfg.hub_token = String::new();
+        assert!(!cfg.configured(), "hub mode without a token is unconfigured");
+    }
+
+    #[test]
+    fn hub_connection_test_reports_reachable_and_authorized() {
+        let hub = Hub::start("test-conn");
+        hub.client().put_note("a.md", "A\n").unwrap();
+        assert_eq!(hub.client().test().unwrap(), 0, "delta from the current seq is empty");
+
+        let mut bad = hub.cfg();
+        bad.hub_token = "wrong".into();
+        let err = HubClient::from_config(&bad).test().unwrap_err();
+        assert!(err.contains("401"), "{err}");
+    }
+}

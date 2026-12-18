@@ -192,6 +192,28 @@ fn ai_section(s: &AppState, k: &Kit) -> El {
 fn sync_section(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let mut col_el = col().w_full().gap(10.0)
+        .child(heading(k, "同步中心（runenote serve）"))
+        .child(field_wrap(k, "Hub URL", TextInput::new(&s.edits.sync_hub_url)
+            .width(None)
+            .placeholder("http://127.0.0.1:8787")
+            .on_edit(|s: &mut AppState| &mut s.edits.sync_hub_url)
+            .on_change(|s: &mut AppState, _| apply_settings(s))
+            .build(k).key("settings-sync-hub-url"), Some("填写后使用 Hub 同步（不使用下面的 S3 配置）；留空则保持 S3 模式")))
+        .child(field_wrap(k, "Hub Token", TextInput::new(&s.edits.sync_hub_token)
+            .width(None)
+            .secure()
+            .on_edit(|s: &mut AppState| &mut s.edits.sync_hub_token)
+            .on_change(|s: &mut AppState, _| apply_settings(s))
+            .build(k).key("settings-sync-hub-token"), Some("与 `runenote serve --token` 一致；界面掩码显示，可用 RUNENOTE_HUB_TOKEN 覆盖")))
+        .child(Switch::new(s.config.sync.hub_delete)
+            .label("传播删除（默认关：删除只在本地生效，不删远端也不删本地）")
+            .control_size(ControlSize::Small)
+            .on_toggle(|s: &mut AppState| {
+                s.config.sync.hub_delete = !s.config.sync.hub_delete;
+                s.persist_config();
+            })
+            .build(k)
+            .key("sync-hub-delete"))
         .child(heading(k, "同步（S3 兼容）"))
         .child(Switch::new(s.config.sync.enabled)
             .label("启用同步（启动时自动同步一次，并提供手动同步）")
@@ -265,7 +287,7 @@ fn sync_section(s: &AppState, k: &Kit) -> El {
     if let Some(tr) = &s.sync.test_result {
         col_el = col_el.child(text(format!("连接测试: {tr}")).font(k.ty.small).color(c.text_muted).key("sync-test-result"));
     }
-    col_el = col_el.child(hint(k, "规则：双向同步 .md；sha256 相同跳过；修改时间差超过 60 秒取较新一方；60 秒内双方都改则生成 .conflict-YYYYMMDD-HHMMSS.md；绝不传播删除。"));
+    col_el = col_el.child(hint(k, "规则：双向同步 .md；sha256 相同跳过；Hub 模式按 seq 拉增量；双方都改则生成 .conflict-YYYYMMDD-HHMMSS.md（冲突副本不参与同步）；S3 模式下绝不传播删除，Hub 模式的删除需要打开上面的「传播删除」。"));
     col_el
 }
 
@@ -495,6 +517,8 @@ pub fn apply_settings(s: &mut AppState) {
     s.config.sync.prefix = e.sync_prefix.text.trim().to_string();
     s.config.sync.access_key = e.sync_access_key.text.trim().to_string();
     s.config.sync.secret_key = e.sync_secret_key.text.trim().to_string();
+    s.config.sync.hub_url = e.sync_hub_url.text.trim().to_string();
+    s.config.sync.hub_token = e.sync_hub_token.text.trim().to_string();
     s.config.notify.bot_token = e.tg_token.text.trim().to_string();
     s.config.notify.chat_id = e.tg_chat_id.text.trim().to_string();
     s.config.update.url = e.update_url.text.trim().to_string();
@@ -512,5 +536,25 @@ mod tests {
         assert!(edits.ai_api_key.text.is_empty());
         assert!(edits.sync_secret_key.text.is_empty());
         assert!(edits.tg_token.text.is_empty());
+    }
+
+    #[test]
+    fn hub_sync_fields_are_read_from_config_and_round_trip() {
+        let mut cfg = crate::state::Config::default();
+        cfg.sync.hub_url = "http://127.0.0.1:8787".into();
+        cfg.sync.hub_token = "hub-secret-token".into();
+        cfg.sync.hub_delete = true;
+        let edits = crate::state::SettingsEdits::from_config(&cfg);
+        assert_eq!(edits.sync_hub_url.text, "http://127.0.0.1:8787");
+        assert_eq!(edits.sync_hub_token.text, "hub-secret-token");
+        assert!(cfg.sync.hub_mode());
+        assert!(cfg.sync.configured());
+
+        let dir = std::env::temp_dir().join(format!("runenote-hubcfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::state::save_config(&dir, &cfg).unwrap();
+        let back = crate::state::load_config(&dir);
+        assert_eq!(back.sync, cfg.sync);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

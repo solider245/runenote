@@ -8,6 +8,7 @@ mod acceptance_tests;
 mod smoke_tests;
 mod daily;
 mod git;
+mod hub;
 mod mcp;
 mod notify;
 mod search;
@@ -22,9 +23,10 @@ mod view;
 fn help_text() -> String {
     format!(
         "RuneNote {ver} — local-first Markdown notes with AI, MCP and skills\n\n\
-USAGE:\n  runenote [--vault <path>]\n\n\
+USAGE:\n  runenote [--vault <path>]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n\n\
 OPTIONS:\n  --vault <path>   open a vault directory (created only if it is the default vault)\n  -V, --version    print version and exit\n  -h, --help       print this help and exit\n\n\
-ENVIRONMENT:\n  RUNENOTE_APP_DIR  app data directory (config.json / mcp.json / skills / bin)\n  RUNENOTE_VAULT    default vault path when --vault is not given\n\n\
+SUBCOMMANDS:\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n\n\
+ENVIRONMENT:\n  RUNENOTE_APP_DIR  app data directory (config.json / mcp.json / skills / bin)\n  RUNENOTE_VAULT    default vault path when --vault is not given\n  RUNENOTE_HUB_TOKEN / RUNENOTE_HUB_DATA  defaults for `runenote serve` and Hub sync\n\n\
 DEV:\n  --scene <name> --snap <png>   render a headless scene (debug builds)\n",
         ver = state::APP_VERSION
     )
@@ -44,6 +46,10 @@ fn handle_cli_meta(args: &[String]) -> bool {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `runenote serve …` runs the headless sync hub: no window, no GPU warmup.
+    if args.first().map(String::as_str) == Some("serve") {
+        std::process::exit(hub::cli_serve(&args[1..]));
+    }
     if handle_cli_meta(&args) {
         return;
     }

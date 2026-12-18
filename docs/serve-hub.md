@@ -1,0 +1,113 @@
+# `runenote serve` — 同步中心（Hub）协议与用法
+
+`runenote serve` 是同一个二进制里的**无窗口**子命令：一个单 token、单用户的同步中心（HTTP + SSE），
+客户端在设置里填 `sync.hub_url` / `sync.hub_token` 后走 Hub 模式，S3 逻辑完全保留、互不影响。
+
+```bash
+runenote serve --bind 127.0.0.1:8787 --data /srv/runenote-hub --token "$RUNENOTE_HUB_TOKEN"
+runenote serve --help
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--bind <addr>` | `127.0.0.1:8787` | 监听地址（对公网暴露请放反代 + TLS） |
+| `--data <dir>` | `$RUNENOTE_HUB_DATA` 或 `<app_dir>/hub` | 数据目录 |
+| `--token <token>` | 必填，或 env `RUNENOTE_HUB_TOKEN` | `/api/*` 与 `/events` 的 Bearer token（缺失直接退出码 2） |
+
+## 存储布局
+
+```
+<data>/<rel>.md                     普通 Markdown 文件（vault 内相对路径）
+<data>/.runenote/state.json         权威状态：{ seq, files: { path: {seq,mtime,deleted,sha256,size} } }
+<data>/.runenote/history/<seq>/<rel>  该 seq 写入的快照（DELETE 存被删前的最后内容，可回滚）
+<data>/.runenote/history/<seq>/event.json  {seq, path, deleted, mtime}
+```
+
+- `seq` 单调递增，只有 `PUT` / `DELETE` 会推进；`DELETE` 已经墓碑化或不存在的路径是幂等 no-op（不推进 seq）。
+- `state.json` 原子写（同目录临时文件 + rename），进程重启后 seq 与墓碑不丢。
+- 历史快照只保留最近 200 个 seq 目录（`HISTORY_KEEP`），更旧的自动清理。
+- 只有通过 API 写入的文件才会被追踪；直接丢进数据目录的文件不会出现在 `/api/notes` 里。
+
+## 鉴权
+
+- `GET /health` 开放（用于探活 / 反代健康检查）。
+- `/api/*` 与 `/events` 必须带 `Authorization: Bearer <token>`；缺失或错误 → `401 {"error":"unauthorized"}`。
+
+## HTTP API
+
+| 方法 & 路径 | 说明 |
+|---|---|
+| `GET /health` | `200 {ok:true, seq, service:"runenote-hub", version}` |
+| `GET /api/notes?since=<seq>` | `200 {seq, changes:[{seq, path, deleted, mtime, content?}]}`，只返回 `seq > since` 的路径当前状态，按 seq 升序 |
+| `GET /api/note?path=<urlencoded>` | `200` 正文（`text/markdown; charset=utf-8`）；不存在 `404` |
+| `PUT /api/note?path=<urlencoded>` | 请求体即正文（必须 UTF-8）→ 原子写文件、`seq+1`、写历史 → `{seq, path, sha256, size}` |
+| `DELETE /api/note?path=<urlencoded>` | 删文件 + 墓碑、`seq+1` → `{seq, path, deleted:true}`；幂等时返回当前 seq |
+| `GET /events?since=<seq>` | `text/event-stream`，对 `since` 之后的每个变更发一条 `event: change` + `data: {JSON 同 changes 元素}`；之后每 15s 一行 `: keepalive`，单连接最长 60s / 2000 条事件后关闭，客户端按 `since=<最后收到的 seq>` 重连 |
+
+**content 内联**：`/api/notes` 的每条非删除变更都内联 `content`（正文），所以客户端每轮只需一次
+`GET /api/notes` 就能应用差异；`GET /api/note?path=` 只是给工具/调试用的单独取正文入口，两者内容一致。
+
+### 路径规则
+
+只接受 vault 内的相对 `.md` 路径，其余一律 `400 {"error":"bad path"}`：
+
+- 拒绝：空路径、空白、绝对路径（`/...`）、任何 `..` 或 `.` 分量、以 `.` 开头的分量
+  （`.obsidian/`、`.trash/`、`.runenote/`、`.hidden.md`）、反斜杠与 `NUL` 字节、非 `.md` 后缀，
+  以及 `*.conflict-*` 冲突副本（冲突副本永不进 Hub，避免多端互踩）。
+- 编码：`path` 用 `%20` 表示空格、`%2F` 表示 `/`（**不**用 `+`）；服务端只解 `%XX`，`+` 保持字面量。
+
+## 客户端：Hub 模式
+
+`config.json` 的 `sync` 段新增三个字段（设置 → 同步 里有对应输入框）：
+
+```json
+{
+  "sync": {
+    "enabled": true,
+    "hub_url": "http://127.0.0.1:8787",
+    "hub_token": "…",
+    "hub_delete": false
+  }
+}
+```
+
+- `hub_url` 非空 → **Hub 模式**，S3 的 `endpoint/bucket/access_key/secret_key` 全部忽略（S3 逻辑未改动）。
+  `hub_token` 可用 env `RUNENOTE_HUB_TOKEN` 覆盖（客户端与服务端共用这个变量名）。
+- 未填 `hub_url` → 仍然是原来的 S3 模式，行为一字不变。
+
+### 一轮同步做什么（`hub::sync_hub_vault`）
+
+1. `GET /api/notes?since=<manifest.hub_seq>` 拉增量并应用：
+   - 远端新增 → 原子写本地（`downloaded`）。
+   - 本地 sha 与远端一致 → 跳过（`skipped`）。
+   - 本地自上次同步没动过（manifest 里记录的 sha 仍等于本地） → 用远端覆盖（`downloaded`）。
+   - 本地也改了 → **冲突**：本地文件保持不动，远端内容写成 `<stem>.conflict-<stamp>.md`（`conflicts`），不推送。
+   - 远端删除：`hub_delete` 关（默认）→ 保守跳过，本地文件保留；开 → 删本地文件。
+2. 推送本地新增/修改（sha 与 manifest 不一致，且不在本轮远端增量里）→ `PUT`（`uploaded`）。
+3. 本地删除：仅当 `hub_delete = true` 时 `DELETE`（`uploaded` 计数，文档如此约定）；默认只在本地生效。
+4. 再做一次 `GET /api/notes?since=<上一步返回的 seq>`，应用刚才推送期间落地的所有变更
+   （包含自己刚推的：sha 相同 → `skipped`；若别的客户端同时改了同一路径 → 生成冲突副本），
+   然后把 `manifest.hub_seq` 设为这次响应里的 `seq`。
+
+`manifest.hub_seq` / `files` / `last_sync` 都存在 `sync-state.json`（与 S3 模式同一个文件、同一份
+`SyncManifest`，只是多了一个 `hub_seq` 字段），所以重启后按上次位置续传。
+
+### 冲突策略（保守）
+
+- 冲突永不自动丢失数据：远端版本落 `<stem>.conflict-YYYYMMDD-HHMMSS.md`，本地版本保持不动。
+- 冲突副本 `syncable_rel()` 已排除，不会上传也不会再被拉回来。
+- 下一轮同步时，如果 Hub 上那一路径没有再变，本地版本会被推上去（远端旧内容已经在冲突副本里保留）。
+- 删除默认不传播（`hub_delete = false`）：本地删除不会删 Hub，Hub 删除也不会删本地。
+
+### `SyncReport` 计数口径
+
+`SyncReport` 字段没变，Hub 模式按如下口径复用：`uploaded` = 推上去的文件 + 推送的删除；
+`downloaded` = 落地的远端新增/修改 + 应用的远端删除；`skipped` = 无变化（含自己刚推的回落）；
+`conflicts` = 生成冲突副本的路径数；`errors` = HTTP/IO/非法路径等错误。
+
+## 测试
+
+`src/hub.rs` 的 `#[cfg(test)] mod tests` 全部在本机 `127.0.0.1:0` 临时端口 + 临时目录跑，
+不连真网、不碰真实 vault：服务端 401/200、PUT/GET/DELETE 与 seq 递增、路径穿越拒绝、
+`since` 增量、history 快照、SSE 事件、重启后状态不丢，以及客户端双 vault 往返
+（新增/修改/删除/冲突）、`hub_seq` 持久化、`spawn_sync`/`spawn_test_connection` 的 Hub 分支。

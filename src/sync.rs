@@ -382,6 +382,8 @@ pub struct SyncFile {
 pub struct SyncManifest {
     pub last_sync: i64,
     pub files: BTreeMap<String, SyncFile>,
+    /// Last hub `seq` this vault has seen (Hub mode only; `0` until the first hub round).
+    pub hub_seq: u64,
 }
 
 pub fn load_manifest(path: &Path) -> SyncManifest {
@@ -609,7 +611,19 @@ pub fn spawn_sync(root: std::path::PathBuf, cfg: SyncConfig, state_path: std::pa
     std::thread::spawn(move || {
         if !cfg.configured() {
             if let Ok(mut s) = slot2.lock() {
-                *s = Some(Err("同步未配置（endpoint / bucket / 密钥）".into()));
+                *s = Some(Err("同步未配置（endpoint / bucket / 密钥，或 hub_url / hub_token）".into()));
+            }
+            return;
+        }
+        // Hub mode (sync.hub_url filled) replaces S3 completely; S3 stays untouched otherwise.
+        if cfg.hub_mode() {
+            let mut manifest = load_manifest(&state_path);
+            let result = crate::hub::sync_hub_vault(&root, &cfg, &mut manifest, &now_stamp());
+            if result.is_ok() {
+                let _ = save_manifest(&state_path, &manifest);
+            }
+            if let Ok(mut s) = slot2.lock() {
+                *s = Some(result);
             }
             return;
         }
@@ -631,6 +645,13 @@ pub fn spawn_test_connection(cfg: SyncConfig) -> Arc<std::sync::Mutex<Option<Res
     let slot = Arc::new(std::sync::Mutex::new(None));
     let slot2 = Arc::clone(&slot);
     std::thread::spawn(move || {
+        if cfg.hub_mode() {
+            let res = crate::hub::HubClient::from_config(&cfg).test();
+            if let Ok(mut s) = slot2.lock() {
+                *s = Some(res);
+            }
+            return;
+        }
         let client = S3Client::from_config(&cfg);
         let res = if cfg.bucket.trim().is_empty() || cfg.effective_endpoint().trim().is_empty() {
             Err("请填写 endpoint 与 bucket".into())
