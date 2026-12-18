@@ -1,0 +1,113 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release (without leading v; defaults to Cargo.toml)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+            bin: target/release/runenote
+            target: ""
+          # arm64 Mac GitHub runners are not available on this plan, so cross-build
+          # aarch64 from the Intel macos-15-intel image (rustup ships the target + SDK handles it).
+          - os: macos-15-intel
+            platform: macos-arm64
+            bin: target/aarch64-apple-darwin/release/runenote
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            platform: windows-x64
+            bin: target/release/runenote.exe
+            target: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Add cross-build target
+        if: matrix.target != ''
+        run: rustup target add ${{ matrix.target }}
+      - name: Build release binary
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release --bin runenote --target "${{ matrix.target }}"
+          else
+            cargo build --release --bin runenote
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.platform }}
+          path: ${{ matrix.bin }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ] && [ "${{ github.ref_type }}" = "tag" ]; then
+            V="${GITHUB_REF_NAME#v}"
+          fi
+          if [ -z "$V" ]; then
+            V=$(python3 -c 'import re; print(re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", open("Cargo.toml").read()).group(1))')
+          fi
+          V="${V#v}"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "resolved version: $V"
+      - name: Pack assets, checksums and latest.json
+        shell: bash
+        run: |
+          EXTRA=()
+          if [ -f RELEASE_NOTES.md ]; then EXTRA=(--notes-file RELEASE_NOTES.md); fi
+          python3 scripts/pack_release.py \
+            --version "${{ steps.ver.outputs.version }}" \
+            --verify-cargo Cargo.toml \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/v${{ steps.ver.outputs.version }}" \
+            --out dist \
+            --asset linux-x64=artifacts/bin-linux-x64/runenote \
+            --asset macos-arm64=artifacts/bin-macos-arm64/runenote \
+            --asset windows-x64=artifacts/bin-windows-x64/runenote.exe \
+            "${EXTRA[@]}"
+          cat dist/latest.json
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.ver.outputs.version }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            if [ -f RELEASE_NOTES.md ]; then
+              gh release create "$TAG" dist/* --title "RuneNote v${{ steps.ver.outputs.version }}" --notes-file RELEASE_NOTES.md
+            else
+              gh release create "$TAG" dist/* --title "RuneNote v${{ steps.ver.outputs.version }}" --generate-notes
+            fi
+          fi

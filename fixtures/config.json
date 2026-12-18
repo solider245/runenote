@@ -1,0 +1,38 @@
+{
+  "vault_path": "fixtures/vault",
+  "theme": "dark",
+  "ai": {
+    "base_url": "http://127.0.0.1:3435/v1",
+    "api_key": "",
+    "model": "deepseek-v4.1-flash"
+  },
+  "window": {
+    "w": 1280.0,
+    "h": 800.0
+  },
+  "sync": {
+    "enabled": true,
+    "endpoint": "http://127.0.0.1:9001",
+    "region": "us-east-1",
+    "bucket": "runenote-test",
+    "prefix": "runenote/",
+    "access_key": "fixture-access-key",
+    "secret_key": "fixture-secret-key"
+  },
+  "notify": {
+    "enabled": true,
+    "bot_token": "fixture-bot-token",
+    "chat_id": "10001",
+    "on_sync": true,
+    "on_sync_fail": true,
+    "on_ai_error": false
+  },
+  "git": {
+    "auto_commit": false
+  },
+  "autosave": true,
+  "update": {
+    "enabled": false,
+    "url": ""
+  }
+}

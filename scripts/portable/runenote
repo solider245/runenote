@@ -1,0 +1,13 @@
+#!/bin/sh
+# Portable launcher for RuneNote (macOS / Linux).
+# Reads bin/current (written by "重启更新" / About version switch) and execs that version.
+# Falls back to ./runenote beside this script.
+DIR="$(cd "$(dirname "$0")" && pwd)"
+BIN="$DIR/runenote"
+if [ -f "$DIR/bin/current" ]; then
+  VER="$(tr -d '\r\n' < "$DIR/bin/current")"
+  if [ -n "$VER" ] && [ -x "$DIR/bin/runenote-$VER" ]; then
+    BIN="$DIR/bin/runenote-$VER"
+  fi
+fi
+RUNENOTE_APP_DIR="${RUNENOTE_APP_DIR:-$DIR}" exec "$BIN" "$@"

@@ -1,0 +1,536 @@
+//! Application wiring: init, scenes, poll loop and keyboard shortcuts.
+
+use std::path::PathBuf;
+
+use rune::{AppSpec, Key, KeyEvent, TextEdit, Tx};
+
+use crate::ai::AiMessage;
+use crate::mcp::McpStatus;
+use crate::notify::NotifyEvent;
+use crate::state::{
+    AppState, EditorMode, RightTab, SearchMode, SettingsSection, ThemePref, View,
+};
+use crate::view;
+
+pub const SCENES: &[(&str, fn(&mut AppState))] = &[
+    ("home", scene_home),
+    ("preview", scene_preview),
+    ("light", scene_light),
+    ("palette", scene_palette),
+    ("settings", scene_settings),
+    ("ai", scene_ai),
+    ("mcp", scene_mcp),
+    ("skills", scene_skills),
+    ("sync-settings", scene_sync_settings),
+    ("search", scene_search),
+    ("daily", scene_daily),
+];
+
+pub fn spec() -> AppSpec<AppState> {
+    AppSpec {
+        scenes: SCENES,
+        min_size: Some((960.0, 600.0)),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        ..AppSpec::new("RuneNote", (1280.0, 800.0), init, view::view)
+    }
+}
+
+pub fn init() -> AppState {
+    let args = rune::extra_args();
+    let mut vault: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--vault" && i + 1 < args.len() {
+            vault = Some(PathBuf::from(&args[i + 1]));
+            i += 1;
+        } else if let Some(rest) = a.strip_prefix("--vault=") {
+            vault = Some(PathBuf::from(rest));
+        }
+        i += 1;
+    }
+    if vault.is_none() {
+        if let Ok(v) = std::env::var("RUNENOTE_VAULT") {
+            if !v.trim().is_empty() {
+                vault = Some(PathBuf::from(v));
+            }
+        }
+    }
+    let app_dir = crate::state::app_dir();
+    let mut state = AppState::setup(app_dir, vault);
+    // Startup auto-sync once when sync is enabled and configured.
+    if state.config.sync.enabled && state.config.sync.configured() && state.vault.is_some() {
+        state.start_sync();
+    }
+    // Startup update check (fires even before the first frame / while the window is occluded).
+    if state.config.update.enabled && !state.config.update.url.trim().is_empty() && !state.update.checking {
+        state.update.auto_started = true;
+        state.start_update_check(false);
+    }
+    state
+}
+
+fn reset_overlays(s: &mut AppState) {
+    s.palette_open = false;
+    s.quick_open = false;
+    s.settings_open = false;
+    s.mcp_form.open = false;
+    s.rename_open = false;
+    s.delete_confirm = false;
+    s.skill_delete_confirm = false;
+    s.note_menu_open = false;
+    s.note_menu_target = None;
+    s.toast = None;
+    s.toast_until = None;
+}
+
+fn open_existing(s: &mut AppState, rel: &str) {
+    let exists = s
+        .vault
+        .as_ref()
+        .map(|v| v.notes.iter().any(|n| n.rel == rel))
+        .unwrap_or(false);
+    if exists {
+        s.open_note(rel);
+    } else if let Some(first) = s.vault.as_ref().and_then(|v| v.notes.first().map(|n| n.rel.clone())) {
+        s.open_note(&first);
+    }
+}
+
+fn scene_home(s: &mut AppState) {
+    reset_overlays(s);
+    s.view = View::Notes;
+    s.theme = ThemePref::Dark;
+    s.right_tab = RightTab::Ai;
+    s.search = crate::state::SearchState::default();
+    open_existing(s, "欢迎.md");
+    if let Some(idx) = s.active_tab {
+        if let Some(tab) = s.tabs.get_mut(idx) {
+            tab.mode = EditorMode::Edit;
+        }
+        s.load_editor_for_active();
+    }
+}
+
+fn scene_preview(s: &mut AppState) {
+    scene_home(s);
+    open_existing(s, "欢迎.md");
+    s.set_mode(EditorMode::Preview);
+}
+
+fn scene_light(s: &mut AppState) {
+    scene_home(s);
+    s.theme = ThemePref::Light;
+    s.right_tab = RightTab::Ai;
+}
+
+fn scene_palette(s: &mut AppState) {
+    scene_home(s);
+    s.palette_open = true;
+    s.palette_query = TextEdit::new("");
+    s.palette_index = 0;
+    s.palette_query.focused = true;
+}
+
+fn scene_settings(s: &mut AppState) {
+    scene_home(s);
+    s.settings_open = true;
+    s.settings_section = SettingsSection::Ai;
+}
+
+fn scene_ai(s: &mut AppState) {
+    scene_home(s);
+    s.right_tab = RightTab::Ai;
+    s.ai.include_note = true;
+    s.ai.streaming = false;
+    s.ai.last_error = None;
+    s.ai.messages = vec![
+        AiMessage::user("请总结这篇笔记的要点"),
+        AiMessage::assistant(
+            "## 欢迎使用 RuneNote\n\n- 兼容 Obsidian 的纯 Markdown vault，frontmatter 原样保留\n- 支持 `[[wikilink]]` 跳转，目标不存在时自动创建\n- 右侧 AI 面板支持改写、总结、翻译与自定义 Skill",
+        ),
+    ];
+}
+
+fn scene_mcp(s: &mut AppState) {
+    scene_home(s);
+    s.view = View::Mcp;
+    s.reload_mcp_from_disk();
+    if let Some(first) = s.mcp.first_mut() {
+        first.enabled = true;
+        first.status = McpStatus::Connected(vec!["read_file".into(), "write_file".into()]);
+    }
+}
+
+fn scene_skills(s: &mut AppState) {
+    scene_home(s);
+    s.view = View::Skills;
+    s.skills = crate::skills::scan_skills(&crate::state::skills_dir(&s.app_dir));
+    if let Some(first) = s.skills.first().map(|x| x.slug.clone()) {
+        s.select_skill(&first);
+    }
+}
+
+fn scene_sync_settings(s: &mut AppState) {
+    scene_home(s);
+    s.settings_open = true;
+    s.settings_section = SettingsSection::Sync;
+    s.sync.last_summary = "同步: ↑2 ↓1 ~1 ⚠0".into();
+    s.sync.last_sync_display = "2026-12-18 10:00:00".into();
+    s.sync.status_short = "云: ↑2 ↓1".into();
+    s.sync.test_result = Some("连接正常，找到 2 个对象".into());
+    s.sync.running = false;
+}
+
+fn scene_search(s: &mut AppState) {
+    scene_home(s);
+    s.view = View::Notes;
+    s.search.mode = SearchMode::Body;
+    s.search.query = TextEdit::new("紫水晶");
+    s.refresh_search();
+    if let Some(idx) = s.active_tab {
+        if let Some(tab) = s.tabs.get_mut(idx) {
+            tab.mode = EditorMode::Preview;
+        }
+        s.load_editor_for_active();
+    }
+}
+
+fn scene_daily(s: &mut AppState) {
+    scene_home(s);
+    s.view = View::Notes;
+    s.open_daily();
+}
+
+pub fn poll(s: &mut AppState, t: f64, _tx: &mut Tx) -> bool {
+    let mut changed = false;
+
+    // 1. Editor buffer -> active tab draft.
+    if let Some(id) = s.editor_tab {
+        if let Some(idx) = s.tabs.iter().position(|tb| tb.id == id) {
+            if s.tabs[idx].mode == EditorMode::Edit && s.tabs[idx].draft != s.editor.text {
+                s.tabs[idx].draft = s.editor.text.clone();
+                s.tabs[idx].dirty = true;
+                s.last_edit_time = Some(t);
+                changed = true;
+            }
+        }
+    }
+
+    // 2. Autosave: 2s debounce, dirty only (when enabled in settings).
+    if let Some(last) = s.last_edit_time.filter(|_| s.config.autosave) {
+        if t - last >= 2.0 {
+            if let Some(idx) = s.active_tab {
+                if s.tabs.get(idx).is_some_and(|tb| tb.dirty) {
+                    s.save_tab_if_dirty(idx);
+                    changed = true;
+                    // Saving sets `last_edit_time = None`.
+                }
+            }
+            s.last_edit_time = None;
+        }
+    }
+
+    // 2b. Body search debounce: 150ms after the first keystroke of a burst.
+    if let Some(since) = s.search.pending_at {
+        if since == f64::NEG_INFINITY {
+            s.search.pending_at = Some(t);
+            changed = true;
+        } else if t - since >= 0.15 {
+            s.refresh_search();
+            changed = true;
+        }
+    }
+
+    // 3. Git auto-commit: 2s debounce after save.
+    if let Some((name, since)) = s.git.pending.clone() {
+        if since == f64::NEG_INFINITY {
+            s.git.pending = Some((name, t));
+        } else if t - since >= 2.0 {
+            if let Some(root) = s.vault.as_ref().map(|v| v.root.clone()) {
+                let time = chrono::Local::now().format("%H:%M:%S").to_string();
+                let msg = crate::git::auto_commit_message(&name, &time);
+                match crate::git::commit_all(&root, &msg) {
+                    Ok(sha) => {
+                        s.git.last_commit = Some(sha);
+                        s.set_toast(format!("Git 已提交: {msg}"));
+                    }
+                    Err(e) => {
+                        s.set_toast(format!("Git 提交失败: {e}"));
+                    }
+                }
+            }
+            s.git.pending = None;
+            changed = true;
+        }
+    }
+
+    // 4. MCP connection test result.
+    if let Some(slot) = s.mcp_task.clone() {
+        let taken = slot.lock().ok().and_then(|mut g| g.take());
+        if let Some((name, res)) = taken {
+            if let Some(srv) = s.mcp.iter_mut().find(|x| x.name == name) {
+                srv.status = match res {
+                    Ok(tools) => McpStatus::Connected(tools),
+                    Err(e) => McpStatus::Error(e),
+                };
+            }
+            s.mcp_task = None;
+            changed = true;
+        }
+    }
+
+    // 5. AI streaming task.
+    if s.ai.streaming {
+        if let Some(task) = s.ai.task.clone() {
+            let (delta, done, error) = {
+                match task.lock() {
+                    Ok(g) => (g.delta.clone(), g.done, g.error.clone()),
+                    Err(_) => (String::new(), true, Some("AI 任务状态异常".into())),
+                }
+            };
+            if let Some(last) = s.ai.messages.last_mut() {
+                if last.role == "assistant" && !last.error && last.content != delta {
+                    last.content = delta;
+                    changed = true;
+                }
+            }
+            if done {
+                s.ai.streaming = false;
+                s.ai.task = None;
+                if let Some(err) = error {
+                    s.ai.last_error = Some(err.clone());
+                    s.ai.messages.push(AiMessage::error(err.clone()));
+                    s.notify_event(NotifyEvent::AiError, err);
+                }
+                changed = true;
+            }
+        }
+    }
+
+    // 5b. Portable update check/download task (started from `init`, not tied to frames).
+    if let Some(slot) = s.update.task.clone() {
+        let taken = slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(ev) = taken {
+            s.apply_update_event(ev);
+            changed = true;
+        }
+    }
+
+    // 6. S3 sync task.
+    if let Some(slot) = s.sync.slot.take() {
+        let taken = slot.lock().ok().and_then(|mut g| g.take());
+        match taken {
+            Some(Ok(report)) => {
+                s.finish_sync_ui(&report);
+                if report.errors.is_empty() {
+                    let text = report.summary();
+                    s.notify_event(NotifyEvent::SyncComplete, format!("RuneNote {text}"));
+                } else {
+                    s.notify_event(NotifyEvent::SyncFailed, format!("RuneNote {}", report.summary()));
+                }
+                changed = true;
+            }
+            Some(Err(e)) => {
+                s.sync.running = false;
+                s.sync.last_summary = format!("同步失败: {e}");
+                s.set_toast(format!("同步失败: {e}"));
+                s.notify_event(NotifyEvent::SyncFailed, format!("RuneNote 同步失败: {e}"));
+                changed = true;
+            }
+            None => s.sync.slot = Some(slot),
+        }
+    }
+
+    // 7. S3 connection test.
+    if let Some(slot) = s.sync.test_slot.take() {
+        let taken = slot.lock().ok().and_then(|mut g| g.take());
+        match taken {
+            Some(Ok(n)) => {
+                s.sync.test_result = Some(format!("连接正常，找到 {n} 个对象"));
+                changed = true;
+            }
+            Some(Err(e)) => {
+                s.sync.test_result = Some(format!("连接失败: {e}"));
+                changed = true;
+            }
+            None => s.sync.test_slot = Some(slot),
+        }
+    }
+
+    // 7b. AI connection test (GET /models).
+    if let Some(slot) = s.ai_test_slot.take() {
+        let taken = slot.lock().ok().and_then(|mut g| g.take());
+        match taken {
+            Some(Ok(models)) => {
+                let joined = if models.is_empty() { "（空列表）".to_string() } else { models.join(", ") };
+                s.ai_test_result = Some(format!("连接正常，模型: {joined}"));
+                changed = true;
+            }
+            Some(Err(e)) => {
+                s.ai_test_result = Some(format!("连接失败: {e}"));
+                changed = true;
+            }
+            None => s.ai_test_slot = Some(slot),
+        }
+    }
+
+    // 8. Telegram notification result.
+    let taken = s.notify_slot.lock().ok().and_then(|mut g| g.take());
+    if let Some(res) = taken {
+        s.notify_result = Some(match res {
+            Ok(()) => "发送成功".into(),
+            Err(e) => format!("失败: {e}"),
+        });
+        changed = true;
+    }
+
+    // 9. Toast expiry.
+    if let Some(msg) = s.toast.clone() {
+        let _ = msg;
+        let deadline = match s.toast_until {
+            Some(d) => d,
+            None => {
+                s.toast_until = Some(t + 2.5);
+                t + 2.5
+            }
+        };
+        if t > deadline {
+            s.toast = None;
+            s.toast_until = None;
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if ev.is_command('k') || ev.is_command('p') {
+        s.palette_open = true;
+        s.palette_query = TextEdit::new("");
+        s.palette_index = 0;
+        return true;
+    }
+    if ev.is_command('o') {
+        s.quick_open = true;
+        s.quick_query = TextEdit::new("");
+        s.quick_index = 0;
+        return true;
+    }
+    if ev.is_command('d') {
+        s.view = View::Notes;
+        s.open_daily();
+        return true;
+    }
+    if ev.is_command('s') {
+        if s.save_active() {
+            // keep quiet; save_active already toasts
+        } else {
+            s.set_toast("已保存");
+        }
+        return true;
+    }
+    if ev.is_command('t') {
+        s.view = View::Notes;
+        s.new_note();
+        return true;
+    }
+    if ev.is_command('e') {
+        s.view = View::Notes;
+        s.toggle_mode();
+        return true;
+    }
+    if ev.is_command('w') {
+        if let Some(idx) = s.active_tab {
+            s.close_tab(idx);
+        }
+        return true;
+    }
+    if ev.is_command(',') {
+        s.settings_open = true;
+        return true;
+    }
+    if ev.key == Key::Escape {
+        let mut hit = false;
+        if s.palette_open {
+            s.palette_open = false;
+            hit = true;
+        } else if s.quick_open {
+            s.quick_open = false;
+            hit = true;
+        } else if s.note_menu_open {
+            s.note_menu_open = false;
+            s.note_menu_target = None;
+            hit = true;
+        } else if s.mcp_form.open {
+            s.mcp_form.open = false;
+            hit = true;
+        } else if s.rename_open {
+            s.rename_open = false;
+            hit = true;
+        } else if s.delete_confirm {
+            s.delete_confirm = false;
+            hit = true;
+        } else if s.settings_open {
+            s.settings_open = false;
+            hit = true;
+        } else if s.skill_delete_confirm {
+            s.skill_delete_confirm = false;
+            hit = true;
+        }
+        return hit;
+    }
+    if s.palette_open {
+        let count = crate::state::filtered_commands(&s.palette_query.text).len();
+        match ev.key {
+            Key::Down => {
+                if count > 0 {
+                    s.palette_index = (s.palette_index + 1).min(count - 1);
+                }
+                return true;
+            }
+            Key::Up => {
+                s.palette_index = s.palette_index.saturating_sub(1);
+                return true;
+            }
+            Key::Enter => {
+                view::palette::run_selected_command(s);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if s.quick_open {
+        let count = match &s.vault {
+            Some(v) => {
+                let q = s.quick_query.text.trim();
+                if q.is_empty() {
+                    v.notes.len().min(20)
+                } else {
+                    crate::search::filter_notes(&v.notes, q).len()
+                }
+            }
+            None => 0,
+        };
+        match ev.key {
+            Key::Down => {
+                if count > 0 {
+                    s.quick_index = (s.quick_index + 1).min(count - 1);
+                }
+                return true;
+            }
+            Key::Up => {
+                s.quick_index = s.quick_index.saturating_sub(1);
+                return true;
+            }
+            Key::Enter => {
+                view::palette::open_selected_quick(s);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
