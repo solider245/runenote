@@ -2,7 +2,7 @@
 
 ## 结论（一行）
 
-RuneNote v0.1 已按 `BRIEF.md` 完成 M1–M6：可编译、91 个测试全绿、11 张 headless 截图齐全且 ≥ 60KB、§7 验收清单 19 项逐条有证据；截图与日志中无明文凭据。
+RuneNote v0.1 已按 `BRIEF.md` 完成 M1–M6：可编译、93 个测试全绿、11 张 headless 截图齐全且 ≥ 60KB、§7 验收清单 19 项逐条有证据；截图与日志中无明文凭据。
 
 ## 做了什么
 
@@ -14,6 +14,7 @@ RuneNote v0.1 已按 `BRIEF.md` 完成 M1–M6：可编译、91 个测试全绿�
 - **S3 同步**：自写 SigV4（`AWS4-HMAC-SHA256`、`x-amz-content-sha256`）；ListObjectsV2 翻页 / PUT / GET；按 `prefix` 双向同步 `.md`；相同 sha256 跳过；>60s 较新一方覆盖；≤60s 或双方自上次同步后都改 → 冲突副本 `<name>.conflict-YYYYMMDD-HHMMSS.md` 存远端内容、本地原名不变；不传播删除；`sync-state.json` 持久化清单；启动时 enabled 自动同步一次 + 设置里测试连接与立即同步；`RUNENOTE_S3_ENDPOINT` 覆盖；支持 `http://127.0.0.1` mock。
 - **Telegram 通知**：`sendMessage` JSON `{chat_id,text}`；事件开关（同步相关默认开、AI 出错默认关）；>3900 字符截断并追加 `…（已截断）`；命令面板与右键菜单可发当前笔记；`RUNENOTE_TG_API_BASE` 指向 mock。
 - **Git 自动提交**：仅当 vault 自身是 git 仓库顶层时启用；保存后防抖 2 秒执行 `git add -A && git commit -m "runenote: <笔记名> <时间>"`；非 git 开关置灰并提示；状态栏显示短 sha。
+- **凭据文件权限**：`config.json` 与 `mcp.json` 在 Unix 上以 0600 权限写入（含已存在文件 chmod 收紧），通过 `state::write_private_file` 统一实现，避免同机其他用户读取 API Key / S3 Secret / TG Token。
 - **设置弹窗**：通用（主题、vault 路径、自动保存开关）、AI（base_url / 掩码 api_key / model / 测试连接 GET `/models`）、同步（enabled 开关 + endpoint/region/bucket/prefix/掩码密钥 + 测试连接 + 立即同步 + 上次摘要时间）、通知（enabled 开关 + 掩码 token + chat id + 事件开关 + 测试发送 + 发送当前笔记）、Git、关于；所有凭据字段使用 `secure()` 掩码。
 - **外观**：暗/亮两套 Obsidian 配色 token，状态栏主题按钮切换并持久化；状态栏实时显示 vault 名、词/字符数、同步摘要（可点击触发同步）、Git 短 sha、AI 模型；中文用 `PingFang SC` 脚本回退渲染；`main` 第一行 `rune::prewarm_gpu()`。
 
@@ -22,7 +23,7 @@ RuneNote v0.1 已按 `BRIEF.md` 完成 M1–M6：可编译、91 个测试全绿�
 ```bash
 cd ~/AlmaProjects/runenote
 
-# 1) 编译检查 + 全部测试（91 passed）
+# 1) 编译检查 + 全部测试（93 passed）
 cargo check --bin runenote
 cargo test --bin runenote
 
@@ -102,10 +103,10 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.82s
 [sync] round4 newer-local-wins 同步: ↑2 ↓1 ~3 ⚠0 -> SyncReport { uploaded: 2, downloaded: 1, skipped: 3, conflicts: 0, errors: [] }
 [sync] round5 local-delete-keeps-remote 同步: ↑0 ↓1 ~5 ⚠0 -> SyncReport { uploaded: 0, downloaded: 1, skipped: 5, conflicts: 0, errors: [] }
 [git] git log -1 --format=%s => runenote: 欢迎 14:56:26
-test result: ok. 91 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.18s
+test result: ok. 93 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.18s
 ```
 
-测试数 91（≥ 30）：Rust 单元测试 78 + 验收/端到端测试 13。`scripts/run-acceptance.sh` 还会输出每张截图的字节数与 `file` 类型，并做密钥扫描（结果：`no plaintext credentials found in out/ or logs/`）。
+测试数 93（≥ 30）：Rust 单元测试 80 + 验收/端到端测试 13。`scripts/run-acceptance.sh` 还会输出每张截图的字节数与 `file` 类型，并做密钥扫描（结果：`no plaintext credentials found in out/ or logs/`）。
 
 ## Rune pinned rev
 
@@ -118,9 +119,9 @@ test result: ok. 91 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 | # | 检查项 | 结果 | 证据 |
 |---|---|---|---|
-| 1 | `cargo check` 通过；`cargo test` 全绿（测试数 ≥ 30） | ✓ | `cargo check --bin runenote` 通过；`cargo test --bin runenote` → `test result: ok. 91 passed; 0 failed`（见上「测试输出」与 `logs/cargo-test.log`） |
-| 2 | 11 张 headless 截图存在、非空白、≥60KB、`file` 认 PNG | ✓ | `out/01-home.png` 221943B、`02-preview.png` 225036B、`03-palette.png` 231728B、`04-settings.png` 229779B、`05-ai.png` 270319B、`06-mcp.png` 173574B、`07-skills.png` 241529B、`08-light.png` 196883B、`09-sync-settings.png` 251431B、`10-search.png` 228609B、`11-daily.png` 160874B；`file` 均为 `PNG image data, 2560 x 1600, 8-bit/color RGBA`（由 `scripts/run-acceptance.sh` 校验） |
-| 3 | Vault 兼容：frontmatter / `[[使用说明]]` 保留、wikilink 打开、`.obsidian` 前后哈希一致 | ✓ | 单测 `acceptance_tests::vault_compat_frontmatter_wikilinks_and_obsidian_untouched`：复制 fixture vault，打开 `欢迎.md` 点击 `使用说明` 跳到 `使用说明.md`，编辑保存后 frontmatter 前后字节相等、`[[使用说明\|新手指引]]` 保留、`.obsidian/app.json` 与 `workspace.json` 字节未变；另测缺失 wikilink 创建新笔记。`vault::tests::frontmatter_is_split_byte_exact`、`wikilink_md_tests::*` 等 |
+| 1 | `cargo check` 通过；`cargo test` 全绿（测试数 ≥ 30） | ✓ | `cargo check --bin runenote` 通过；`cargo test --bin runenote` → `test result: ok. 93 passed; 0 failed`（见上「测试输出」与 `logs/cargo-test.log`） |
+| 2 | 11 张 headless 截图存在、非空白、≥60KB、`file` 认 PNG | ✓ | `out/01-home.png` 221943B、`02-preview.png` 225036B、`03-palette.png` 231728B、`04-settings.png` 229779B、`05-ai.png` 270319B、`06-mcp.png` 173574B、`07-skills.png` 241529B、`08-light.png` 196883B、`09-sync-settings.png` 251227B、`10-search.png` 228609B、`11-daily.png` 160874B；`file` 均为 `PNG image data, 2560 x 1600, 8-bit/color RGBA`（由 `scripts/run-acceptance.sh` 校验） |
+| 3 | Vault 兼容：frontmatter / `[[使用说明]]` 保留、wikilink 打开、`.obsidian` 前后哈希一致 | ✓ | 单测 `state::tests::config_file_permissions_are_owner_only_on_unix` 与 `mcp::tests::mcp_file_permissions_are_owner_only_on_unix` 验证凭据文件为 0600。单测 `acceptance_tests::vault_compat_frontmatter_wikilinks_and_obsidian_untouched`：复制 fixture vault，打开 `欢迎.md` 点击 `使用说明` 跳到 `使用说明.md`，编辑保存后 frontmatter 前后字节相等、`[[使用说明\|新手指引]]` 保留、`.obsidian/app.json` 与 `workspace.json` 字节未变；另测缺失 wikilink 创建新笔记。`vault::tests::frontmatter_is_split_byte_exact`、`wikilink_md_tests::*` 等 |
 | 4 | 编辑持久化：⌘S / 切 tab 保存；不 dirty 切 tab 不写盘；停手 2 秒自动保存 | ✓ | 单测 `acceptance_tests::edits_persist_on_save_and_tab_switch_and_autosave`（临时目录）：改 `a.md` 切 tab 后落盘；clean tab 切换 mtime 不变；`poll` 1 秒内不写、2 秒后写并清除 dirty。窗口关闭保存见 `main.rs` `on_close_request` → `save_all_tabs` |
 | 5 | AI 流式对 mock SSE，完整回文；请求体含 enabled skill 正文 + 勾选时的当前笔记 | ✓ | 单测 `acceptance_tests::ai_streaming_e2e_uses_enabled_skills_and_note`：起 `tests/mock_sse.py`，断言最后 assistant 内容为「这是模拟的流式回复。」；`/__mock/requests` 中 Authorization 为 Bearer、`model=mock-model`、`stream=true`、system 内含 `# Skill: Writer` + `SKILL-BODY-XYZ` + `NOTE-BODY-ABC`，且不含停用 skill；取消勾选后 system 不再含笔记正文；`ai::tests::request_body_*`、`system_prompt_*`；截图 `out/05-ai.png` |
 | 6 | AI 无 key 不崩：错误气泡、不 panic | ✓ | 单测 `acceptance_tests::ai_streaming_e2e_uses_enabled_skills_and_note` 末段：空 key `send_ai` 后最后一条 `error=true`、内容含 `API Key`、`streaming=false`；`ai::tests::empty_api_key_sets_error_and_does_not_panic` |

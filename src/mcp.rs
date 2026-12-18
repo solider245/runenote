@@ -96,7 +96,8 @@ pub fn save_mcp(path: &Path, servers: &[McpServer]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::write(path, render_mcp_json(servers)).map_err(|e| e.to_string())
+    let text = render_mcp_json(servers);
+    crate::state::write_private_file(path, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 pub fn parse_args_field(s: &str) -> Vec<String> {
@@ -218,6 +219,22 @@ fn wait_response(rx: &mpsc::Receiver<String>, id: u64, deadline: Instant) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_file_permissions_are_owner_only_on_unix() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("runenote-mcp-perm-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("mcp.json");
+            save_mcp(&path, &[McpServer::new("a", "cmd", vec![], Default::default())]).unwrap();
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn mcp_json_roundtrip_add_update_delete() {

@@ -212,15 +212,51 @@ pub fn load_config(dir: &Path) -> Config {
         .unwrap_or_default()
 }
 
+/// Write a file readable/writable only by the current user (0600 on Unix). Used for
+/// files that can contain credentials (config.json, mcp.json).
+pub fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 pub fn save_config(dir: &Path, cfg: &Config) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(config_path(dir), text).map_err(|e| e.to_string())
+    write_private_file(&config_path(dir), text.as_bytes()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_file_permissions_are_owner_only_on_unix() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("runenote-perm-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            save_config(&dir, &Config::default()).unwrap();
+            let mode = fs::metadata(config_path(&dir)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn config_round_trip_preserves_all_fields() {

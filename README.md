@@ -7,7 +7,7 @@ Obsidian-style notes app built on [Rune](https://github.com/anomalyco/rune) — 
 ## 快速开始
 
 ```bash
-# 检查 + 测试（91 个测试，含 mock S3/TG/SSE/MCP 端到端）
+# 检查 + 测试（93 个测试，含 mock S3/TG/SSE/MCP 端到端）
 cargo check --bin runenote
 cargo test --bin runenote
 
