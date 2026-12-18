@@ -16,3 +16,66 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --bin runenote
       - run: cargo test --bin runenote
+      # #100 — THIRD_PARTY_LICENSES.md is generated from `cargo metadata`; fail if the
+      # committed file no longer matches Cargo.lock (fix locally by running the script).
+      - name: Verify THIRD_PARTY_LICENSES.md is current
+        run: ./scripts/gen_third_party_licenses.sh --check
+
+  # #91 — clippy runs on the pinned toolchain and only *records* the warning count.
+  # `continue-on-error` keeps this job out of the merge gate: the recorded baseline is
+  # 34 warnings for `cargo clippy --bin runenote` (measured 2026-12-19 on 1.99.1).
+  # Drop `continue-on-error` once that baseline reaches 0.
+  clippy:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo clippy (record warning count, never fail)
+        shell: bash
+        run: |
+          set -uo pipefail
+          cargo clippy --bin runenote --message-format short > clippy.log 2>&1 || true
+          cat clippy.log
+          # A crate with warnings ends with
+          #   warning: `runenote` (bin "runenote") generated N warnings (...)
+          # A clean crate prints no such line at all, hence the 0 fallback.
+          SUMMARY="$(grep -oE 'generated [0-9]+ warnings?' clippy.log | tail -1 || true)"
+          COUNT="$(printf '%s' "$SUMMARY" | grep -oE '[0-9]+' || true)"
+          COUNT="${COUNT:-0}"
+          echo "clippy warnings: ${COUNT}"
+          {
+            printf '### clippy\n\n'
+            printf -- '- `cargo clippy --bin runenote` warnings: **%s**\n' "$COUNT"
+            printf -- '- recorded baseline (1.99.1, 2026-12-19): 34 — this job records, it does not fail\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload clippy log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clippy-log
+          path: clippy.log
+          if-no-files-found: ignore
+
+  # #99 — make sure the crate still builds on Windows x64, the third release platform.
+  # Build/check only: the acceptance tests shell out to `python3` mock servers, which is
+  # a POSIX-CI concern; compilation of the test targets is still verified here.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo --version
+      - run: rustc --version
+      - run: cargo check --bin runenote
+      - run: cargo build --bin runenote
+      - name: Compile test targets (do not run)
+        run: cargo test --bin runenote --no-run

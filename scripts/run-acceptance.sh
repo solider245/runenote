@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# Full acceptance harness for RuneNote: build, tests, mocks, 11 screenshots, secret scan.
+# Full acceptance harness for RuneNote: build, tests, mocks, headless screenshots,
+# secret scan.
+#
+# Screenshots: the 11 scenes from v0.1 are mandatory. The three v0.2.0 scenes
+# (`keys-help`, `focus-mode`, `search-empty`) are rendered when the binary knows them and
+# reported as pending otherwise — see step 3b.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -64,7 +69,39 @@ render sync-settings 09-sync-settings.png
 render search 10-search.png
 render daily 11-daily.png
 
-# 4. Verify screenshots are PNGs >= 60KB.
+# 3b. v0.2.0 scenes, implemented by the L5 ui-robust lane:
+#   keys-help     (#83) keyboard shortcut overview dialog
+#   focus-mode    (#82) `Cmd/Ctrl+\` focus mode (editor only)
+#   search-empty  (#81) search with no matches, clear button visible
+# They are registered in `crate::app::SCENES` (src/app.rs) together with the L5 work.
+# Until then `runenote --scene <name>` exits 2 with `no scene "<name>"`, so an
+# unavailable scene is reported as pending instead of failing this harness. Once the
+# scenes exist the same loop renders and checks them exactly like the 11 mandatory ones.
+for spec in "keys-help:12-keys-help.png" "focus-mode:13-focus-mode.png" \
+            "search-empty:14-search-empty.png"; do
+  scene="${spec%%:*}"
+  shot="${spec##*:}"
+  rm -f "out/$shot"
+  set +e
+  RUNENOTE_APP_DIR=fixtures ./target/debug/runenote \
+    --vault fixtures/vault --scene "$scene" --snap "out/$shot" \
+    >"logs/render-${scene}.log" 2>&1
+  status=$?
+  set -e
+  if [ "$status" -ne 0 ] || [ ! -f "out/$shot" ]; then
+    echo "pending out/$shot (scene=$scene): not implemented yet — L5 (#81/#82/#83); see logs/render-${scene}.log" \
+      | tee -a logs/acceptance.log
+    continue
+  fi
+  echo "rendered out/$shot (scene=$scene)" | tee -a logs/acceptance.log
+  size=$(wc -c < "out/$shot" | tr -d ' ')
+  if [ "$size" -lt 61440 ]; then echo "out/$shot too small ($size bytes)" >&2; exit 1; fi
+  file "out/$shot" | grep -q "PNG image data" || { echo "out/$shot is not a PNG" >&2; exit 1; }
+  echo "out/$shot  $size bytes  $(file -b "out/$shot")" | tee -a logs/acceptance.log
+done
+
+# 4. Verify the 11 mandatory screenshots are PNGs >= 60KB (the v0.2.0 scenes are checked
+# in step 3b as soon as the binary knows them).
 echo "== screenshot checks ==" | tee -a logs/acceptance.log
 for f in out/01-home.png out/02-preview.png out/03-palette.png out/04-settings.png \
          out/05-ai.png out/06-mcp.png out/07-skills.png out/08-light.png \

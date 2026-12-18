@@ -1,0 +1,23 @@
+# rustfmt configuration for RuneNote (#97).
+#
+# Only stable options live here: `cargo fmt` on the pinned toolchain (1.99.1) must not
+# print "Warning: can't set `…` on stable". `cargo fmt --check` is intentionally NOT a CI
+# gate yet (the v0.1 code predates this file); run `cargo fmt` per-lane before formatting
+# shared files such as `src/state.rs` and `src/view/settings.rs`.
+
+edition = "2024"
+max_width = 100
+tab_spaces = 4
+hard_tabs = false
+newline_style = "Unix"
+
+# Import/module tidiness: keeps `use` blocks stable so parallel lanes don't fight.
+reorder_imports = true
+reorder_modules = true
+
+# Idiomatic shorthands.
+use_field_init_shorthand = true
+use_try_shorthand = true
+
+# Match statements in this repo keep the closing brace on its own line.
+match_block_trailing_comma = false
