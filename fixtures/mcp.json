@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "mock": {
+      "command": "python3",
+      "args": ["tests/mock_mcp.py"],
+      "env": {}
+    }
+  }
+}
