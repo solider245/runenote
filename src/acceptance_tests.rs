@@ -53,31 +53,48 @@ fn free_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
+static MOCK_LOCK: Mutex<()> = Mutex::new(());
+
 struct MockServer {
     child: Child,
     port: u16,
+    /// Held for the server's lifetime: two mocks alive at once can grab the same free port and
+    /// then answer each other's requests (tests would see another test's objects/messages).
+    _guard: std::sync::MutexGuard<'static, ()>,
 }
 
 impl MockServer {
     fn start(script: &str) -> Self {
-        let port = free_port();
-        let child = Command::new("python3")
-            .arg(repo_root().join(script))
-            .arg(port.to_string())
-            .current_dir(repo_root())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap_or_else(|e| panic!("spawn {script}: {e}"));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return Self { child, port };
+        let guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Parallel tests race for free ports: if the child dies (its port was taken by another
+        // test's mock) we would silently adopt that other server. Retry with a fresh port.
+        for _ in 0..5 {
+            let port = free_port();
+            let mut child = Command::new("python3")
+                .arg(repo_root().join(script))
+                .arg(port.to_string())
+                .current_dir(repo_root())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap_or_else(|e| panic!("spawn {script}: {e}"));
+            // Give a bind failure time to surface before trusting the port.
+            std::thread::sleep(Duration::from_millis(80));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break; // child exited (bind failure): try another port
+                }
+                if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                    return Self { child, port, _guard: guard };
+                }
+                std::thread::sleep(Duration::from_millis(25));
             }
-            std::thread::sleep(Duration::from_millis(25));
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        panic!("mock server {script} did not start on port {port}");
+        panic!("mock server {script} did not start");
     }
 
     fn base(&self) -> String {
@@ -1016,6 +1033,7 @@ fn s3_sync_e2e_two_rounds_and_conflict_delete_rules() {
         prefix: "runenote/".into(),
         access_key: "fixture-access-key".into(),
         secret_key: "fixture-secret-key".into(),
+        delete_remote: false,
     };
     let client = crate::sync::S3Client::from_config(&cfg);
     let mut manifest = crate::sync::SyncManifest::default();
@@ -1177,19 +1195,26 @@ fn telegram_e2e_mock_payload_events_and_truncation() {
         serde_json::from_str(&http_get(&format!("{}/__mock/messages", mock.base()))).unwrap();
     assert_eq!(msgs["messages"].as_array().unwrap().len(), before);
 
-    // Send current note: >3900 chars truncated with marker.
+    // Send current note: >3900 chars is split into several messages, nothing is truncated.
     s.open_note("long.md");
     s.send_current_note_to_telegram();
     assert!(wait_for(Duration::from_secs(3), || {
         let m: serde_json::Value =
             serde_json::from_str(&http_get(&format!("{}/__mock/messages", mock.base()))).unwrap();
-        m["messages"].as_array().unwrap().len() > before
+        m["messages"].as_array().unwrap().len() >= before + 2
     }));
     let msgs: serde_json::Value =
         serde_json::from_str(&http_get(&format!("{}/__mock/messages", mock.base()))).unwrap();
-    let text = msgs["messages"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap().to_string();
-    assert!(text.ends_with("…（已截断）"));
-    assert_eq!(text.chars().filter(|c| *c == 'x').count(), 3900);
+    let parts: Vec<String> = msgs["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .skip(before)
+        .map(|m| m["text"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(parts.len(), 2, "4000 chars split in two: {parts:?}");
+    assert!(parts.iter().all(|p| p.chars().count() <= 3900));
+    assert_eq!(parts.concat().chars().filter(|c| *c == 'x').count(), 4000, "no text lost");
     let chat = msgs["messages"].as_array().unwrap().last().unwrap()["chat_id"].as_str().unwrap().to_string();
     assert_eq!(chat, "10001");
 
@@ -1507,5 +1532,487 @@ fn rename_through_state_cleans_illegal_windows_characters() {
     assert_eq!(new_rel, "笔记_一_.md");
     assert!(vault.join("笔记_一_.md").exists());
     assert_eq!(s.active_tab().unwrap().note_path, "笔记_一_.md");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
+// L4: Sync / Telegram / Git
+// ---------------------------------------------------------------------------
+
+fn l4_sync_config(base: &str, prefix: &str) -> SyncConfig {
+    SyncConfig {
+        enabled: true,
+        endpoint: base.to_string(),
+        region: "us-east-1".into(),
+        bucket: "runenote-l4".into(),
+        prefix: prefix.to_string(),
+        access_key: "fixture-access-key".into(),
+        secret_key: "fixture-secret-key".into(),
+        delete_remote: false,
+    }
+}
+
+// #48 4 workers + #50 progress counters + #51 cancel + #53 prefix + #56 .MD + #58 manifest prune.
+#[test]
+fn sync_l4_parallel_progress_cancel_prefix_uppercase_and_prune() {
+    let mock = MockServer::start("tests/mock_s3.py");
+    http_post(&format!("{}/__mock/reset", mock.base()), "{}");
+    let root = tmp_dir("sync-l4");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+
+    // #53: a leading slash and a missing trailing slash both normalize to "runenote-l4/".
+    let cfg = l4_sync_config(&mock.base(), "/runenote-l4");
+    let client = crate::sync::S3Client::from_config(&cfg);
+    assert_eq!(client.prefix, "runenote-l4/");
+
+    for i in 0..10 {
+        fs::write(vault.join(format!("n{i}.md")), format!("note {i}\n")).unwrap();
+    }
+    // #56: uppercase suffix is a note too.
+    fs::write(vault.join("BIG.MD"), "upper case suffix\n").unwrap();
+
+    let mut manifest = crate::sync::SyncManifest::default();
+    // #58: a manifest entry whose file exists neither locally nor remotely.
+    manifest
+        .files
+        .insert("gone.md".into(), crate::sync::SyncFile { sha256: "dead".into(), last_synced_mtime: 1 });
+
+    let progress = crate::sync::SyncProgress::default();
+    let opts = crate::sync::SyncOptions { delete_remote: false };
+    let r = crate::sync::sync_vault_with(&vault, &client, &mut manifest, "20261219-100000", &opts, Some(&progress))
+        .unwrap();
+    println!("[sync-l4] {r:?}");
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!((r.total, r.processed), (11, 11), "progress counters: {r:?}");
+    assert_eq!(r.progress_label(), "11/11");
+    assert_eq!(r.uploaded, 11);
+    assert_eq!(progress.snapshot(), (11, 11));
+    assert!(!progress.active.load(Ordering::SeqCst), "progress is finished");
+    let objs = http_get(&format!("{}/__mock/objects", mock.base()));
+    assert!(objs.contains("runenote-l4/BIG.MD"), "uppercase .MD uploaded: {objs}");
+    assert!(objs.contains("runenote-l4/n9.md"));
+    assert_eq!(r.pruned, 1, "stale manifest entry dropped: {r:?}");
+    assert!(!manifest.files.contains_key("gone.md"));
+    assert!(manifest.files.contains_key("BIG.MD"));
+    // Every file was PUT exactly once; the four workers kept the run parallel but complete.
+    let stats: serde_json::Value = serde_json::from_str(&http_get(&format!("{}/__mock/stats", mock.base()))).unwrap();
+    assert_eq!(stats["put"].as_u64(), Some(11), "{stats}");
+
+    // #51: a cancelled run stops before doing any work and says so.
+    let mut m2 = crate::sync::SyncManifest::default();
+    let p2 = crate::sync::SyncProgress::default();
+    p2.start();
+    p2.cancel();
+    let r2 = crate::sync::sync_vault_with(&vault, &client, &mut m2, "20261219-100100", &opts, Some(&p2)).unwrap();
+    println!("[sync-l4] cancelled {r2:?}");
+    assert!(r2.cancelled, "{r2:?}");
+    assert_eq!(r2.uploaded, 0);
+    assert_eq!(r2.processed, 0);
+    assert_eq!(r2.total, 11);
+    assert!(r2.summary().contains("已取消"), "{}", r2.summary());
+    let _ = fs::remove_dir_all(&root);
+}
+
+// #57 "delete syncs to remote" is opt-in: default restores the note, the switch removes it.
+#[test]
+fn sync_l4_delete_remote_is_opt_in() {
+    let mock = MockServer::start("tests/mock_s3.py");
+    http_post(&format!("{}/__mock/reset", mock.base()), "{}");
+    let root = tmp_dir("sync-l4-del");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    let cfg = l4_sync_config(&mock.base(), "runenote-l4/");
+    assert!(!cfg.delete_remote, "off by default");
+    let client = crate::sync::S3Client::from_config(&cfg);
+    let mut manifest = crate::sync::SyncManifest::default();
+    fs::write(vault.join("a.md"), "A\n").unwrap();
+    fs::write(vault.join("b.md"), "B\n").unwrap();
+    let r1 = crate::sync::sync_vault(&vault, &client, &mut manifest, "s1").unwrap();
+    assert_eq!(r1.uploaded, 2, "{r1:?}");
+
+    // Default (off): a local delete restores the note from the bucket.
+    fs::remove_file(vault.join("a.md")).unwrap();
+    let r2 = crate::sync::sync_vault(&vault, &client, &mut manifest, "s2").unwrap();
+    println!("[sync-l4] delete-off {r2:?}");
+    assert!(r2.errors.is_empty(), "{r2:?}");
+    assert_eq!(r2.deleted_remote, 0);
+    assert_eq!(r2.downloaded, 1, "{r2:?}");
+    assert!(vault.join("a.md").exists(), "restored from the bucket");
+    let objs = http_get(&format!("{}/__mock/objects", mock.base()));
+    assert!(objs.contains("runenote-l4/a.md"));
+
+    // Switch on: the same local delete removes the remote object and the manifest entry.
+    fs::remove_file(vault.join("b.md")).unwrap();
+    let opts = crate::sync::SyncOptions { delete_remote: true };
+    let progress = crate::sync::SyncProgress::default();
+    let mut m2 = manifest.clone();
+    assert!(m2.files.contains_key("b.md"));
+    let r3 = crate::sync::sync_vault_with(&vault, &client, &mut m2, "s3", &opts, Some(&progress)).unwrap();
+    println!("[sync-l4] delete-on {r3:?}");
+    assert!(r3.errors.is_empty(), "{r3:?}");
+    assert_eq!(r3.deleted_remote, 1, "{r3:?}");
+    assert!(r3.summary().contains("🗑1"), "{}", r3.summary());
+    let objs = http_get(&format!("{}/__mock/objects", mock.base()));
+    assert!(!objs.contains("runenote-l4/b.md"), "remote copy deleted: {objs}");
+    assert!(!m2.files.contains_key("b.md"), "manifest entry dropped with the deletion");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// #52 a 5xx is retried exactly once, then the run succeeds.
+#[test]
+fn sync_l4_retries_once_after_a_503() {
+    let mock = MockServer::start("tests/mock_s3.py");
+    http_post(&format!("{}/__mock/reset", mock.base()), "{}");
+    let root = tmp_dir("sync-l4-retry");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("a.md"), "A\n").unwrap();
+    let cfg = l4_sync_config(&mock.base(), "runenote-l4/");
+    let client = crate::sync::S3Client::from_config(&cfg);
+    let mut manifest = crate::sync::SyncManifest::default();
+    // The first object request answers 503; the single retry must succeed.
+    http_post(&format!("{}/__mock/fail?count=1&status=503", mock.base()), "{}");
+    let r = crate::sync::sync_vault(&vault, &client, &mut manifest, "s1").unwrap();
+    println!("[sync-l4] retry {r:?}");
+    assert!(r.errors.is_empty(), "the retry should have recovered: {r:?}");
+    assert_eq!(r.uploaded, 1);
+    let stats: serde_json::Value = serde_json::from_str(&http_get(&format!("{}/__mock/stats", mock.base()))).unwrap();
+    assert_eq!(stats["put"].as_u64(), Some(1), "one successful PUT after the injected 503: {stats}");
+
+    // Two failures on the same request are not retried a second time: the error surfaces.
+    // A single file keeps the two injected 503s on the same PUT (workers run in parallel).
+    http_post(&format!("{}/__mock/reset", mock.base()), "{}");
+    let single = root.join("vault-single");
+    fs::create_dir_all(&single).unwrap();
+    fs::write(single.join("c.md"), "C\n").unwrap();
+    let mut m3 = crate::sync::SyncManifest::default();
+    http_post(&format!("{}/__mock/fail?count=2&status=503", mock.base()), "{}");
+    let r2 = crate::sync::sync_vault(&single, &client, &mut m3, "s2").unwrap();
+    println!("[sync-l4] retry exhausted {r2:?}");
+    assert_eq!(r2.uploaded, 0, "second 503 is reported, not retried again: {r2:?}");
+    assert_eq!(r2.errors.len(), 1, "{r2:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// #59 split + #60 retry + #63 getMe test send + #64 60s merge, all against mock_tg.
+#[test]
+fn telegram_l4_getme_retry_merge_and_split() {
+    let mock = MockServer::start("tests/mock_tg.py");
+    http_post(&format!("{}/__mock/reset", mock.base()), "{}");
+    let _guard = ENV_LOCK.lock().unwrap();
+    let old = std::env::var("RUNENOTE_TG_API_BASE").ok();
+    unsafe { std::env::set_var("RUNENOTE_TG_API_BASE", mock.base()); }
+
+    let root = tmp_dir("tg-l4");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("short.md"), "hello tg l4").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.notify.enabled = true;
+    cfg.notify.bot_token = "fixture-bot-token".into();
+    cfg.notify.chat_id = "10001".into();
+    cfg.notify.on_sync = true;
+    cfg.notify.on_sync_fail = true;
+    let mut s = app_state(&app_dir, &vault, &cfg);
+
+    let messages = || -> Vec<serde_json::Value> {
+        let raw = http_get(&format!("{}/__mock/messages", mock.base()));
+        serde_json::from_str::<serde_json::Value>(&raw).unwrap()["messages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    // #63: the test button calls getMe first and names the bot in the message.
+    s.send_telegram_test();
+    assert!(wait_for(Duration::from_secs(5), || {
+        messages().iter().any(|m| m["text"].as_str().unwrap_or_default().contains("runenote_test_bot"))
+    }));
+    let sent = messages();
+    let text = sent.last().unwrap()["text"].as_str().unwrap().to_string();
+    assert!(text.contains("@runenote_test_bot"), "bot name missing: {text}");
+    assert_eq!(sent.last().unwrap()["chat_id"], "10001");
+
+    // #60: a 500 is retried once, then delivered.
+    let before = messages().len();
+    http_post(&format!("{}/__mock/fail?count=1&status=500", mock.base()), "{}");
+    s.send_telegram_text("重试测试消息".into());
+    assert!(wait_for(Duration::from_secs(5), || {
+        messages().len() > before
+    }));
+    assert!(messages().last().unwrap()["text"].as_str().unwrap().contains("重试测试消息"));
+
+    // #64: two events inside the 60s window -> first now, the rest merged when the window closes.
+    let before_merge = messages().len();
+    s.notify_event(crate::notify::NotifyEvent::SyncComplete, "RuneNote 同步: ↑1 ↓0".into());
+    s.notify_event(crate::notify::NotifyEvent::SyncFailed, "RuneNote 同步失败: boom".into());
+    assert!(wait_for(Duration::from_secs(5), || {
+        messages().len() > before_merge
+    }));
+    std::thread::sleep(Duration::from_millis(200));
+    let after_first = messages();
+    assert_eq!(after_first.len(), before_merge + 1, "second event is held for the window");
+    assert!(after_first.last().unwrap()["text"].as_str().unwrap().contains("同步: ↑1 ↓0"));
+    assert!(!s.notify_tick(crate::sync::now_secs()), "window still open");
+    assert!(s.notify_tick(crate::sync::now_secs() + 61), "window closed -> flush");
+    assert!(wait_for(Duration::from_secs(5), || {
+        messages().iter().any(|m| m["text"].as_str().unwrap_or_default().contains("boom"))
+    }));
+
+    // #59: >3900 chars is split, not truncated.
+    let long = "y".repeat(3900 + 250);
+    let before_split = messages().len();
+    s.send_telegram_text(long.clone());
+    assert!(wait_for(Duration::from_secs(5), || {
+        messages().len() >= before_split + 2
+    }));
+    let parts: Vec<String> = messages()
+        .iter()
+        .skip(before_split)
+        .map(|m| m["text"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert!(parts.iter().all(|p| p.chars().count() <= 3900));
+    assert_eq!(parts.concat(), long);
+
+    match old {
+        Some(v) => unsafe { std::env::set_var("RUNENOTE_TG_API_BASE", v); },
+        None => unsafe { std::env::remove_var("RUNENOTE_TG_API_BASE"); },
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+// #65 one-click init + #66 template + #69 debounce + #70 recent commits + #67 no git identity.
+#[test]
+fn git_l4_init_template_debounce_history_and_missing_identity() {
+    let root = tmp_dir("git-l4");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("a.md"), "A\n").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.git.auto_commit = true;
+    cfg.git.debounce_secs = 0.5;
+    cfg.git.commit_template = "notes: {note} @ {time}".into();
+    let mut rt = runtime_for(&app_dir, &vault, &cfg);
+    assert!(!rt.state.git.is_repo, "plain vault is not a repo");
+
+    // #65: one click turns the vault into a repository and enables auto-commit.
+    rt.update(|s, _| s.git_init_vault());
+    rt.frame(0.0);
+    assert!(rt.state.git.is_repo);
+    assert!(vault.join(".git").exists());
+    assert!(rt.state.git.auto_commit);
+    assert!(rt.state.git.last_commit.is_none(), "no commit yet");
+
+    // #66 + #69: the template and the 0.5s debounce are both honoured.
+    rt.update(|s, _| {
+        s.open_note("a.md");
+        s.editor.text = "A edited\n".into();
+        s.flush_editor_to_tab();
+        s.save_active();
+    });
+    rt.frame(0.0);
+    rt.frame(0.7);
+    let subject = Command::new("git")
+        .arg("-C")
+        .arg(&vault)
+        .args(["log", "-1", "--format=%s"])
+        .output()
+        .unwrap();
+    let subject = String::from_utf8_lossy(&subject.stdout).trim().to_string();
+    println!("[git-l4] commit subject => {subject}");
+    assert!(subject.starts_with("notes: a @ "), "template not applied: {subject}");
+    assert!(rt.state.git.last_commit.is_some());
+
+    // #70: the popup lists the most recent commits.
+    rt.update(|s, _| s.open_git_history());
+    rt.frame(0.0);
+    assert!(rt.state.git.history_open);
+    let history = rt.state.git.history.clone();
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert_eq!(history[0].subject, subject);
+    assert!(rt.find("git-history-sha-0").is_some(), "popup not rendered");
+    rt.click("git-history-close");
+    rt.frame(0.0);
+    assert!(!rt.state.git.history_open);
+
+    // #67: with no git identity, the commit is refused and the user is told why.
+    {
+        let old_global = std::env::var("GIT_CONFIG_GLOBAL").ok();
+        let old_system = std::env::var("GIT_CONFIG_SYSTEM").ok();
+        unsafe {
+            std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+            std::env::set_var("GIT_CONFIG_SYSTEM", "/dev/null");
+        }
+        let bare = root.join("bare-vault");
+        fs::create_dir_all(&bare).unwrap();
+        fs::write(bare.join("n.md"), "n\n").unwrap();
+        crate::git::init_repo(&bare).unwrap();
+        assert!(crate::git::missing_git_identity(&bare), "no identity must be detected");
+        let err = crate::git::commit_all(&bare, "runenote: n").unwrap_err();
+        assert!(err.contains("user.name") || err.contains("user.email"), "{err}");
+        match old_global {
+            Some(v) => unsafe { std::env::set_var("GIT_CONFIG_GLOBAL", v); },
+            None => unsafe { std::env::remove_var("GIT_CONFIG_GLOBAL"); },
+        }
+        match old_system {
+            Some(v) => unsafe { std::env::set_var("GIT_CONFIG_SYSTEM", v); },
+            None => unsafe { std::env::remove_var("GIT_CONFIG_SYSTEM"); },
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+// #61 shortcut: ⌘⇧M sends the current note to Telegram from the keyboard handler.
+#[test]
+fn send_current_note_shortcut_hits_telegram_mock() {
+    let mock = MockServer::start("tests/mock_tg.py");
+    http_post(&format!("{}/__mock/reset", mock.base()), "{}");
+    let _guard = ENV_LOCK.lock().unwrap();
+    let old = std::env::var("RUNENOTE_TG_API_BASE").ok();
+    unsafe { std::env::set_var("RUNENOTE_TG_API_BASE", mock.base()); }
+
+    let root = tmp_dir("tg-key");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("note.md"), "shortcut body").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.notify.enabled = true;
+    cfg.notify.bot_token = "fixture-bot-token".into();
+    cfg.notify.chat_id = "10001".into();
+    let mut rt = runtime_for(&app_dir, &vault, &cfg);
+    rt.update(|s, _| s.open_note("note.md"));
+    rt.frame(0.0);
+
+    // Plain ⌘T still creates a note; ⌘⇧M must not.
+    let shift_cmd = KeyEvent { key: Key::Command('m'), mods: Mods { shift: true, ..Mods::CMD } };
+    let before_tabs = rt.state.tabs.len();
+    rt.key(shift_cmd);
+    rt.frame(0.0);
+    assert_eq!(rt.state.tabs.len(), before_tabs, "⌘⇧M must not create a tab");
+    assert!(wait_for(Duration::from_secs(5), || {
+        http_get(&format!("{}/__mock/messages", mock.base())).contains("shortcut body")
+    }));
+    // The command list advertises the shortcut.
+    let listed = crate::state::COMMANDS.iter().any(|(id, _, keys)| *id == "send-tg" && *keys == "⌘⇧M");
+    assert!(listed, "send-tg shortcut not advertised in COMMANDS");
+
+    match old {
+        Some(v) => unsafe { std::env::set_var("RUNENOTE_TG_API_BASE", v); },
+        None => unsafe { std::env::remove_var("RUNENOTE_TG_API_BASE"); },
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+// Settings UI: sync progress/cancel/log/delete switch, git template/debounce/init, #55 log cap.
+#[test]
+fn settings_l4_sections_render_progress_cancel_log_and_git_fields() {
+    let root = tmp_dir("settings-l4");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("a.md"), "A\n").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let cfg = Config::default();
+    let mut rt = runtime_for(&app_dir, &vault, &cfg);
+
+    // #55: only the five newest log lines are kept.
+    rt.update(|s, _| {
+        for i in 0..8 {
+            s.sync.push_log(format!("log line {i}"));
+        }
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.sync.log.len(), crate::state::SYNC_LOG_LEN);
+    assert_eq!(rt.state.sync.log[0], "log line 7", "newest first");
+
+    // Sync section while a run is in progress: progress counter + cancel button.
+    rt.update(|s, _| {
+        s.settings_open = true;
+        s.settings_section = crate::state::SettingsSection::Sync;
+        s.sync.running = true;
+        s.sync.progress = std::sync::Arc::new(crate::sync::SyncProgress::default());
+        s.sync.progress.start();
+        s.sync.progress.set_total(4);
+        s.sync.progress.inc();
+        s.sync.last_summary = "同步: ↑1 ↓0 ~0 ⚠0".into();
+        s.sync.last_sync_display = "2026-12-19 00:00:00".into();
+        s.sync.last_sync_at = Some(crate::sync::now_secs() - 180);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("sync-progress").is_some(), "progress label missing");
+    assert!(rt.find("sync-cancel").is_some(), "#51 cancel button missing");
+    assert!(rt.find("sync-delete-remote").is_some(), "#57 delete switch missing");
+    assert!(rt.find("sync-log-0").is_some(), "#55 log line missing");
+    rt.click("sync-cancel");
+    rt.frame(0.0);
+    assert!(rt.state.sync.progress.is_cancelled(), "cancel button must flag the run");
+    assert_eq!(rt.state.sync.progress.snapshot(), (1, 4));
+
+    // Idle: the relative "N 分钟前" label replaces the running counter.
+    rt.update(|s, _| {
+        s.sync.running = false;
+        s.finish_sync_ui(&crate::sync::SyncReport {
+            uploaded: 1,
+            total: 1,
+            processed: 1,
+            ..Default::default()
+        });
+        s.sync.last_sync_at = Some(crate::sync::now_secs() - 180);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("sync-last").is_some(), "#54 last-sync label missing");
+    assert_eq!(rt.state.sync.log.len(), 5);
+
+    // Git section: template + debounce inputs and the one-click init button.
+    rt.update(|s, _| s.settings_section = crate::state::SettingsSection::Git);
+    rt.frame(0.0);
+    assert!(rt.find("settings-git-template").is_some(), "#66 template input missing");
+    assert!(rt.find("settings-git-debounce").is_some(), "#69 debounce input missing");
+    assert!(rt.find("git-init").is_some(), "#65 init button missing for a plain vault");
+    assert!(rt.find("git-history-open").is_some(), "#70 history button missing");
+    assert!(rt.find("status-git").is_some(), "#68 status bar git chip missing");
+    // #68: the chip is clickable. The settings dialog covers the status bar, so close it for
+    // the click; with no commit yet the chip explains why there is nothing to copy.
+    rt.update(|s, _| s.settings_open = false);
+    rt.frame(0.0);
+    rt.click("status-git");
+    rt.frame(0.0);
+    assert!(
+        rt.state.toast.as_deref().unwrap_or_default().contains("Git 仓库"),
+        "status-git click did nothing: {:?}",
+        rt.state.toast
+    );
+    rt.update(|s, _| s.settings_open = true);
+    rt.frame(0.0);
+    rt.click("git-init");
+    rt.frame(0.0);
+    assert!(rt.state.git.is_repo, "init button must create the repository");
+    assert!(rt.find("git-init").is_none(), "init button disappears once it is a repo");
+
+    // Notify section: the test button is the getMe one.
+    rt.update(|s, _| s.settings_section = crate::state::SettingsSection::Notify);
+    rt.frame(0.0);
+    assert!(rt.find("tg-test-send").is_some());
+    assert!(rt.find("tg-send-note").is_some());
+
+    // apply_settings keeps the git fields and normalizes the sync prefix (#53).
+    rt.update(|s, _| {
+        s.edits.sync_prefix = TextEdit::new("/my-vault");
+        s.edits.git_template = TextEdit::new("vault: {note}");
+        s.edits.git_debounce = TextEdit::new("4");
+        crate::view::settings::apply_settings(s);
+    });
+    let reloaded = crate::state::load_config(&app_dir);
+    assert_eq!(reloaded.sync.prefix, "my-vault/");
+    assert_eq!(reloaded.git.commit_template, "vault: {note}");
+    assert_eq!(reloaded.git.debounce_secs, 4.0);
     let _ = fs::remove_dir_all(&root);
 }

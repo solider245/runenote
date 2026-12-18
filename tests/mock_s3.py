@@ -13,17 +13,23 @@ Control routes (not signed):
   POST /__mock/objects/put?key=...&mtime=.. -> raw body stored as object
   POST /__mock/objects/delete?key=...
   POST /__mock/objects/mtime?key=...&mtime=..
+  POST /__mock/fail?count=N&status=503      -> next N signed S3 requests answer with `status`
 """
 import hashlib
 import json
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
+LOCK = threading.Lock()
 OBJECTS = {}  # key -> {"data": bytes, "mtime": int}
+FAIL = []  # queued HTTP statuses injected into the next signed requests
+STATS = {"list": 0, "put": 0, "get": 0, "delete": 0}
+
 
 
 def xml_escape(s):
@@ -58,6 +64,18 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         return ("AWS4-HMAC-SHA256" in auth and self.headers.get("x-amz-date") and self.headers.get("x-amz-content-sha256"))
 
+    def _inject_fail(self):
+        """Answer with a queued 5xx when a test asked for one (retry coverage)."""
+        if not FAIL:
+            return False
+        code = FAIL.pop(0)
+        self._send(code, b"<Error><Code>InternalError</Code></Error>", "application/xml")
+        return True
+
+    def _bump(self, route):
+        with LOCK:
+            STATS[route] = STATS.get(route, 0) + 1
+
     def _split(self):
         parsed = urlparse(self.path)
         parts = parsed.path.lstrip("/").split("/", 1)
@@ -79,6 +97,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/__mock/stats":
+            with LOCK:
+                self._json(200, dict(STATS))
+            return
         if path == "/__mock/objects":
             items = []
             for k, o in sorted(OBJECTS.items()):
@@ -96,6 +118,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self._signed():
                 self._send(403, b"<Error><Code>AccessDenied</Code><Message>missing signature</Message></Error>", "application/xml")
                 return
+            self._bump("list")
             prefix = q.get("prefix", [""])[0]
             max_keys_raw = q.get("max-keys", ["1000"])[0]
             try:
@@ -131,6 +154,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self._signed():
             self._send(403, b"<Error><Code>AccessDenied</Code></Error>", "application/xml")
             return
+        if self._inject_fail():
+            return
+        self._bump("get")
         obj = OBJECTS.get(key)
         if obj is None:
             self._send(404, b"<Error><Code>NoSuchKey</Code></Error>", "application/xml")
@@ -148,8 +174,25 @@ class Handler(BaseHTTPRequestHandler):
         if not self._signed():
             self._send(403, b"<Error><Code>AccessDenied</Code></Error>", "application/xml")
             return
+        if self._inject_fail():
+            return
+        self._bump("put")
         OBJECTS[key] = {"data": body, "mtime": int(time.time())}
         self._send(200, b"", "application/octet-stream", {"ETag": '"' + hashlib.md5(body).hexdigest() + '"'})
+
+    def do_DELETE(self):
+        bucket, key, _ = self._split()
+        if not key:
+            self._json(400, {"error": "key required"})
+            return
+        if not self._signed():
+            self._send(403, b"<Error><Code>AccessDenied</Code></Error>", "application/xml")
+            return
+        if self._inject_fail():
+            return
+        self._bump("delete")
+        OBJECTS.pop(key, None)
+        self._send(204, b"")
 
     def do_POST(self):
         body = self._read_body()
@@ -158,7 +201,16 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(parsed.query, keep_blank_values=True)
         if path == "/__mock/reset":
             OBJECTS.clear()
+            FAIL.clear()
+            for k in STATS:
+                STATS[k] = 0
             self._json(200, {"ok": True})
+            return
+        if path == "/__mock/fail":
+            count = int(q.get("count", ["1"])[0] or "1")
+            status = int(q.get("status", ["503"])[0] or "503")
+            FAIL.extend([status] * max(0, count))
+            self._json(200, {"ok": True, "queued": count, "status": status})
             return
         if path == "/__mock/objects/put":
             k = q.get("key", [""])[0]

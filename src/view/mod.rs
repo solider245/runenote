@@ -284,7 +284,18 @@ fn status_bar(s: &AppState, k: &Kit) -> El {
                 })
                 .child(text(sync).font(k.ty.small).color(sync_color)),
         )
-        .child(text(git).font(k.ty.small).color(c.text_muted).key("status-git"))
+        .child(
+            row()
+                .key("status-git")
+                .role("button")
+                .h(20.0)
+                .px(6.0)
+                .radius(4.0)
+                .center_y()
+                .hover(c.hover)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.copy_short_sha(tx))
+                .child(text(git).font(k.ty.small).color(c.text_muted)),
+        )
         .child(text(ai).font(k.ty.small).color(c.text_muted).key("status-ai"))
         .child(
             row()
