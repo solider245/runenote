@@ -4,7 +4,9 @@
   "ai": {
     "base_url": "http://127.0.0.1:3435/v1",
     "api_key": "",
-    "model": "deepseek-v4.1-flash"
+    "model": "deepseek-v4.1-flash",
+    "max_tokens": 4096,
+    "temperature": 0.7
   },
   "window": {
     "w": 1280.0,
@@ -17,7 +19,11 @@
     "bucket": "runenote-test",
     "prefix": "runenote/",
     "access_key": "fixture-access-key",
-    "secret_key": "fixture-secret-key"
+    "secret_key": "fixture-secret-key",
+    "delete_remote": false,
+    "hub_url": "",
+    "hub_token": "",
+    "hub_delete": false
   },
   "notify": {
     "enabled": true,
@@ -28,11 +34,18 @@
     "on_ai_error": false
   },
   "git": {
-    "auto_commit": false
+    "auto_commit": false,
+    "debounce_secs": 2.0,
+    "commit_template": "runenote: {note} {time}"
   },
-  "autosave": true,
   "update": {
     "enabled": false,
     "url": ""
-  }
+  },
+  "left_width": 260.0,
+  "right_width": 320.0,
+  "autosave": true,
+  "editor_font_size": 13.0,
+  "editor_line_height": 17.5,
+  "last_note": "欢迎.md"
 }
