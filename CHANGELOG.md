@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.1 — 2026-12-19
+
+- Fix single-instance lock on macOS/Windows: a leftover `lock` file from a force-killed process no longer blocks startup for 12 hours; the PID is checked with `kill -0` (Unix) / `tasklist` (Windows).
+- Test-only: the L4 git test configures a local `user.name` / `user.email` in its temp repo, so it passes on CI runners without a global git identity.
+
 ## v0.2.0 — 2026-12-19
 
 86 条改进一次收口（清单剩余项，分组与 `docs/PLAN-v0.2.0-max-parallel-2026-12-19.md`
@@ -69,7 +74,7 @@
 
 ### 工程 / 发布 / CI（L6）
 
-- **CI clippy**（#91）：新增 clippy job，只记录 warning 数（基线 34，`cargo clippy --bin runenote`），暂不卡合并。
+- **CI clippy**（#91）：新增 clippy job，只记录 warning 数（首测 34；合并 v0.2.0 后 47，`cargo clippy --bin runenote`），暂不卡合并。
 - **格式化配置**（#97）：新增 `rustfmt.toml` 与 `.editorconfig`。
 - **协作模板**（#98）：`.github/ISSUE_TEMPLATE/`（bug / feature）与 PR 模板。
 - **Windows CI**（#99）：CI 增加 windows-latest job，x64 上 `cargo check` / `cargo build` / 编译测试目标。

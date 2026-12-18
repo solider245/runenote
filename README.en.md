@@ -212,7 +212,7 @@ A headless HTTP server in the same binary (`runenote serve`) for people who don'
 ```bash
 cargo check --bin runenote
 cargo test --bin runenote       # ≥150 passed (+3 #[ignore] real-network smoke tests)
-cargo clippy --bin runenote     # warning count is recorded only (0.2.0 baseline: 34), never fails CI
+cargo clippy --bin runenote     # warning count is recorded only (0.2.x baseline: 47), never fails CI
 ./scripts/run-acceptance.sh     # mock servers + tests + 11 mandatory screenshots (+3 v0.2 scenes) + secret scan
 ./scripts/gen_third_party_licenses.sh   # regenerate THIRD_PARTY_LICENSES.md from cargo metadata
 cargo run -- --vault fixtures/vault

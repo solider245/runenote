@@ -6,10 +6,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-
-/// Lock files older than this are assumed stale on platforms without `/proc`.
-#[cfg(not(target_os = "linux"))]
-const STALE_AFTER_SECS: u64 = 12 * 60 * 60;
+use std::process::Command;
 
 pub fn lock_path(dir: &Path) -> PathBuf {
     dir.join("lock")
@@ -78,14 +75,26 @@ fn process_alive(pid: u32, path: &Path) -> bool {
         let _ = path;
         Path::new(&format!("/proc/{pid}")).exists()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
-        // No procfs: fall back to the lock's age.
-        fs::metadata(path)
-            .and_then(|m| m.modified())
+        let _ = path;
+        // macOS / other Unix without procfs: `kill -0` checks whether the PID still exists.
+        // A dead process (including after SIGTERM/SIGKILL) must not keep the lock alive.
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+        // Windows: ask tasklist whether the PID still exists (avoid a 12h stale-lock lockout).
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
             .ok()
-            .and_then(|t| t.elapsed().ok())
-            .map(|age| age.as_secs() < STALE_AFTER_SECS)
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
             .unwrap_or(false)
     }
 }

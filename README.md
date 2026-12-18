@@ -224,7 +224,7 @@ v0.2.0 新增的设置项（都能在设置界面里改，改完由应用写进 
 ```bash
 cargo check --bin runenote
 cargo test --bin runenote       # ≥150 passed（+3 个 #[ignore] 真网烟测）
-cargo clippy --bin runenote     # 只记录 warning 数（0.2.0 基线 34），CI 不卡
+cargo clippy --bin runenote     # 只记录 warning 数（0.2.x 基线 47），CI 不卡
 ./scripts/run-acceptance.sh     # mock 服务器 + 测试 + 11 张必跑截图（+3 张 v0.2 场景）+ 密钥扫描
 ./scripts/gen_third_party_licenses.sh   # 由 cargo metadata 重生成 THIRD_PARTY_LICENSES.md
 cargo run -- --vault fixtures/vault
