@@ -829,3 +829,192 @@ fn settings_edits_round_trip_and_secrets_masked() {
     assert_eq!(edits.ai_api_key.text, "secret-key-value");
     let _ = fs::remove_dir_all(&root);
 }
+
+// L1 v0.2.0 — `[[Note#Heading]]` opens the note and puts the caret on the heading line.
+#[test]
+fn wikilink_with_heading_jumps_to_the_heading_line() {
+    let root = tmp_dir("heading-jump");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("目标.md"), "# 目标\n\nintro\n\n## 小节\n\ntext\n").unwrap();
+    fs::write(vault.join("源.md"), "去 [[目标#小节]]\n").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut s = app_state(&app_dir, &vault, &Config::default());
+    s.open_note("源.md");
+    s.open_wikilink("目标#小节");
+    assert_eq!(s.active_tab().unwrap().note_path, "目标.md");
+    let body = s.active_body();
+    let expect = crate::vault::heading_byte_offset(&body, "小节").unwrap();
+    assert_eq!(s.editor.focus, expect);
+    assert_eq!(&s.editor.text[expect..], "## 小节\n\ntext\n");
+    assert_eq!(s.active_tab().unwrap().mode, EditorMode::Edit);
+
+    // A missing heading still opens the note instead of failing.
+    s.open_wikilink("目标#不存在");
+    assert_eq!(s.active_tab().unwrap().note_path, "目标.md");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// L1 v0.2.0 — clicking an external link copies it (no embedded browser) and unknown schemes are
+// reported instead of panicking.
+#[test]
+fn external_link_click_copies_url_and_ignores_unknown_schemes() {
+    let root = tmp_dir("links");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("a.md"), "hello").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut s = app_state(&app_dir, &vault, &Config::default());
+    s.clipboard_copy = None;
+
+    s.handle_link("https://example.com/docs?a=1");
+    assert_eq!(s.clipboard_copy.as_deref(), Some("https://example.com/docs?a=1"));
+    assert!(s.toast.as_deref().unwrap_or("").contains("已复制链接"));
+
+    s.clipboard_copy = None;
+    s.toast = None;
+    s.handle_link("mailto:me@example.com");
+    assert_eq!(s.clipboard_copy.as_deref(), Some("me@example.com"));
+
+    s.clipboard_copy = None;
+    s.toast = None;
+    s.handle_link("javascript:alert(1)");
+    assert!(s.clipboard_copy.is_none());
+    assert!(s.toast.as_deref().unwrap_or("").contains("不支持的链接"));
+
+    // Empty href is a no-op.
+    s.toast = None;
+    s.handle_link("");
+    assert!(s.toast.is_none());
+    let _ = fs::remove_dir_all(&root);
+}
+
+// L1 v0.2.0 — the palette gained copy wikilink / delete note / reveal in folder.
+#[test]
+fn command_palette_registers_copy_wikilink_delete_and_reveal() {
+    let ids: Vec<&str> = crate::state::COMMANDS.iter().map(|(id, _, _)| *id).collect();
+    for expected in ["copy-wikilink", "delete-note", "reveal-in-folder"] {
+        assert!(ids.contains(&expected), "missing command {expected}");
+    }
+    assert_eq!(crate::state::filtered_commands("wikilink").first().map(|c| c.0), Some("copy-wikilink"));
+    assert_eq!(crate::state::filtered_commands("在文件夹").first().map(|c| c.0), Some("reveal-in-folder"));
+
+    let root = tmp_dir("commands");
+    let vault = root.join("vault");
+    fs::create_dir_all(vault.join("文件夹")).unwrap();
+    fs::write(vault.join("文件夹/笔记.md"), "# 笔记\n").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut s = app_state(&app_dir, &vault, &Config::default());
+    s.open_note("文件夹/笔记.md");
+
+    s.run_command("copy-wikilink");
+    assert_eq!(s.clipboard_copy.as_deref(), Some("[[文件夹/笔记]]"));
+
+    s.run_command("delete-note");
+    assert!(s.delete_confirm, "delete command should open the confirmation dialog");
+    assert_eq!(s.delete_target.as_deref(), Some("文件夹/笔记.md"));
+    s.delete_confirm = false;
+    let _ = fs::remove_dir_all(&root);
+}
+
+// L1 v0.2.0 — previous / next daily notes.
+#[test]
+fn daily_prev_and_next_commands_open_adjacent_days() {
+    let root = tmp_dir("daily-shift");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut s = app_state(&app_dir, &vault, &Config::default());
+    let today = crate::daily::today();
+    let next = crate::daily::shift_date(&today, 1).unwrap();
+    let prev = crate::daily::shift_date(&today, -1).unwrap();
+
+    s.run_command("daily");
+    assert_eq!(s.active_tab().unwrap().note_path, format!("daily/{today}.md"));
+
+    s.run_command("daily-next");
+    assert_eq!(s.active_tab().unwrap().note_path, format!("daily/{next}.md"));
+    assert!(vault.join(format!("daily/{next}.md")).exists());
+
+    s.run_command("daily-prev");
+    assert_eq!(s.active_tab().unwrap().note_path, format!("daily/{today}.md"));
+
+    s.run_command("daily-prev");
+    assert_eq!(s.active_tab().unwrap().note_path, format!("daily/{prev}.md"));
+    assert!(vault.join(format!("daily/{prev}.md")).exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+// L1 v0.2.0 — the active note is remembered in config.json and restored on the next start.
+#[test]
+fn last_active_note_is_persisted_and_restored_on_startup() {
+    let root = tmp_dir("last-note");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("欢迎.md"), "# 欢迎\n").unwrap();
+    fs::write(vault.join("使用说明.md"), "# 使用说明\n").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+
+    let mut s = app_state(&app_dir, &vault, &Config::default());
+    assert_eq!(s.active_tab().unwrap().note_path, "欢迎.md");
+    s.open_note("使用说明.md");
+    assert_eq!(s.config.last_note.as_deref(), Some("使用说明.md"));
+    assert_eq!(crate::state::load_config(&app_dir).last_note.as_deref(), Some("使用说明.md"));
+
+    let restored = AppState::setup(app_dir.clone(), Some(vault.clone()));
+    assert_eq!(restored.active_tab().unwrap().note_path, "使用说明.md");
+
+    // A last_note that no longer exists falls back to the welcome note.
+    fs::remove_file(vault.join("使用说明.md")).unwrap();
+    let fallback = AppState::setup(app_dir.clone(), Some(vault.clone()));
+    assert_eq!(fallback.active_tab().unwrap().note_path, "欢迎.md");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// L1 v0.2.0 — word/char counts are cached and only refreshed when the note is saved.
+#[test]
+fn word_and_char_counts_refresh_on_save_not_on_edit() {
+    let root = tmp_dir("counts");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("a.md"), "one two three").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut s = app_state(&app_dir, &vault, &Config::default());
+    s.open_note("a.md");
+    assert_eq!(s.active_counts(), (3, 13));
+
+    // Typing only updates the draft: the cached counts stay until the save.
+    s.editor.text = "one two three four five".to_string();
+    s.flush_editor_to_tab();
+    assert!(s.active_tab().unwrap().dirty);
+    assert_eq!(s.active_counts(), (3, 13));
+
+    assert!(s.save_active());
+    assert_eq!(s.active_counts(), (5, 23));
+    assert_eq!(fs::read_to_string(vault.join("a.md")).unwrap(), "one two three four five");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// L1 v0.2.0 — renaming through the state layer cleans Windows-illegal characters.
+#[test]
+fn rename_through_state_cleans_illegal_windows_characters() {
+    let root = tmp_dir("rename-win");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("a.md"), "x").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut s = app_state(&app_dir, &vault, &Config::default());
+    s.open_note("a.md");
+    let new_rel = s.rename_note("a.md", "笔记:一?").unwrap();
+    assert_eq!(new_rel, "笔记_一_.md");
+    assert!(vault.join("笔记_一_.md").exists());
+    assert_eq!(s.active_tab().unwrap().note_path, "笔记_一_.md");
+    let _ = fs::remove_dir_all(&root);
+}

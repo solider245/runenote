@@ -1,11 +1,61 @@
 //! Center pane: note header, mode switch, editor text area, Markdown preview and
 //! rename/delete confirmation dialogs.
 
-use rune::{El, ScrollSpec, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Markdown, SegmentedControl, TextArea, TextInput};
+use rune::{El, ScrollSpec, TextStyle, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Markdown, SegmentedControl, TextArea, TextAreaMetrics, TextInput};
 
 use crate::state::{AppState, EditorMode};
 use crate::vault::wikilinks_to_markdown;
+
+/// Notes larger than this are truncated in the preview; the full text stays available
+/// behind "查看全文".
+pub const PREVIEW_MAX_BYTES: usize = 200 * 1024;
+
+/// Text shown in place of a truncated preview.
+pub fn preview_truncated_notice(total_bytes: usize, shown_bytes: usize) -> String {
+    format!(
+        "笔记约 {}KB，预览只渲染了前 {}KB（超长笔记渲染很慢）。点「查看全文」可渲染全部内容。",
+        total_bytes / 1024,
+        shown_bytes / 1024
+    )
+}
+
+/// Source handed to the Markdown preview: `(markdown, truncated)`.
+pub fn preview_source(draft: &str, expanded: bool) -> (&str, bool) {
+    if expanded || draft.len() <= PREVIEW_MAX_BYTES {
+        return (draft, false);
+    }
+    let mut cut = PREVIEW_MAX_BYTES;
+    while cut > 0 && !draft.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    // Prefer breaking on a line boundary so a partial line does not render as broken syntax.
+    if let Some(nl) = draft[..cut].rfind('\n') {
+        if nl > cut / 2 {
+            cut = nl + 1;
+        }
+    }
+    (&draft[..cut], true)
+}
+
+/// The TextArea metrics for the editor, honouring `Config::editor_font_size` and
+/// `Config::editor_line_height`.
+pub fn editor_metrics(k: &Kit, font_size: f32, line_height: f32) -> TextAreaMetrics {
+    let base = TextAreaMetrics::kit(k);
+    let size = if font_size.is_finite() && font_size >= 8.0 { font_size } else { base.style.size };
+    let line = if line_height.is_finite() && line_height >= size {
+        line_height
+    } else {
+        (size * 1.35 * 2.0).round() / 2.0
+    };
+    TextAreaMetrics { style: TextStyle { size, line_height: line, ..base.style }, padding: base.padding }
+}
+
+fn editor_kit(k: &Kit, s: &AppState) -> Kit {
+    let mut ek = k.clone();
+    ek.metrics.text_area = Some(editor_metrics(k, s.config.editor_font_size, s.config.editor_line_height));
+    ek
+}
 
 pub fn build(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
@@ -83,6 +133,7 @@ pub fn build(s: &AppState, k: &Kit) -> El {
             pane = pane.child(header);
             match tab.mode {
                 EditorMode::Edit => {
+                    let ek = editor_kit(k, s);
                     let area = TextArea::new(&s.editor)
                         .width(None)
                         .rows(36)
@@ -90,7 +141,7 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                         .return_inserts_newline(true)
                         .placeholder("开始写 Markdown…")
                         .on_edit(|s: &mut AppState| &mut s.editor)
-                        .build(k)
+                        .build(&ek)
                         .key("editor");
                     pane = pane.child(
                         col()
@@ -105,15 +156,46 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                     );
                 }
                 EditorMode::Preview => {
-                    let md = wikilinks_to_markdown(&tab.draft);
+                    let (source, truncated) = preview_source(&tab.draft, s.preview_full);
+                    let md = wikilinks_to_markdown(source);
                     let rendered = Markdown::new(md)
-                        .on_link(|s: &mut AppState, url| {
-                            if let Some(target) = url.strip_prefix("runenote://wikilink/") {
-                                s.open_wikilink(target);
-                            }
-                        })
+                        .on_link(|s: &mut AppState, url| s.handle_link(url))
                         .build(k)
                         .key("preview");
+                    let mut body = col().key("preview-body").w_full().gap(12.0);
+                    if truncated {
+                        let notice = preview_truncated_notice(tab.draft.len(), source.len());
+                        body = body.child(
+                            row()
+                                .key("preview-truncated")
+                                .w_full()
+                                .gap(10.0)
+                                .items_center()
+                                .px(10.0)
+                                .py(8.0)
+                                .radius(6.0)
+                                .fill(c.layer_02)
+                                .child(
+                                    text(notice)
+                                        .font(k.ty.small)
+                                        .color(c.text_muted)
+                                        .wrap()
+                                        .wrap_anywhere(),
+                                )
+                                .child(spacer())
+                                .child(
+                                    Button::new("查看全文")
+                                        .variant(ButtonVariant::Outline)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(|s: &mut AppState| {
+                                            s.preview_full = true;
+                                        })
+                                        .build(k)
+                                        .key("preview-show-all"),
+                                ),
+                        );
+                    }
+                    body = body.child(rendered);
                     pane = pane.child(
                         col()
                             .key("preview-scroll")
@@ -123,7 +205,7 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                             .scroll(ScrollSpec::default())
                             .px(24.0)
                             .py(16.0)
-                            .child(rendered),
+                            .child(body),
                     );
                 }
             }
@@ -207,4 +289,55 @@ pub fn build_overlays(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         })
         .footer(footer_delete)
         .build(k, layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_source_keeps_small_notes_whole() {
+        let (src, truncated) = preview_source("# hi\n\nbody\n", false);
+        assert_eq!(src, "# hi\n\nbody\n");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn preview_source_truncates_over_200kb_and_says_how_much() {
+        let big = format!("{}\n", "x".repeat(PREVIEW_MAX_BYTES + 5_000));
+        let (src, truncated) = preview_source(&big, false);
+        assert!(truncated);
+        assert!(src.len() <= PREVIEW_MAX_BYTES);
+        assert_eq!(&big[..src.len()], src);
+        let notice = preview_truncated_notice(big.len(), src.len());
+        assert!(notice.contains("查看全文"), "{notice}");
+        assert!(notice.contains("KB"), "{notice}");
+    }
+
+    #[test]
+    fn preview_source_honours_expand_and_char_boundaries() {
+        let big = format!("{}\n", "中".repeat(PREVIEW_MAX_BYTES / 3 + 100));
+        let (src, truncated) = preview_source(&big, false);
+        assert!(truncated);
+        assert!(big.is_char_boundary(src.len()));
+        assert!(src.len() <= PREVIEW_MAX_BYTES);
+        let (full, truncated) = preview_source(&big, true);
+        assert!(!truncated);
+        assert_eq!(full.len(), big.len());
+    }
+
+    #[test]
+    fn editor_metrics_default_to_the_kit_type() {
+        let k = Kit::neutral(true);
+        let m = editor_metrics(&k, 13.0, 17.5);
+        assert_eq!(m.style.size, 13.0);
+        assert_eq!(m.style.line_height, 17.5);
+        let custom = editor_metrics(&k, 18.0, 24.0);
+        assert_eq!(custom.style.size, 18.0);
+        assert_eq!(custom.style.line_height, 24.0);
+        // Nonsense values fall back rather than producing a zero-height line.
+        let fallback = editor_metrics(&k, 0.0, -1.0);
+        assert_eq!(fallback.style.size, 13.0);
+        assert!(fallback.style.line_height >= fallback.style.size);
+    }
 }

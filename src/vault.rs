@@ -9,16 +9,23 @@ use std::path::{Component, Path, PathBuf};
 pub struct NoteMeta {
     pub rel: String,
     pub title: String,
+    /// File modification time in nanoseconds since the Unix epoch (`0` when unknown).
+    /// Used as the tie-break for equal title-search scores (newest first).
+    pub mtime: u128,
 }
 
 impl NoteMeta {
     pub fn from_rel(rel: &str) -> Self {
+        Self::from_rel_mtime(rel, 0)
+    }
+
+    pub fn from_rel_mtime(rel: &str, mtime: u128) -> Self {
         let title = Path::new(rel)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(rel)
             .to_string();
-        Self { rel: rel.to_string(), title }
+        Self { rel: rel.to_string(), title, mtime }
     }
 }
 
@@ -30,12 +37,16 @@ pub struct Vault {
     pub expanded_dirs: BTreeSet<String>,
 }
 
+/// Build-tool and cache directories that never hold vault notes.
+const IGNORED_COMPONENTS: &[&str] = &["node_modules", "target", "vendor", "dist"];
+
 pub fn is_ignored_component(comp: &str) -> bool {
-    comp.starts_with('.') || comp == "node_modules"
+    comp.starts_with('.') || IGNORED_COMPONENTS.contains(&comp)
 }
 
 /// Walk `root` collecting `.md` notes and directories (skipping `.obsidian`, `.trash`,
-/// `.runenote`, `.git` and other dotted entries). Deterministic sorted order.
+/// `.runenote`, `.git` and other dotted entries, plus `node_modules`, `target`, `vendor`
+/// and `dist`). Deterministic sorted order.
 pub fn scan(root: &Path) -> (Vec<NoteMeta>, Vec<String>) {
     let mut notes = Vec::new();
     let mut dirs = Vec::new();
@@ -44,6 +55,14 @@ pub fn scan(root: &Path) -> (Vec<NoteMeta>, Vec<String>) {
     dirs.sort();
     dirs.dedup();
     (notes, dirs)
+}
+
+fn mtime_nanos(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
 }
 
 fn walk(root: &Path, dir: &Path, notes: &mut Vec<NoteMeta>, dirs: &mut Vec<String>) {
@@ -64,7 +83,8 @@ fn walk(root: &Path, dir: &Path, notes: &mut Vec<NoteMeta>, dirs: &mut Vec<Strin
             walk(root, &path, notes, dirs);
         } else if path.extension().and_then(|s| s.to_str()) == Some("md") {
             if let Ok(rel) = path.strip_prefix(root) {
-                notes.push(NoteMeta::from_rel(&rel.to_string_lossy().replace('\\', "/")));
+                let mtime = entry.metadata().map(|m| mtime_nanos(&m)).unwrap_or(0);
+                notes.push(NoteMeta::from_rel_mtime(&rel.to_string_lossy().replace('\\', "/"), mtime));
             }
         }
     }
@@ -98,8 +118,36 @@ pub fn write_note(root: &Path, rel: &str, content: &str) -> std::io::Result<Path
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&path, content)?;
+    write_file_atomic(&path, content.as_bytes())?;
     Ok(path)
+}
+
+/// Sibling temp path used by [`write_file_atomic`]. The leading dot keeps it out of `scan`.
+pub fn atomic_tmp_path(path: &Path) -> PathBuf {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("note");
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".{name}.tmp-{}", std::process::id()))
+}
+
+/// Write `data` to a sibling temp file, then `rename` it over `path`. A failure at any step
+/// leaves the original file untouched and removes the temp file.
+pub fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = atomic_tmp_path(path);
+    let write = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.flush()
+    })();
+    if let Err(e) = write {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Splits a note into its raw frontmatter prefix (including delimiters and trailing newline)
@@ -276,19 +324,76 @@ pub fn resolve_wikilink(notes: &[NoteMeta], target: &str) -> Option<String> {
     None
 }
 
-/// Relative path for a newly created wikilink note. Rejects traversal.
+/// Relative path for a newly created wikilink note. Rejects traversal and cleans each
+/// path component with [`sanitize_file_name`].
 pub fn wikilink_new_rel(target: &str) -> String {
     let target = target.trim().trim_start_matches("./");
     let base = target.strip_suffix(".md").unwrap_or(target);
-    let mut clean: Vec<&str> = Vec::new();
+    let mut clean: Vec<String> = Vec::new();
     for part in base.split('/') {
         if part.is_empty() || part == "." || part == ".." {
             continue;
         }
-        clean.push(part);
+        clean.push(sanitize_file_name(part));
     }
     let joined = if clean.is_empty() { "未命名".to_string() } else { clean.join("/") };
     if joined.ends_with(".md") { joined } else { format!("{joined}.md") }
+}
+
+/// Split a wikilink target into the note part and the optional `#heading` anchor.
+/// `[[#小节]]` yields an empty note part (stay in the current note).
+pub fn split_wikilink_anchor(target: &str) -> (&str, Option<&str>) {
+    match target.split_once('#') {
+        Some((note, anchor)) => {
+            let anchor = anchor.trim();
+            (note.trim(), if anchor.is_empty() { None } else { Some(anchor) })
+        }
+        None => (target.trim(), None),
+    }
+}
+
+/// Byte offset of the line holding the ATX heading `heading` (case-insensitive, trimmed).
+/// Used to place the caret after following `[[Note#Heading]]`.
+pub fn heading_byte_offset(body: &str, heading: &str) -> Option<usize> {
+    let want = heading.trim().to_lowercase();
+    if want.is_empty() {
+        return None;
+    }
+    let item = outline(body).into_iter().find(|it| it.text.to_lowercase() == want)?;
+    Some(body.split_inclusive('\n').take(item.line).map(|l| l.len()).sum())
+}
+
+fn is_illegal_filename_char(c: char) -> bool {
+    matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 0x20
+}
+
+/// Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), reserved
+/// with or without an extension and regardless of case.
+pub fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim();
+    let upper = stem.to_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let mut chars = upper.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    let rest: String = chars.collect();
+    if (prefix == "COM" || prefix == "LPT") && rest.len() == 1 {
+        let digit = rest.chars().next().unwrap_or(' ');
+        return ('1'..='9').contains(&digit);
+    }
+    false
+}
+
+/// Clean a single file-name component: replace characters Windows forbids with `_`, drop
+/// trailing dots/spaces, and escape reserved device names by appending `_`.
+pub fn sanitize_file_name(raw: &str) -> String {
+    let replaced: String = raw.chars().map(|c| if is_illegal_filename_char(c) { '_' } else { c }).collect();
+    let trimmed = replaced.trim().trim_end_matches(['.', ' ']).trim();
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '.') {
+        return "未命名".to_string();
+    }
+    if is_windows_reserved_name(trimmed) { format!("{trimmed}_") } else { trimmed.to_string() }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -361,14 +466,17 @@ pub fn trash_note(root: &Path, rel: &str) -> std::io::Result<String> {
     Ok(format!(".trash/{rel}"))
 }
 
-/// Rename a note within its directory. Ensures `.md` suffix. Returns the new rel path.
+/// Rename a note within its directory. Ensures `.md` suffix and cleans the new name with
+/// [`sanitize_file_name`]. Returns the new rel path.
 pub fn rename_note(root: &Path, rel: &str, new_name: &str) -> std::io::Result<String> {
     let src = note_path(root, rel).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad path"))?;
-    let new_name = new_name.trim();
-    if new_name.is_empty() || new_name.contains('/') || new_name == "." || new_name == ".." {
+    let raw = new_name.trim();
+    if raw.is_empty() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid name"));
     }
-    let file = if new_name.ends_with(".md") { new_name.to_string() } else { format!("{new_name}.md") };
+    let stem = raw.strip_suffix(".md").unwrap_or(raw);
+    let clean = sanitize_file_name(stem);
+    let file = format!("{clean}.md");
     let parent = Path::new(rel).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
     let new_rel = if parent.is_empty() { file } else { format!("{parent}/{file}") };
     let dst = note_path(root, &new_rel).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad path"))?;
@@ -564,6 +672,129 @@ mod tests {
         assert_eq!(count_words("hello world 你好"), 4);
         assert_eq!(char_count("你好ab"), 4);
     }
+
+    #[test]
+    fn ignored_components_cover_build_tool_dirs() {
+        for name in ["target", "vendor", "dist", "node_modules", ".git", ".obsidian"] {
+            assert!(is_ignored_component(name), "{name} should be ignored");
+        }
+        for name in ["notes", "target.md", "dist-notes", "vendorized"] {
+            assert!(!is_ignored_component(name), "{name} should not be ignored");
+        }
+    }
+
+    #[test]
+    fn scan_skips_target_vendor_and_dist_directories() {
+        let root = tmp("ignored-dirs");
+        for d in ["target", "vendor", "dist"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+            fs::write(root.join(d).join("junk.md"), "junk").unwrap();
+        }
+        fs::write(root.join("real.md"), "real").unwrap();
+        let (notes, dirs) = scan(&root);
+        assert_eq!(notes.iter().map(|n| n.rel.as_str()).collect::<Vec<_>>(), vec!["real.md"]);
+        assert!(dirs.is_empty(), "{dirs:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_write_leaves_no_temp_file_and_replaces_content() {
+        let root = tmp("atomic-ok");
+        write_note(&root, "a.md", "one").unwrap();
+        write_note(&root, "a.md", "two").unwrap();
+        assert_eq!(read_note(&root, "a.md").unwrap(), "two");
+        let names: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["a.md".to_string()], "{names:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_write_failure_keeps_the_original_file() {
+        let root = tmp("atomic-fail");
+        write_note(&root, "a.md", "original").unwrap();
+        let target = root.join("a.md");
+        // Occupy the temp path with a directory so creating the temp file fails.
+        fs::create_dir_all(atomic_tmp_path(&target)).unwrap();
+        let err = write_note(&root, "a.md", "clobbered");
+        assert!(err.is_err(), "write should fail when the temp path is unusable");
+        assert_eq!(read_note(&root, "a.md").unwrap(), "original");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_file_name_replaces_windows_illegal_characters() {
+        assert_eq!(sanitize_file_name("a<b>c:d\"e|f?g*h"), "a_b_c_d_e_f_g_h");
+        assert_eq!(sanitize_file_name("a/b\\c"), "a_b_c");
+        assert_eq!(sanitize_file_name("trailing . "), "trailing");
+        assert_eq!(sanitize_file_name("   "), "未命名");
+        assert_eq!(sanitize_file_name(".."), "未命名");
+    }
+
+    #[test]
+    fn windows_reserved_names_are_detected_and_escaped() {
+        for name in ["CON", "con", "Prn", "AUX", "nul", "COM1", "com9", "LPT1", "lpt9", "CON.md"] {
+            assert!(is_windows_reserved_name(name), "{name} should be reserved");
+        }
+        for name in ["CONSOLE", "COM10", "COM0", "LPT", "aux-notes", "notes"] {
+            assert!(!is_windows_reserved_name(name), "{name} should not be reserved");
+        }
+        assert_eq!(sanitize_file_name("CON"), "CON_");
+        assert_eq!(sanitize_file_name("com1"), "com1_");
+    }
+
+    #[test]
+    fn wikilink_new_rel_cleans_illegal_and_reserved_names() {
+        assert_eq!(wikilink_new_rel("CON"), "CON_.md");
+        assert_eq!(wikilink_new_rel("目录/CON"), "目录/CON_.md");
+        assert_eq!(wikilink_new_rel("a:b/c*d"), "a_b/c_d.md");
+        assert_eq!(wikilink_new_rel("lpt1"), "lpt1_.md");
+    }
+
+    #[test]
+    fn rename_sanitizes_illegal_characters_and_keeps_directory() {
+        let root = tmp("rename-sanitize");
+        fs::create_dir_all(root.join("文件夹")).unwrap();
+        fs::write(root.join("文件夹/嵌套.md"), "x").unwrap();
+        let new_rel = rename_note(&root, "文件夹/嵌套.md", "改名:版本?").unwrap();
+        assert_eq!(new_rel, "文件夹/改名_版本_.md");
+        assert!(root.join("文件夹/改名_版本_.md").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn split_wikilink_anchor_handles_heading_only_and_alias_free_forms() {
+        assert_eq!(split_wikilink_anchor("目标#小节"), ("目标", Some("小节")));
+        assert_eq!(split_wikilink_anchor("目标"), ("目标", None));
+        assert_eq!(split_wikilink_anchor("#小节"), ("", Some("小节")));
+        assert_eq!(split_wikilink_anchor("目标#"), ("目标", None));
+    }
+
+    #[test]
+    fn heading_byte_offset_points_at_the_heading_line() {
+        let body = "# 一\n\ntext\n## 二 小节\nmore\n";
+        let off = heading_byte_offset(body, "二 小节").unwrap();
+        assert_eq!(&body[off..], "## 二 小节\nmore\n");
+        assert_eq!(heading_byte_offset(body, "缺失"), None);
+        assert_eq!(heading_byte_offset(body, ""), None);
+        let crlf = "# A\r\n## B\r\nx\r\n";
+        let off = heading_byte_offset(crlf, "b").unwrap();
+        assert_eq!(&crlf[off..], "## B\r\nx\r\n");
+    }
+
+    #[test]
+    fn scan_records_modification_times() {
+        let root = tmp("mtimes");
+        fs::write(root.join("a.md"), "a").unwrap();
+        let (notes, _) = scan(&root);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].mtime > 0, "mtime should be captured from the filesystem");
+        assert_eq!(NoteMeta::from_rel("a.md").mtime, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 /// Convert `[[wikilink]]` / `[[target|alias]]` occurrences into Markdown links that the
@@ -581,6 +812,7 @@ pub fn wikilinks_to_markdown(body: &str) -> String {
                 None => (inner, None),
             };
             let target = raw_target.split('#').next().unwrap_or(raw_target).trim();
+            let anchor = raw_target.split_once('#').map(|(_, a)| a.trim()).filter(|a| !a.is_empty());
             let label = alias.unwrap_or(raw_target).trim();
             if target.is_empty() {
                 out.push_str(&rest[start..start + 2 + end + 2]);
@@ -589,6 +821,10 @@ pub fn wikilinks_to_markdown(body: &str) -> String {
                 out.push_str(label);
                 out.push_str("](runenote://wikilink/");
                 out.push_str(target);
+                if let Some(a) = anchor {
+                    out.push('#');
+                    out.push_str(a);
+                }
                 out.push(')');
             }
             rest = &after[end + 2..];
@@ -610,12 +846,20 @@ mod wikilink_md_tests {
         let md = wikilinks_to_markdown("见 [[使用说明]] 和 [[欢迎|首页]] 以及 [[目标#小节]]");
         assert_eq!(
             md,
-            "见 [使用说明](runenote://wikilink/使用说明) 和 [首页](runenote://wikilink/欢迎) 以及 [目标#小节](runenote://wikilink/目标)"
+            "见 [使用说明](runenote://wikilink/使用说明) 和 [首页](runenote://wikilink/欢迎) 以及 [目标#小节](runenote://wikilink/目标#小节)"
         );
     }
 
     #[test]
     fn leaves_unclosed_brackets_untouched() {
         assert_eq!(wikilinks_to_markdown("a [[b"), "a [[b");
+    }
+
+    #[test]
+    fn alias_wikilink_keeps_anchor_in_url() {
+        assert_eq!(
+            wikilinks_to_markdown("[[目标#小节|别名]]"),
+            "[别名](runenote://wikilink/目标#小节)"
+        );
     }
 }

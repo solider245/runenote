@@ -216,9 +216,8 @@ fn ribbon(s: &AppState, k: &Kit) -> El {
 
 fn status_bar(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
-    let body = s.active_body();
-    let word_count = crate::vault::count_words(&body);
-    let char_count = crate::vault::char_count(&body);
+    // Counts are cached on the tab and refreshed on open/save (no per-keystroke work).
+    let (word_count, char_count) = s.active_counts();
     let vault_name = s
         .vault
         .as_ref()

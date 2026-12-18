@@ -38,7 +38,8 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
     if qi == q.len() { Some(score) } else { None }
 }
 
-/// Filter notes by title/path fuzzy match, ranked best first. Empty query returns all notes.
+/// Filter notes by title/path fuzzy match, ranked best first. Equal scores break by
+/// modification time (newest first), then by relative path. Empty query returns all notes.
 pub fn filter_notes<'a>(notes: &'a [NoteMeta], query: &str) -> Vec<&'a NoteMeta> {
     if query.trim().is_empty() {
         return notes.iter().collect();
@@ -56,31 +57,50 @@ pub fn filter_notes<'a>(notes: &'a [NoteMeta], query: &str) -> Vec<&'a NoteMeta>
             }
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.rel.cmp(&b.1.rel)));
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.mtime.cmp(&a.1.mtime))
+            .then_with(|| a.1.rel.cmp(&b.1.rel))
+    });
     scored.into_iter().map(|(_, n)| n).collect()
 }
 
-/// Case-insensitive substring search across note bodies. Returns note/line/snippet hits.
+/// Hard cap on body-search hits so a very common word cannot stall the UI.
+pub const MAX_HITS: usize = 100;
+
+/// Split a body query into whitespace-separated terms (all must match: AND).
+fn query_terms(query: &str) -> Vec<String> {
+    query.split_whitespace().map(|t| t.to_lowercase()).filter(|t| !t.is_empty()).collect()
+}
+
+/// Case-insensitive substring search across note bodies. Multi-word queries require every
+/// term to appear on the same line (AND). Returns note/line/snippet hits, capped at
+/// [`MAX_HITS`].
 pub fn search_body(notes: &[NoteMeta], bodies: &[(String, String)], query: &str) -> Vec<SearchHit> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+    let terms = query_terms(query);
+    if terms.is_empty() {
         return Vec::new();
     }
     let mut hits = Vec::new();
-    for (rel, body) in bodies {
+    'notes: for (rel, body) in bodies {
         let title = notes
             .iter()
             .find(|n| &n.rel == rel)
             .map(|n| n.title.clone())
             .unwrap_or_else(|| NoteMeta::from_rel(rel).title);
         for (idx, line) in body.lines().enumerate() {
-            if line.to_lowercase().contains(&q) {
-                hits.push(SearchHit {
-                    rel: rel.clone(),
-                    title: title.clone(),
-                    line: idx + 1,
-                    snippet: make_snippet(line, &q),
-                });
+            let lower = line.to_lowercase();
+            if !terms.iter().all(|t| lower.contains(t.as_str())) {
+                continue;
+            }
+            hits.push(SearchHit {
+                rel: rel.clone(),
+                title: title.clone(),
+                line: idx + 1,
+                snippet: make_snippet(line, &terms[0]),
+            });
+            if hits.len() >= MAX_HITS {
+                break 'notes;
             }
         }
     }
@@ -88,15 +108,20 @@ pub fn search_body(notes: &[NoteMeta], bodies: &[(String, String)], query: &str)
     hits
 }
 
-fn make_snippet(line: &str, lower_query: &str) -> String {
+/// Clamp a snippet to ~120 chars, centred on the first query term so the match stays visible.
+fn make_snippet(line: &str, term: &str) -> String {
     let trimmed = line.trim();
     let chars: Vec<char> = trimmed.chars().collect();
     if chars.len() <= 120 {
         return trimmed.to_string();
     }
     let lower: Vec<char> = trimmed.to_lowercase().chars().collect();
-    let qchars: Vec<char> = lower_query.chars().collect();
-    let pos = lower.windows(qchars.len().max(1)).position(|w| w == qchars.as_slice()).unwrap_or(0);
+    let qchars: Vec<char> = term.chars().collect();
+    let pos = if qchars.is_empty() || qchars.len() > lower.len() {
+        0
+    } else {
+        lower.windows(qchars.len()).position(|w| w == qchars.as_slice()).unwrap_or(0)
+    };
     let start = pos.saturating_sub(40);
     let end = (start + 120).min(chars.len());
     let mut s: String = chars[start..end].iter().collect();
@@ -166,6 +191,63 @@ mod tests {
         let long = format!("{} needle {}", "x".repeat(200), "y".repeat(200));
         let hits = search_body(&n, &[("a.md".into(), long)], "needle");
         assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.chars().count() <= 121);
+    }
+
+    #[test]
+    fn title_search_ties_break_by_newest_mtime() {
+        let notes = vec![
+            NoteMeta::from_rel_mtime("a/alpha.md", 100),
+            NoteMeta::from_rel_mtime("b/alpha.md", 300),
+            NoteMeta::from_rel_mtime("c/alpha.md", 200),
+        ];
+        let out = filter_notes(&notes, "alpha");
+        assert_eq!(
+            out.iter().map(|n| n.rel.as_str()).collect::<Vec<_>>(),
+            vec!["b/alpha.md", "c/alpha.md", "a/alpha.md"]
+        );
+    }
+
+    #[test]
+    fn title_search_score_still_beats_mtime() {
+        let notes = vec![
+            NoteMeta::from_rel_mtime("说明.md", 1),
+            NoteMeta::from_rel_mtime("说-明.md", 999),
+        ];
+        let out = filter_notes(&notes, "说明");
+        assert_eq!(
+            out.iter().map(|n| n.rel.as_str()).collect::<Vec<_>>(),
+            vec!["说明.md", "说-明.md"]
+        );
+    }
+
+    #[test]
+    fn body_search_requires_every_term_on_the_same_line() {
+        let n = vec![NoteMeta::from_rel("a.md")];
+        let body = "alpha here\nbeta there\nalpha and beta together\n".to_string();
+        let hits = search_body(&n, &[("a.md".into(), body.clone())], "alpha beta");
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].line, 3);
+        // single term still matches both lines
+        assert_eq!(search_body(&n, &[("a.md".into(), body)], "alpha").len(), 2);
+    }
+
+    #[test]
+    fn body_search_caps_hits_at_max_and_stops_early() {
+        let n = vec![NoteMeta::from_rel("a.md")];
+        let body: String = (0..250).map(|i| format!("needle line {i}\n")).collect();
+        let hits = search_body(&n, &[("a.md".into(), body)], "needle");
+        assert_eq!(hits.len(), MAX_HITS);
+        assert_eq!(hits.len(), 100);
+    }
+
+    #[test]
+    fn body_search_snippet_is_centred_on_the_first_term() {
+        let n = vec![NoteMeta::from_rel("a.md")];
+        let line = format!("{} needle {}", "x".repeat(300), "y".repeat(300));
+        let hits = search_body(&n, &[("a.md".into(), line)], "needle");
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.contains("needle"), "{}", hits[0].snippet);
         assert!(hits[0].snippet.chars().count() <= 121);
     }
 }

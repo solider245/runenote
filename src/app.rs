@@ -203,8 +203,14 @@ fn scene_daily(s: &mut AppState) {
     s.open_daily();
 }
 
-pub fn poll(s: &mut AppState, t: f64, _tx: &mut Tx) -> bool {
+pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+
+    // 0. Flush a queued clipboard copy (commands and preview link clicks).
+    if let Some(text) = s.clipboard_copy.take() {
+        tx.copy(text);
+        changed = true;
+    }
 
     // 1. Editor buffer -> active tab draft.
     if let Some(id) = s.editor_tab {

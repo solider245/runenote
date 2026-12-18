@@ -118,6 +118,14 @@ fn general_section(s: &AppState, k: &Kit) -> El {
         ThemePref::Light => 1,
         ThemePref::Dark => 2,
     };
+    let font_idx = crate::state::EDITOR_FONT_PRESETS
+        .iter()
+        .position(|(_, size, _)| (*size - s.config.editor_font_size).abs() < 0.01);
+    let font_labels: Vec<&str> = crate::state::EDITOR_FONT_PRESETS.iter().map(|(l, _, _)| *l).collect();
+    let font_hint = format!(
+        "当前 {:.0}pt / 行高 {:.1}pt（config.json 的 editor_font_size / editor_line_height）",
+        s.config.editor_font_size, s.config.editor_line_height
+    );
     let vault = s
         .vault
         .as_ref()
@@ -133,6 +141,16 @@ fn general_section(s: &AppState, k: &Kit) -> El {
             })
             .build(k)
             .key("settings-theme"), None))
+        .child(field_wrap(k, "编辑器字号", SegmentedControl::new(&font_labels, font_idx)
+            .on_pick(|s: &mut AppState, i, _| {
+                if let Some((_, size, line)) = crate::state::EDITOR_FONT_PRESETS.get(i) {
+                    s.config.editor_font_size = *size;
+                    s.config.editor_line_height = *line;
+                    s.persist_config();
+                }
+            })
+            .build(k)
+            .key("settings-editor-font"), Some(font_hint.as_str())))
         .child(field_wrap(k, "Vault 路径", text(vault).font(k.ty.ui).color(c.text_base).wrap().wrap_anywhere().key("settings-vault-path"), None))
         .child(field_wrap(k, "自动保存", Switch::new(s.config.autosave)
             .label("停手 2 秒后自动保存（仅 dirty 时写入）")

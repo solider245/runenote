@@ -187,7 +187,21 @@ pub struct Config {
     pub left_width: f32,
     pub right_width: f32,
     pub autosave: bool,
+    /// Editor font size in points.
+    pub editor_font_size: f32,
+    /// Editor line height in points.
+    pub editor_line_height: f32,
+    /// Vault-relative path of the note that was active when the app last ran.
+    pub last_note: Option<String>,
 }
+
+/// Editor font presets offered in Settings → General (small, default, large, extra large).
+pub const EDITOR_FONT_PRESETS: &[(&str, f32, f32)] = &[
+    ("小", 12.0, 16.0),
+    ("中", 13.0, 17.5),
+    ("大", 15.0, 20.0),
+    ("特大", 18.0, 24.0),
+];
 
 impl Default for Config {
     fn default() -> Self {
@@ -203,6 +217,9 @@ impl Default for Config {
             left_width: 260.0,
             right_width: 320.0,
             autosave: true,
+            editor_font_size: 13.0,
+            editor_line_height: 17.5,
+            last_note: None,
         }
     }
 }
@@ -417,11 +434,44 @@ pub struct Tab {
     pub frontmatter: String,
     pub dirty: bool,
     pub mode: EditorMode,
+    /// Cached word / character counts of `draft`, refreshed on open and on save so the
+    /// status bar never walks the whole document once per keystroke.
+    pub word_count: usize,
+    pub char_count: usize,
 }
 
 impl Tab {
     pub fn full_text(&self) -> String {
         format!("{}{}", self.frontmatter, self.draft)
+    }
+
+    pub fn new(
+        id: u64,
+        note_path: String,
+        title: String,
+        draft: String,
+        frontmatter: String,
+        mode: EditorMode,
+    ) -> Self {
+        let word_count = vault::count_words(&draft);
+        let char_count = vault::char_count(&draft);
+        Self {
+            id,
+            note_path,
+            title,
+            draft,
+            frontmatter,
+            dirty: false,
+            mode,
+            word_count,
+            char_count,
+        }
+    }
+
+    /// Recompute the cached counts from `draft` (called on save).
+    pub fn recount(&mut self) {
+        self.word_count = vault::count_words(&self.draft);
+        self.char_count = vault::char_count(&self.draft);
     }
 }
 
@@ -678,6 +728,10 @@ pub struct AppState {
     pub note_menu_target: Option<String>,
     /// Parsed note bodies keyed by rel path, invalidated by (mtime, size) or explicit clears.
     pub body_cache: std::collections::HashMap<String, BodyCacheEntry>,
+    /// Text queued for the OS clipboard; flushed to `Tx::copy` on the next poll tick.
+    pub clipboard_copy: Option<String>,
+    /// The >200KB preview warning was dismissed for the active tab ("查看全文").
+    pub preview_full: bool,
 }
 
 impl AppState {
@@ -741,6 +795,8 @@ impl AppState {
             note_menu_open: false,
             note_menu_target: None,
             body_cache: std::collections::HashMap::new(),
+            clipboard_copy: None,
+            preview_full: false,
         };
         s.mcp = mcp::load_mcp(&mcp_path(&s.app_dir));
         s.skills = skills::scan_skills(&skills_dir(&s.app_dir));
@@ -789,7 +845,14 @@ impl AppState {
             let welcome = {
                 let v = self.vault.as_ref();
                 let notes = v.map(|v| v.notes.as_slice()).unwrap_or(&[]);
-                vault::resolve_wikilink(notes, "欢迎")
+                // Restore the note that was active when the app last ran, if it still exists.
+                let restored = self
+                    .config
+                    .last_note
+                    .clone()
+                    .filter(|rel| notes.iter().any(|n| &n.rel == rel));
+                restored
+                    .or_else(|| vault::resolve_wikilink(notes, "欢迎"))
                     .or_else(|| v.and_then(|v| v.notes.first().map(|n| n.rel.clone())))
             };
             if let Some(rel) = welcome {
@@ -887,6 +950,7 @@ impl AppState {
     }
 
     pub fn load_editor_for_active(&mut self) {
+        self.preview_full = false;
         let Some(idx) = self.active_tab else {
             self.editor = TextEdit::new("");
             self.editor_tab = None;
@@ -927,6 +991,7 @@ impl AppState {
         if let Some(idx) = self.tabs.iter().position(|t| t.note_path == rel) {
             self.active_tab = Some(idx);
             self.load_editor_for_active();
+            self.remember_last_note();
             return;
         }
         let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
@@ -935,9 +1000,29 @@ impl AppState {
         let title = Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or(rel).to_string();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        self.tabs.push(Tab { id, note_path: rel.to_string(), title, draft: body, frontmatter: fm, dirty: false, mode: EditorMode::Edit });
+        self.tabs.push(Tab::new(id, rel.to_string(), title, body, fm, EditorMode::Edit));
         self.active_tab = Some(self.tabs.len() - 1);
         self.load_editor_for_active();
+        self.remember_last_note();
+    }
+
+    /// Open `rel` (creating the tab if needed) and put the caret on the `#heading` line.
+    pub fn open_note_at_heading(&mut self, rel: &str, heading: Option<&str>) {
+        self.open_note(rel);
+        let Some(heading) = heading else { return };
+        let Some(idx) = self.active_tab else { return };
+        let offset = self
+            .tabs
+            .get(idx)
+            .and_then(|t| vault::heading_byte_offset(&t.draft, heading));
+        let Some(offset) = offset else { return };
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.mode = EditorMode::Edit;
+        }
+        self.load_editor_for_active();
+        self.editor.anchor = offset.min(self.editor.text.len());
+        self.editor.focus = self.editor.anchor;
+        self.set_toast(format!("已跳到小节 {heading}"));
     }
 
     pub fn switch_tab(&mut self, idx: usize) {
@@ -950,6 +1035,17 @@ impl AppState {
         }
         self.active_tab = Some(idx);
         self.load_editor_for_active();
+        self.remember_last_note();
+    }
+
+    /// Persist the active note path so the next launch restores it (writes only on change).
+    fn remember_last_note(&mut self) {
+        let Some(rel) = self.active_tab().map(|t| t.note_path.clone()) else { return };
+        if self.config.last_note.as_deref() == Some(rel.as_str()) {
+            return;
+        }
+        self.config.last_note = Some(rel);
+        self.persist_config();
     }
 
     pub fn close_tab(&mut self, idx: usize) {
@@ -975,6 +1071,7 @@ impl AppState {
         };
         self.active_tab = new_active;
         self.load_editor_for_active();
+        self.remember_last_note();
     }
 
     pub fn new_note(&mut self) -> Option<String> {
@@ -1056,6 +1153,7 @@ impl AppState {
         match vault::write_note(&root, &rel, &full) {
             Ok(_) => {
                 tab.dirty = false;
+                tab.recount();
                 let t = tab.id;
                 self.body_cache.remove(&rel);
                 if Some(t) == self.editor_tab {
@@ -1106,6 +1204,15 @@ impl AppState {
         match self.active_tab() {
             Some(t) => t.draft.clone(),
             None => String::new(),
+        }
+    }
+
+    /// Cached `(words, chars)` for the active note. Recomputed on open and on save so the
+    /// status bar does no per-keystroke work.
+    pub fn active_counts(&self) -> (usize, usize) {
+        match self.active_tab() {
+            Some(t) => (t.word_count, t.char_count),
+            None => (0, 0),
         }
     }
 
@@ -1170,13 +1277,24 @@ impl AppState {
         self.delete_target = None;
     }
 
+    /// Follow a `[[target]]` link. `target` may carry a `#heading` anchor, in which case the
+    /// caret lands on that heading line; `[[#heading]]` jumps inside the current note.
     pub fn open_wikilink(&mut self, target: &str) {
         let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
         let notes = self.vault.as_ref().map(|v| v.notes.clone()).unwrap_or_default();
-        if let Some(rel) = vault::resolve_wikilink(&notes, target) {
-            self.open_note(&rel);
+        let (note_part, anchor) = vault::split_wikilink_anchor(target);
+        if note_part.is_empty() {
+            if let Some(heading) = anchor {
+                if let Some(rel) = self.active_tab().map(|t| t.note_path.clone()) {
+                    self.open_note_at_heading(&rel, Some(heading));
+                }
+            }
+            return;
+        }
+        if let Some(rel) = vault::resolve_wikilink(&notes, note_part) {
+            self.open_note_at_heading(&rel, anchor);
         } else {
-            let rel = vault::wikilink_new_rel(target);
+            let rel = vault::wikilink_new_rel(note_part);
             if vault::note_path(&root, &rel).is_some() {
                 let _ = vault::write_note(&root, &rel, "");
                 self.refresh_vault();
@@ -1186,10 +1304,72 @@ impl AppState {
         }
     }
 
-    pub fn open_daily(&mut self) {
+    /// Handle a click on a link in the Markdown preview: internal wikilinks open in the
+    /// vault, `http(s)`/`mailto` links are copied (there is no embedded browser), anything
+    /// else is reported, never panicked on.
+    pub fn handle_link(&mut self, url: &str) {
+        let url = url.trim();
+        if let Some(target) = url.strip_prefix("runenote://wikilink/") {
+            self.open_wikilink(target);
+        } else if url.starts_with("http://") || url.starts_with("https://") {
+            self.clipboard_copy = Some(url.to_string());
+            self.set_toast(format!("已复制链接: {}", crate::ai::truncate_chars(url, 80)));
+        } else if let Some(addr) = url.strip_prefix("mailto:") {
+            self.clipboard_copy = Some(addr.to_string());
+            self.set_toast(format!("已复制邮箱: {}", crate::ai::truncate_chars(addr, 80)));
+        } else if url.is_empty() {
+            // Nothing to do for an empty href.
+        } else {
+            self.set_toast(format!("不支持的链接: {}", crate::ai::truncate_chars(url, 60)));
+        }
+    }
+
+    /// Queue `text` for the OS clipboard (flushed by `app::poll`) and confirm with a toast.
+    pub fn copy_text(&mut self, text: impl Into<String>, label: &str) {
+        let text = text.into();
+        self.clipboard_copy = Some(text.clone());
+        self.set_toast(format!("已复制{label}: {}", crate::ai::truncate_chars(&text, 80)));
+    }
+
+    /// Copy the active note's wikilink: `[[标题]]` at the vault root, `[[目录/标题]]` inside a
+    /// folder so the link always resolves.
+    pub fn copy_active_wikilink(&mut self) {
+        let Some(tab) = self.active_tab() else {
+            self.set_toast("没有打开的笔记");
+            return;
+        };
+        let rel = tab.note_path.clone();
+        let title = Path::new(&rel).file_stem().and_then(|s| s.to_str()).unwrap_or(&rel).to_string();
+        let link = match rel.rsplit_once('/') {
+            Some((dir, _)) => format!("[[{dir}/{title}]]"),
+            None => format!("[[{title}]]"),
+        };
+        self.copy_text(link, "wikilink");
+    }
+
+    /// Reveal the active note in the system file manager.
+    pub fn reveal_active_in_folder(&mut self) {
         let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        let Some(rel) = self.active_tab().map(|t| t.note_path.clone()) else {
+            self.set_toast("没有打开的笔记");
+            return;
+        };
+        let Some(path) = vault::note_path(&root, &rel) else { return };
+        match reveal_in_file_manager(&path) {
+            Ok(()) => self.set_toast(format!("已在文件夹中显示 {rel}")),
+            Err(e) => self.set_toast(format!("无法打开文件夹: {e}")),
+        }
+    }
+
+    pub fn open_daily(&mut self) {
         let date = crate::daily::today();
-        if let Ok(rel) = crate::daily::ensure_daily(&root, &date) {
+        self.open_daily_date(&date);
+    }
+
+    /// Open (creating if needed) `daily/<date>.md` and focus the editor at the end.
+    pub fn open_daily_date(&mut self, date: &str) {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        if let Ok(rel) = crate::daily::ensure_daily(&root, date) {
             self.refresh_vault();
             self.open_note(&rel);
             if let Some(idx) = self.active_tab {
@@ -1202,6 +1382,17 @@ impl AppState {
             let end = self.editor.text.len();
             self.editor.anchor = end;
             self.editor.focus = end;
+        }
+    }
+
+    /// Open the daily note `delta` days away from the active daily note (or from today).
+    pub fn shift_daily(&mut self, delta: i64) {
+        let base = self
+            .active_tab()
+            .and_then(|t| crate::daily::date_from_rel(&t.note_path))
+            .unwrap_or_else(crate::daily::today);
+        if let Some(date) = crate::daily::shift_date(&base, delta) {
+            self.open_daily_date(&date);
         }
     }
 
@@ -1662,11 +1853,44 @@ impl AppState {
                 self.view = View::Notes;
                 self.open_daily();
             }
+            "daily-prev" => {
+                self.view = View::Notes;
+                self.shift_daily(-1);
+            }
+            "daily-next" => {
+                self.view = View::Notes;
+                self.shift_daily(1);
+            }
+            "copy-wikilink" => self.copy_active_wikilink(),
+            "delete-note" => {
+                self.view = View::Notes;
+                self.begin_delete_active();
+            }
+            "reveal-in-folder" => self.reveal_active_in_folder(),
             "quick-open" => self.quick_open = true,
             "palette" => self.palette_open = true,
             _ => {}
         }
     }
+}
+
+/// Open the OS file manager with `path` selected. Best-effort: returns the spawn error.
+pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.arg("-R").arg(path);
+        c
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(format!("/select,{}", path.display()));
+        c
+    } else {
+        let dir = path.parent().unwrap_or(path);
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(dir);
+        c
+    };
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 pub const COMMANDS: &[(&str, &str, &str)] = &[
@@ -1683,6 +1907,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("sync", "立即同步", ""),
     ("send-tg", "把当前笔记发到 TG", ""),
     ("daily", "打开/新建今天的每日笔记", "⌘D"),
+    ("daily-prev", "上一天的每日笔记", ""),
+    ("daily-next", "下一天的每日笔记", ""),
+    ("copy-wikilink", "复制当前笔记的 wikilink", ""),
+    ("delete-note", "删除当前笔记", ""),
+    ("reveal-in-folder", "在文件夹中显示当前笔记", ""),
     ("quick-open", "快速切换", "⌘O"),
     ("palette", "命令面板", "⌘K"),
 ];
