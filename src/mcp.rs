@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpStatus {
     Untested,
+    /// A connection test is in flight; the row shows a spinner-ish label and ignores re-clicks.
+    Testing,
     Connected(Vec<String>),
     Error(String),
 }
@@ -21,11 +23,19 @@ impl McpStatus {
     pub fn label(&self) -> String {
         match self {
             McpStatus::Untested => "未测试".into(),
+            McpStatus::Testing => "测试中…".into(),
             McpStatus::Connected(tools) => format!("已连接 · {} 工具", tools.len()),
             McpStatus::Error(_) => "连接错误".into(),
         }
     }
+
+    pub fn is_testing(&self) -> bool {
+        matches!(self, McpStatus::Testing)
+    }
 }
+
+/// How many tool-name chips a connected server shows before collapsing the rest.
+pub const TOOL_CHIP_LIMIT: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpServer {
@@ -33,11 +43,17 @@ pub struct McpServer {
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// Working directory for the spawned process (`cwd` in mcp.json); `None` inherits ours.
+    pub cwd: Option<String>,
     /// Unknown fields from mcp.json (e.g. `type`, `url`, `headers`) preserved on save.
     pub extra: BTreeMap<String, serde_json::Value>,
     /// Session-only toggle; never written to mcp.json.
     pub enabled: bool,
     pub status: McpStatus,
+    /// Duration of the last connection test; session-only, never written to mcp.json.
+    pub last_ms: Option<u64>,
+    /// Session-only: whether the tool chips are expanded past `TOOL_CHIP_LIMIT`.
+    pub tools_expanded: bool,
 }
 
 impl McpServer {
@@ -47,11 +63,38 @@ impl McpServer {
             command: command.into(),
             args,
             env,
+            cwd: None,
             extra: BTreeMap::new(),
             enabled: false,
             status: McpStatus::Untested,
+            last_ms: None,
+            tools_expanded: false,
         }
     }
+
+    /// Set the working directory used when spawning this server (blank clears it).
+    pub fn with_cwd(mut self, cwd: impl Into<String>) -> Self {
+        let cwd = cwd.into();
+        let trimmed = cwd.trim();
+        self.cwd = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+        self
+    }
+}
+
+/// Result of a single connection test, including how long it took.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpTestOutcome {
+    pub name: String,
+    pub result: Result<Vec<String>, String>,
+    pub elapsed_ms: u64,
+}
+
+/// Run [`test_connection`] and report its duration with the result.
+pub fn run_test(name: &str, server: &McpServer) -> McpTestOutcome {
+    let started = Instant::now();
+    let result = test_connection(server);
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    McpTestOutcome { name: name.to_string(), result, elapsed_ms }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,6 +105,8 @@ struct McpEntry {
     args: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -80,9 +125,14 @@ pub fn parse_mcp_json(text: &str) -> Result<Vec<McpServer>, String> {
         .map(|(name, e)| {
             let mut server = McpServer::new(name, e.command, e.args, e.env);
             server.extra = e.extra;
+            server.cwd = clean_cwd(e.cwd);
             server
         })
         .collect())
+}
+
+fn clean_cwd(cwd: Option<String>) -> Option<String> {
+    cwd.map(|c| c.trim().to_string()).filter(|c| !c.is_empty())
 }
 
 pub fn render_mcp_json(servers: &[McpServer]) -> String {
@@ -94,11 +144,121 @@ pub fn render_mcp_json(servers: &[McpServer]) -> String {
                 command: s.command.clone(),
                 args: s.args.clone(),
                 env: s.env.clone(),
+                cwd: clean_cwd(s.cwd.clone()),
                 extra: s.extra.clone(),
             },
         );
     }
     serde_json::to_string_pretty(&file).unwrap_or_else(|_| "{\"mcpServers\":{}}".into())
+}
+
+/// Trim `base` and, when the name is already taken, append `-2`, `-3`, … until it is free.
+pub fn unique_server_name(existing: &[McpServer], base: &str) -> String {
+    let base = base.trim();
+    if base.is_empty() {
+        return "server".to_string();
+    }
+    if !existing.iter().any(|s| s.name == base) {
+        return base.to_string();
+    }
+    let mut n = 2u32;
+    loop {
+        let candidate = format!("{base}-{n}");
+        if !existing.iter().any(|s| s.name == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn entry_to_server(name: &str, value: &serde_json::Value) -> Option<McpServer> {
+    let mut obj = value.as_object()?.clone();
+    // A pasted single-server object carries its own `name`; never leak it into `extra`.
+    obj.remove("name");
+    let entry: McpEntry = serde_json::from_value(serde_json::Value::Object(obj)).ok()?;
+    let mut server = McpServer::new(name.trim(), entry.command, entry.args, entry.env);
+    server.extra = entry.extra;
+    server.cwd = clean_cwd(entry.cwd);
+    Some(server)
+}
+
+fn servers_from_map(map: &serde_json::Map<String, serde_json::Value>) -> Result<Vec<McpServer>, String> {
+    let mut out: Vec<McpServer> = Vec::new();
+    for (name, value) in map {
+        if name.trim().is_empty() {
+            continue;
+        }
+        if let Some(server) = entry_to_server(name, value) {
+            out.push(server);
+        }
+    }
+    if out.is_empty() {
+        return Err("没有可导入的 server（每个 server 至少要有 command）".into());
+    }
+    Ok(out)
+}
+
+/// Parse pasted JSON into servers. Accepts the `mcp.json` envelope (`{"mcpServers": {…}}`), a
+/// bare `name -> {command, …}` map, or a single server object with a `name` field.
+pub fn parse_import_json(text: &str) -> Result<Vec<McpServer>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("粘贴内容为空".into());
+    }
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("JSON 解析失败: {e}"))?;
+    let obj = value.as_object().ok_or("JSON 顶层必须是对象")?;
+    if let Some(map) = obj.get("mcpServers").and_then(|m| m.as_object()) {
+        if map.is_empty() {
+            return Err("mcpServers 为空".into());
+        }
+        return servers_from_map(map);
+    }
+    if obj.get("command").is_some() {
+        let name = obj.get("name").and_then(|n| n.as_str()).unwrap_or("imported");
+        let server = entry_to_server(name, &value).ok_or("server 对象解析失败")?;
+        return Ok(vec![server]);
+    }
+    let bare = !obj.is_empty()
+        && obj
+            .values()
+            .all(|v| v.as_object().is_some_and(|o| o.contains_key("command")));
+    if bare {
+        return servers_from_map(obj);
+    }
+    Err("无法识别的 JSON：需要 {\"mcpServers\": {…}}，或带 command 的 server 对象".into())
+}
+
+/// Merge imported servers into the current list: same-name servers are updated in place (unknown
+/// fields keep their old keys unless the import overrides them), new ones are appended with a
+/// de-duplicated name. Returns `(added, updated)`.
+pub fn merge_servers(existing: &mut Vec<McpServer>, incoming: Vec<McpServer>) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    for mut inc in incoming {
+        let name = inc.name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(cur) = existing.iter_mut().find(|s| s.name == name) {
+            cur.name = name;
+            cur.command = inc.command;
+            cur.args = inc.args;
+            cur.env = inc.env;
+            cur.cwd = inc.cwd;
+            for (k, v) in inc.extra {
+                cur.extra.insert(k, v);
+            }
+            cur.status = McpStatus::Untested;
+            cur.last_ms = None;
+            updated += 1;
+        } else {
+            inc.name = unique_server_name(existing, &name);
+            existing.push(inc);
+            added += 1;
+        }
+    }
+    existing.sort_by(|a, b| a.name.cmp(&b.name));
+    (added, updated)
 }
 
 pub fn load_mcp(path: &Path) -> Vec<McpServer> {
@@ -146,14 +306,16 @@ pub fn test_connection(server: &McpServer) -> Result<Vec<String>, String> {
     if server.command.trim().is_empty() {
         return Err("命令为空".into());
     }
-    let mut child = Command::new(&server.command)
-        .args(&server.args)
+    let mut cmd = Command::new(&server.command);
+    cmd.args(&server.args)
         .envs(&server.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("启动失败: {e}"))?;
+        .stderr(Stdio::piped());
+    if let Some(cwd) = clean_cwd(server.cwd.clone()) {
+        cmd.current_dir(cwd);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("启动失败: {e}"))?;
 
     let mut stdin = child.stdin.take().ok_or("无法打开 stdin")?;
     let stdout = child.stdout.take().ok_or("无法打开 stdout")?;
@@ -381,5 +543,131 @@ mod tests {
         assert!(err.contains("stderr"), "got: {err}");
         assert!(err.contains("boom two"), "got: {err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cwd_roundtrips_and_is_omitted_when_absent() {
+        let with_cwd = McpServer::new("a", "python3", vec!["a.py".into()], BTreeMap::new())
+            .with_cwd("  /tmp/somewhere  ");
+        let bare = McpServer::new("b", "python3", vec![], BTreeMap::new());
+        let text = render_mcp_json(&[with_cwd, bare.clone()]);
+        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(out["mcpServers"]["a"]["cwd"], "/tmp/somewhere");
+        assert!(out["mcpServers"]["b"].get("cwd").is_none());
+        let back = parse_mcp_json(&text).unwrap();
+        assert_eq!(back[0].cwd.as_deref(), Some("/tmp/somewhere"));
+        assert_eq!(back[1].cwd, None);
+        // A blank cwd never reaches mcp.json.
+        assert!(render_mcp_json(&[McpServer::new("c", "x", vec![], BTreeMap::new()).with_cwd("   ")]).find("cwd").is_none());
+    }
+
+    #[test]
+    fn cwd_is_honored_when_spawning() {
+        let dir = std::env::temp_dir().join(format!("runenote-mcp-cwd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mock_mcp.py");
+        fs::copy(&src, dir.join("mock_mcp.py")).unwrap();
+        // The relative script path only resolves when `cwd` is applied.
+        let with_cwd = McpServer::new("rel", "python3", vec!["mock_mcp.py".into()], BTreeMap::new())
+            .with_cwd(dir.to_string_lossy().to_string());
+        let tools = test_connection(&with_cwd).expect("cwd applied");
+        assert_eq!(tools, vec!["read_file".to_string(), "write_file".to_string()]);
+        let no_cwd = McpServer::new("rel2", "python3", vec!["mock_mcp.py".into()], BTreeMap::new());
+        assert!(test_connection(&no_cwd).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_test_reports_tools_and_elapsed_ms() {
+        let dir = std::env::temp_dir().join(format!("runenote-mcp-timed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mock_mcp.py");
+        fs::copy(&src, dir.join("mock_mcp.py")).unwrap();
+        let server = McpServer::new("timed", "python3", vec!["mock_mcp.py".into()], BTreeMap::new())
+            .with_cwd(dir.to_string_lossy().to_string());
+        let outcome = run_test("timed", &server);
+        assert_eq!(outcome.name, "timed");
+        assert_eq!(outcome.result.unwrap(), vec!["read_file".to_string(), "write_file".to_string()]);
+        assert!(outcome.elapsed_ms < 5_000, "unexpected elapsed {}", outcome.elapsed_ms);
+        // Failures are timed too.
+        let bad = McpServer::new("bad", "", vec![], BTreeMap::new());
+        let failed = run_test("bad", &bad);
+        assert!(failed.result.is_err());
+        assert!(failed.elapsed_ms < 5_000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn testing_status_has_its_own_label() {
+        assert_eq!(McpStatus::Testing.label(), "测试中…");
+        assert!(McpStatus::Testing.is_testing());
+        assert!(!McpStatus::Untested.is_testing());
+        assert!(!McpStatus::Connected(vec!["a".into()]).is_testing());
+        assert!(!McpStatus::Error("x".into()).is_testing());
+    }
+
+    #[test]
+    fn unique_server_name_trims_and_suffixes() {
+        let existing = vec![
+            McpServer::new("mock", "python3", vec![], BTreeMap::new()),
+            McpServer::new("mock-2", "python3", vec![], BTreeMap::new()),
+        ];
+        assert_eq!(unique_server_name(&existing, "  fresh  "), "fresh");
+        assert_eq!(unique_server_name(&existing, "mock"), "mock-3");
+        assert_eq!(unique_server_name(&existing, "   "), "server");
+    }
+
+    #[test]
+    fn parse_import_json_handles_envelope_bare_map_and_single_server() {
+        let envelope = r#"{"mcpServers":{"a":{"command":"python3","args":["a.py"],"cwd":"/tmp/x"},"b":{"command":"node","env":{"K":"V"}}}}"#;
+        let servers = parse_import_json(envelope).unwrap();
+        assert_eq!(servers.len(), 2);
+        let a = servers.iter().find(|s| s.name == "a").unwrap();
+        assert_eq!(a.args, vec!["a.py"]);
+        assert_eq!(a.cwd.as_deref(), Some("/tmp/x"));
+        assert_eq!(servers.iter().find(|s| s.name == "b").unwrap().env.get("K").map(String::as_str), Some("V"));
+
+        let bare = parse_import_json(r#"{"only":{"command":"python3","args":["x.py"]}}"#).unwrap();
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].name, "only");
+
+        let single = parse_import_json(r#"{"name":"solo","command":"python3","args":["s.py"]}"#).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].name, "solo");
+        assert_eq!(single[0].args, vec!["s.py"]);
+        // The pasted `name` must not be preserved as an unknown field.
+        assert!(single[0].extra.is_empty(), "extra: {:?}", single[0].extra);
+
+        assert!(parse_import_json("").is_err());
+        assert!(parse_import_json("[]").is_err());
+        assert!(parse_import_json("{\"nope\":1}").is_err());
+        assert!(parse_import_json("not json").is_err());
+    }
+
+    #[test]
+    fn merge_servers_updates_in_place_and_appends_unique_names() {
+        let mut existing = vec![McpServer {
+            extra: BTreeMap::from([("type".to_string(), serde_json::json!("http"))]),
+            status: McpStatus::Connected(vec!["old".into()]),
+            last_ms: Some(42),
+            ..McpServer::new("a", "old-cmd", vec![], BTreeMap::new())
+        }];
+        let incoming = parse_import_json(
+            r#"{"mcpServers":{"a":{"command":"new-cmd","args":["n.py"]},"c":{"command":"node"}}}"#,
+        )
+        .unwrap();
+        let (added, updated) = merge_servers(&mut existing, incoming);
+        assert_eq!((added, updated), (1, 1));
+        assert_eq!(existing.len(), 2);
+        assert_eq!(existing[0].name, "a");
+        assert_eq!(existing[0].command, "new-cmd");
+        assert_eq!(existing[0].args, vec!["n.py"]);
+        // Unknown fields survive an import merge, but the test result is reset.
+        assert_eq!(existing[0].extra.get("type").and_then(|v| v.as_str()), Some("http"));
+        assert_eq!(existing[0].status, McpStatus::Untested);
+        assert_eq!(existing[0].last_ms, None);
+        assert_eq!(existing[1].name, "c");
     }
 }

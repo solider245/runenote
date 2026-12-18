@@ -24,6 +24,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     palette::build_overlays(s, &k, &mut layer);
     editor::build_overlays(s, &k, &mut layer);
     mcp_view::build_overlays(s, &k, &mut layer);
+    skills_view::build_overlays(s, &k, &mut layer);
     sidebar::build_overlays(s, &k, &mut layer);
     settings::build_dialog(s, &k, &mut layer);
     if let Some(msg) = &s.toast {

@@ -82,6 +82,45 @@ pub fn scan_skills(dir: &Path) -> Vec<Skill> {
     }
     out.sort_by(|a, b| a.slug.cmp(&b.slug));
     out.dedup_by(|a, b| a.slug == b.slug);
+    sort_skills(&mut out);
+    out
+}
+
+/// Enabled skills first (they are what the AI actually sees), then by slug.
+pub fn sort_skills(skills: &mut [Skill]) {
+    skills.sort_by(|a, b| b.enabled.cmp(&a.enabled).then_with(|| a.slug.cmp(&b.slug)));
+}
+
+/// Counts shown in the skill manager header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkillStats {
+    pub total: usize,
+    pub enabled: usize,
+    /// Characters of body text of the enabled skills (what lands in the system prompt).
+    pub enabled_chars: usize,
+    /// Characters of body text of every skill.
+    pub total_chars: usize,
+}
+
+pub fn stats(skills: &[Skill]) -> SkillStats {
+    let mut s = SkillStats { total: skills.len(), ..SkillStats::default() };
+    for sk in skills {
+        let chars = sk.body.chars().count();
+        s.total_chars += chars;
+        if sk.enabled {
+            s.enabled += 1;
+            s.enabled_chars += chars;
+        }
+    }
+    s
+}
+
+/// First `limit` characters of `text`, with an ellipsis marker when it was cut.
+pub fn preview_excerpt(text: &str, limit: usize) -> String {
+    let mut out: String = text.chars().take(limit).collect();
+    if text.chars().count() > limit {
+        out.push('…');
+    }
     out
 }
 
@@ -114,7 +153,19 @@ pub fn delete_skill(dir: &Path, slug: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn unique_slug(dir: &Path, base: &str) -> String {
+/// 64-bit FNV-1a, used to keep a stable suffix for names with no ASCII alphanumerics (e.g. 中文).
+fn fnv1a_64(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Turn a display name into a file-system friendly slug. Names that carry no ASCII alphanumerics
+/// (「新建技能」) become `skill-<hash>` instead of all collapsing onto `skill` / `skill-2`.
+pub fn slugify(base: &str) -> String {
     let mut stem: String = base
         .to_ascii_lowercase()
         .chars()
@@ -124,7 +175,15 @@ pub fn unique_slug(dir: &Path, base: &str) -> String {
         stem = stem.replace("--", "-");
     }
     let stem = stem.trim_matches('-').to_string();
-    let stem = if stem.is_empty() { "skill".to_string() } else { stem };
+    if stem.is_empty() {
+        // Keep the token stable for the same input so re-running gives the same base name.
+        return format!("skill-{:08x}", fnv1a_64(base.trim()) & 0xffff_ffff);
+    }
+    stem
+}
+
+pub fn unique_slug(dir: &Path, base: &str) -> String {
+    let stem = slugify(base);
     let mut candidate = stem.clone();
     let mut n = 2;
     while dir.join(format!("{candidate}.md")).exists() || dir.join(&candidate).exists() {
@@ -132,6 +191,115 @@ pub fn unique_slug(dir: &Path, base: &str) -> String {
         n += 1;
     }
     candidate
+}
+
+/// Rename a skill's slug: write the content to the new location, then delete the old one.
+/// Blank names fall back to [`slugify`]; collisions with a different existing skill are refused.
+pub fn rename_skill(dir: &Path, old_slug: &str, new_name: &str) -> Result<String, String> {
+    let old_path = skill_path(dir, old_slug);
+    if !old_path.is_file() {
+        return Err(format!("找不到 skill 文件: {}", old_path.display()));
+    }
+    let new_slug = slugify(new_name);
+    if new_slug == old_slug {
+        return Ok(new_slug);
+    }
+    let taken = skill_path(dir, &new_slug).exists() || dir.join(&new_slug).exists();
+    if taken {
+        return Err(format!("slug 已存在: {new_slug}"));
+    }
+    let content = fs::read_to_string(&old_path).map_err(|e| e.to_string())?;
+    // Preserve the layout: a nested `<slug>/SKILL.md` moves to `<new_slug>/SKILL.md`.
+    let old_nested = old_path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"));
+    let new_path = if old_nested {
+        dir.join(&new_slug).join("SKILL.md")
+    } else {
+        dir.join(format!("{new_slug}.md"))
+    };
+    if let Some(parent) = new_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&new_path, content).map_err(|e| e.to_string())?;
+    let _ = delete_skill(dir, old_slug);
+    Ok(new_slug)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub imported: usize,
+    pub skipped: usize,
+}
+
+impl ImportReport {
+    pub fn message(&self) -> String {
+        format!("导入 {} 个 skill（跳过 {} 个重复）", self.imported, self.skipped)
+    }
+}
+
+/// Recursively find `SKILL.md` (or `skill.md`) files under `src` and save each as a skill in
+/// `dest`. Existing identical skills are skipped; slug clashes get a `-2`, `-3` … suffix.
+pub fn import_dir(src: &Path, dest: &Path) -> Result<ImportReport, String> {
+    if !src.is_dir() {
+        return Err(format!("不是目录: {}", src.display()));
+    }
+    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    collect_skill_files(src, &mut found, 0);
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    let mut seen = scan_skills(dest);
+    let mut report = ImportReport::default();
+    for (fallback_slug, path) in found {
+        let Ok(content) = fs::read_to_string(&path) else { continue };
+        let mut skill = parse_skill(&content, &fallback_slug);
+        let duplicate = seen.iter().any(|e| {
+            e.name == skill.name && e.description == skill.description && e.body == skill.body
+        });
+        if duplicate {
+            report.skipped += 1;
+            continue;
+        }
+        skill.slug = unique_slug(dest, &skill.slug);
+        save_skill(dest, &skill)?;
+        seen.push(skill);
+        report.imported += 1;
+    }
+    Ok(report)
+}
+
+fn collect_skill_files(dir: &Path, out: &mut Vec<(String, PathBuf)>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(read) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = read.flatten().collect();
+    entries.sort_by_key(|e| e.path());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            let nested = [path.join("SKILL.md"), path.join("skill.md")]
+                .into_iter()
+                .find(|p| p.is_file());
+            match nested {
+                Some(p) => {
+                    out.push((name.clone(), p));
+                    continue;
+                }
+                None => collect_skill_files(&path, out, depth + 1),
+            }
+            continue;
+        }
+        if name.eq_ignore_ascii_case("SKILL.md") {
+            let fallback = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "skill".into());
+            out.push((fallback, path));
+        }
+    }
 }
 
 /// Concatenate enabled skill bodies for the AI system prompt.
@@ -260,5 +428,147 @@ mod tests {
         delete_skill(&dir, "my-skill").unwrap();
         assert!(!nested.join("SKILL.md").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enabled_skills_sort_first() {
+        let dir = tmp("sort");
+        let mut off = Skill::template("aaa".into());
+        off.name = "Off".into();
+        let mut on = Skill::template("zzz".into());
+        on.name = "On".into();
+        on.enabled = true;
+        save_skill(&dir, &off).unwrap();
+        save_skill(&dir, &on).unwrap();
+        let loaded = scan_skills(&dir);
+        assert_eq!(loaded[0].slug, "zzz", "enabled skill must come first");
+        assert_eq!(loaded[1].slug, "aaa");
+        // sort_skills is stable for consistent state updates as well.
+        let mut list = vec![off.clone(), on.clone()];
+        sort_skills(&mut list);
+        assert_eq!(list[0].slug, "zzz");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_ascii_names_get_distinct_hashed_slugs() {
+        let dir = tmp("cjk-slug");
+        let a = unique_slug(&dir, "新建技能");
+        let b = unique_slug(&dir, "写作助手");
+        assert!(a.starts_with("skill-"), "got: {a}");
+        assert!(b.starts_with("skill-"), "got: {b}");
+        assert_ne!(a, b, "different Chinese names must not collapse onto one slug");
+        // The hash is stable for the same input, and collisions still get a numeric suffix.
+        assert_eq!(a, unique_slug(&dir, "新建技能"));
+        save_skill(&dir, &Skill::template(a.clone())).unwrap();
+        assert_eq!(unique_slug(&dir, "新建技能"), format!("{a}-2"));
+        // ASCII names keep the readable slug.
+        assert_eq!(slugify("My Skill!"), "my-skill");
+        assert_eq!(slugify("  "), format!("skill-{:08x}", super::fnv1a_64("") & 0xffff_ffff));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_skill_writes_new_file_and_deletes_old() {
+        let dir = tmp("rename");
+        let mut sk = Skill::template("old-slug".into());
+        sk.name = "Writer".into();
+        sk.enabled = true;
+        sk.body = "# Rules\n".into();
+        save_skill(&dir, &sk).unwrap();
+
+        let new_slug = rename_skill(&dir, "old-slug", "New Writer").unwrap();
+        assert_eq!(new_slug, "new-writer");
+        assert!(!dir.join("old-slug.md").exists());
+        let loaded = scan_skills(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].slug, "new-writer");
+        assert_eq!(loaded[0].name, "Writer");
+        assert!(loaded[0].enabled);
+        assert!(loaded[0].body.contains("# Rules"));
+
+        // Renaming onto an existing slug is refused and leaves both files alone.
+        save_skill(&dir, &Skill::template("other".into())).unwrap();
+        assert!(rename_skill(&dir, "new-writer", "other").is_err());
+        assert!(dir.join("new-writer.md").is_file());
+        assert!(dir.join("other.md").is_file());
+        // A slug that already matches is a no-op; a missing skill is an error.
+        assert_eq!(rename_skill(&dir, "other", "Other").unwrap(), "other");
+        assert!(rename_skill(&dir, "nope", "whatever").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_nested_skill_keeps_the_nested_layout() {
+        let dir = tmp("rename-nested");
+        let nested = dir.join("writer");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("SKILL.md"), "---\nname: Writer\ndescription: d\nenabled: true\n---\n\nBody\n").unwrap();
+        let new_slug = rename_skill(&dir, "writer", "prose").unwrap();
+        assert_eq!(new_slug, "prose");
+        assert!(dir.join("prose").join("SKILL.md").is_file());
+        assert!(!nested.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_dir_recursively_finds_skill_md_and_skips_duplicates() {
+        let src = tmp("import-src");
+        let dest = tmp("import-dest");
+        fs::create_dir_all(src.join("alpha")).unwrap();
+        fs::write(src.join("alpha/SKILL.md"), "---\nname: Alpha\ndescription: first\nenabled: true\n---\n\nA body\n").unwrap();
+        fs::create_dir_all(src.join("group/beta")).unwrap();
+        fs::write(src.join("group/beta/SKILL.md"), "---\nname: Beta\ndescription: second\n---\n\nB body\n").unwrap();
+        fs::write(src.join("loose.md"), "---\nname: Loose\n---\n\nnot a SKILL.md\n").unwrap();
+
+        let report = import_dir(&src, &dest).unwrap();
+        assert_eq!(report.imported, 2, "{:?}", scan_skills(&dest));
+        assert_eq!(report.skipped, 0);
+        let mut slugs: Vec<String> = scan_skills(&dest).into_iter().map(|s| s.slug).collect();
+        slugs.sort();
+        assert_eq!(slugs, vec!["alpha".to_string(), "beta".to_string()]);
+        assert!(scan_skills(&dest).iter().any(|s| s.enabled && s.name == "Alpha"));
+        assert!(report.message().contains("导入 2"));
+
+        // Re-importing the same tree skips both.
+        let again = import_dir(&src, &dest).unwrap();
+        assert_eq!((again.imported, again.skipped), (0, 2));
+        assert_eq!(scan_skills(&dest).len(), 2);
+
+        // A different skill with the same dir name gets a suffixed slug.
+        save_skill(&dest, &Skill { slug: "gamma".into(), name: "Gamma".into(), description: "x".into(), body: "G\n".into(), enabled: false }).unwrap();
+        let src2 = tmp("import-src2");
+        fs::create_dir_all(src2.join("gamma")).unwrap();
+        fs::write(src2.join("gamma/SKILL.md"), "---\nname: Other\ndescription: y\n---\n\nOther body\n").unwrap();
+        assert_eq!(import_dir(&src2, &dest).unwrap().imported, 1);
+        assert!(dest.join("gamma-2.md").is_file());
+
+        assert!(import_dir(&src.join("missing"), &dest).is_err());
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&src2);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn stats_count_enabled_skills_and_characters() {
+        let skills = vec![
+            Skill { slug: "a".into(), name: "A".into(), description: "".into(), body: "12345".into(), enabled: true },
+            Skill { slug: "b".into(), name: "B".into(), description: "".into(), body: "abc".into(), enabled: false },
+            Skill { slug: "c".into(), name: "C".into(), description: "".into(), body: "中文".into(), enabled: true },
+        ];
+        let st = stats(&skills);
+        assert_eq!(st.total, 3);
+        assert_eq!(st.enabled, 2);
+        assert_eq!(st.enabled_chars, 7);
+        assert_eq!(st.total_chars, 10);
+        assert_eq!(stats(&[]), SkillStats::default());
+    }
+
+    #[test]
+    fn preview_excerpt_cuts_on_char_boundaries() {
+        let text = "abcdefghij";
+        assert_eq!(preview_excerpt(text, 4), "abcd…");
+        assert_eq!(preview_excerpt(text, 10), "abcdefghij");
+        assert_eq!(preview_excerpt("中文测试内容", 2), "中文…");
     }
 }
