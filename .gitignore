@@ -8,3 +8,4 @@ fixtures/vault/daily/*.md
 fixtures/sync-state.json
 
 logs/
+.alma-snapshots
