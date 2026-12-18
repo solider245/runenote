@@ -42,8 +42,3 @@ pub static CLOUD: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M5 12.5H11.5A2.5 2.5 0 0 0 11.8 7.5A3.5 3.5 0 0 0 5.2 7.8A2.5 2.5 0 0 0 5 12.5Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#,
 };
-pub static GIT: Icon = Icon {
-    name: "rn-git",
-    view: 16.0,
-    body: r#"<circle cx="5" cy="4" r="1.5" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="5" cy="12" r="1.5" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="11" cy="6" r="1.5" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M5 5.5V10.5M11 7.5C11 10 5 9 5 10.5" stroke="currentColor" stroke-width="1.2" fill="none"/>"#,
-};

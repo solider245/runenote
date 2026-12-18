@@ -165,8 +165,8 @@ test result: ok. 93 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 - **Git 仓库识别**要求 vault 自身为仓库顶层（`--show-toplevel` 与 vault 根一致），避免把嵌套在主仓库里的 vault（如 `fixtures/vault`）误当独立仓库自动提交。
 - **fixture vault-git 的 `.git` 不纳入主仓库版本控制**（`.gitignore` 忽略），由 `scripts/init-vault-git.sh` 及验收脚本自动重建并生成初始提交；这是 Git 嵌套仓库的常规做法。
 - **未做的 BRIEF 非目标**：图谱、Canvas、插件、移动端、多 vault 同时打开、图片/PDF 嵌入、Vim、MCP 工具真实执行、AI 自动改文件、i18n、自动更新、签名、同步合并/删除传播/加密/定时同步、文件 watcher。
-- **警告未全清**：仍有少量 `unused` 警告（如预留图标 `GIT`、部分未被 UI 用到的辅助字段/方法）；不影响构建与测试，后续可清理。
-- **无真实远端烟测**：全部 S3/TG/AI 端到端均对本地 mock 完成；真实 R2/Telegram/模型网关需用户在本机配置凭据与环境变量后手工烟测。
+- **警告已清零（2026-12-18 收尾）**：清理了 15 条 `unused` 警告（未用导入、预留图标 `GIT`、未使用的方法/字段；`Signed`/`RemoteObject` 里仅测试读取的字段加 `#[allow(dead_code)]`），`cargo check --bin runenote` 与 `cargo test --bin runenote` 均 0 warning。
+- **真实远端烟测（2026-12-18 完成）**：`src/smoke_tests.rs` 的 3 个 `#[ignore]` 冒烟测试已在真实服务跑通 —— OpenAI 兼容网关（`/models` 返回 8 个模型 + SSE 流式回复 `pong`）、S3 兼容存储（SeaweedFS：List/PUT/GET + 一次 `sync_vault` 上传后再同步跳过）、Telegram Bot API（`sendMessage` 送达）。默认 `cargo test` 仍只跑离线 mock 端到端测试。
 
 ## 踩到的 Rune 坑（给下一个人的提醒）
 

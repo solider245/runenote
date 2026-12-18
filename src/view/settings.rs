@@ -1,6 +1,6 @@
 //! Settings dialog: General, AI, Sync, Notify, Git and About sections.
 
-use rune::{El, col, el, row, spacer, text};
+use rune::{El, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, SegmentedControl, Switch, TextInput};
 
 use crate::state::{AppState, SettingsSection, ThemePref, APP_VERSION, RUNE_PINNED_REV};
@@ -398,8 +398,6 @@ pub fn apply_settings(s: &mut AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn secret_fields_are_marked_secure_in_ui_state() {
         let cfg = crate::state::Config::default();

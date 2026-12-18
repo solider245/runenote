@@ -78,10 +78,16 @@ pub struct SignInput<'a> {
 
 pub struct Signed {
     pub authorization: String,
+    /// Intermediates kept for tests and debugging (`cargo test` asserts on them).
+    #[allow(dead_code)]
     pub canonical_request: String,
+    #[allow(dead_code)]
     pub string_to_sign: String,
+    #[allow(dead_code)]
     pub signature: String,
+    #[allow(dead_code)]
     pub signed_headers: String,
+    #[allow(dead_code)]
     pub payload_hash: String,
 }
 
@@ -153,6 +159,8 @@ pub struct S3Client {
 }
 
 pub struct RemoteObject {
+    /// Full object key; kept for tests and diagnostics (sync works on `rel`).
+    #[allow(dead_code)]
     pub key: String,
     pub rel: String,
     pub last_modified: i64,

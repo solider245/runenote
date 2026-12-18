@@ -10,9 +10,8 @@ pub mod settings;
 pub mod sidebar;
 pub mod skills_view;
 
-use rune::tok::motion;
 use rune::{Cx, El, Icon, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Toast, ToastRegion};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Toast, ToastRegion};
 
 use crate::state::{AppState, RightTab, View};
 use crate::theme;
@@ -157,7 +156,7 @@ fn ribbon(s: &AppState, k: &Kit) -> El {
         .items_center()
         .py(8.0)
         .gap(4.0);
-    let item = |key: &str, glyph: &'static Icon, active: bool, s: &AppState, k: &Kit| -> El {
+    let item = |key: &str, glyph: &'static Icon, active: bool, _s: &AppState, k: &Kit| -> El {
         let c = &k.c;
         el()
             .key(key)

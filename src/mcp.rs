@@ -42,12 +42,6 @@ impl McpServer {
     pub fn new(name: impl Into<String>, command: impl Into<String>, args: Vec<String>, env: BTreeMap<String, String>) -> Self {
         Self { name: name.into(), command: command.into(), args, env, enabled: false, status: McpStatus::Untested }
     }
-    pub fn tool_names(&self) -> &[String] {
-        match &self.status {
-            McpStatus::Connected(t) => t,
-            _ => &[],
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize)]

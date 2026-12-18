@@ -1,6 +1,6 @@
 //! MCP server manager (mcp.json CRUD, stdio connection test, session-only enable toggle).
 
-use rune::{El, ScrollSpec, col, el, row, spacer, text};
+use rune::{El, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Switch, TextInput};
 
 use crate::mcp::McpStatus;

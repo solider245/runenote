@@ -80,12 +80,6 @@ pub fn commit_all(root: &Path, message: &str) -> Result<String, String> {
     Ok(last_commit_short(root).unwrap_or_default())
 }
 
-/// The debounce-loop entry: commit with the standard message and timestamp.
-pub fn run_auto_commit(root: &Path, note_name: &str, time: &str) -> Result<String, String> {
-    let msg = auto_commit_message(note_name, time);
-    commit_all(root, &msg)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,7 +115,8 @@ mod tests {
     fn auto_commit_creates_new_commit_with_message() {
         let repo = tmp_repo("commit");
         fs::write(repo.join("b.md"), "new note").unwrap();
-        let sha = run_auto_commit(&repo, "b", "2026-12-18 12:00:00").unwrap();
+        let msg = auto_commit_message("b", "2026-12-18 12:00:00");
+        let sha = commit_all(&repo, &msg).unwrap();
         assert_eq!(sha.len(), 7);
         let subj = Command::new("git")
             .arg("-C")

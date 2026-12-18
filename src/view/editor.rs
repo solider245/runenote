@@ -1,7 +1,7 @@
 //! Center pane: note header, mode switch, editor text area, Markdown preview and
 //! rename/delete confirmation dialogs.
 
-use rune::{El, ScrollSpec, col, el, row, spacer, text};
+use rune::{El, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Markdown, SegmentedControl, TextArea, TextInput};
 
 use crate::state::{AppState, EditorMode};

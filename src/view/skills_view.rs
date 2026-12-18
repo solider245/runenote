@@ -3,7 +3,7 @@
 use rune::{El, ScrollSpec, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch, TextArea, TextInput};
 
-use crate::state::{AppState, View};
+use crate::state::AppState;
 
 pub fn build(s: &AppState, k: &Kit) -> El {
     let c = &k.c;

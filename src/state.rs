@@ -181,15 +181,37 @@ impl Default for Config {
     }
 }
 
-/// `RUNENOTE_APP_DIR` override, else `~/Library/Application Support/RuneNote/`.
+/// `RUNENOTE_APP_DIR` override, else the per-OS app data directory:
+/// macOS `~/Library/Application Support/RuneNote/`, Linux `~/.config/runenote/`,
+/// Windows `%APPDATA%\RuneNote\`.
 pub fn app_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("RUNENOTE_APP_DIR") {
         if !dir.trim().is_empty() {
             return PathBuf::from(dir);
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join("Library/Application Support/RuneNote")
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| ".".into());
+    #[cfg(target_os = "macos")]
+    {
+        return PathBuf::from(home).join("Library/Application Support/RuneNote");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var("APPDATA")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&home).join("AppData/Roaming"));
+        return base.join("RuneNote");
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        PathBuf::from(home).join(".config/runenote")
+    }
 }
 
 pub fn config_path(dir: &Path) -> PathBuf {
@@ -572,7 +594,6 @@ pub struct AppState {
     pub search: SearchState,
     pub toast: Option<String>,
     pub toast_until: Option<f64>,
-    pub show_ribbon_search_hint: bool,
     pub rename_open: bool,
     pub rename_target: Option<String>,
     pub rename_edit: TextEdit,
@@ -632,7 +653,6 @@ impl AppState {
             search: SearchState::default(),
             toast: None,
             toast_until: None,
-            show_ribbon_search_hint: false,
             rename_open: false,
             rename_target: None,
             rename_edit: TextEdit::new(""),
@@ -654,10 +674,6 @@ impl AppState {
             .unwrap_or_else(|| default_vault_path());
         let _ = s.open_vault(&vault_path);
         s
-    }
-
-    pub fn app_dir_of(&self) -> &Path {
-        &self.app_dir
     }
 
     pub fn persist_config(&self) {
@@ -1440,7 +1456,11 @@ pub fn filtered_commands(query: &str) -> Vec<(&'static str, &'static str, &'stat
 }
 
 pub fn default_vault_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| ".".into());
     PathBuf::from(home).join("Documents/RuneVault")
 }
 

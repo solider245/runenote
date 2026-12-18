@@ -1,6 +1,6 @@
 //! Left sidebar: vault header, title/body search, file tree and body-search results.
 
-use rune::{El, ScrollSpec, col, el, row, spacer, text};
+use rune::{El, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, TextInput};
 
 use crate::search::filter_notes;

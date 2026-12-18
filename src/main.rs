@@ -4,6 +4,8 @@ mod ai;
 mod app;
 #[cfg(test)]
 mod acceptance_tests;
+#[cfg(test)]
+mod smoke_tests;
 mod daily;
 mod git;
 mod mcp;
