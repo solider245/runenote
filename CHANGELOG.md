@@ -1,5 +1,88 @@
 # Changelog
 
+## v0.2.0 — 2026-12-19
+
+86 条改进一次收口（清单剩余项，分组与 `docs/PLAN-v0.2.0-max-parallel-2026-12-19.md`
+一致），外加 `runenote serve` 同步中心。基线：`cargo test --bin runenote` ≥150 passed
+(v0.1.2: 106)，`cargo check --bin runenote` 0 warnings；版本号 `0.2.0`。
+
+### 核心：Vault / 编辑器 / 搜索 / 每日笔记 / 性能（L1）
+
+- **搜索**（#4）：正文搜索支持多词 AND；命中片段围绕关键词居中显示。
+- **搜索排序**（#3）：标题搜索打平时按修改时间（mtime）排序。
+- **搜索上限**（#75）：命中达到 100 条即提前结束扫描，大 vault 不再卡。
+- **原子保存**（#6）：写入改成「临时文件 → rename」，写失败不会毁掉原文件。
+- **Wikilink**（#7）：`[[标题#小节]]` 直接跳到对应标题。
+- **外部链接**（#5）：点击不再无反应，给出复制链接 / 提示的处理。
+- **编辑体验**（#10）：编辑器字号、行高可在设置里调。
+- **会话恢复**（#14）：记住上次打开的笔记与标签。
+- **每日笔记**（#11）：模板支持 `{{time}}` / `{{weekday}}` 占位符。
+- **每日笔记翻页**（#12）：可跳到上一天 / 下一天。
+- **文件命名**（#9、#89）：清理 Windows 非法字符，并过滤 `CON`/`PRN`/`NUL` 等保留名。
+- **命令面板**（#13）：补「复制 wikilink」「删除当前笔记」「在文件夹中显示」三项。
+- **大笔记预览**（#72）：超过 200KB 的笔记预览截断，并提供「查看全文」。
+- **统计开销**（#73）：词数 / 字数只在保存时计算，输入不再卡顿。
+- **扫描排除**（#74）：vault 扫描忽略 `target/`、`vendor/`、`dist/`。
+
+### AI 面板（L2）
+
+- **temperature 可配**（#16）：设置 → AI，或 `config.json` 的 `ai.temperature`。
+- **推理内容**（#17）：`reasoning_content` 单独分块展示，不和正文混在一起。
+- **空回复提示**（#18）：`content` 为空且 `finish_reason=length` 时明确提示 `max_tokens` 用尽。
+- **超时**（#19）：连接 10s、读取 90s，不再无限等待。
+- **失败重试**（#20）：重试时保留上一条 prompt，不用重新输入。
+- **历史裁剪**（#21）：只发送最近 12 条或 24k 字符，长对话不再撑爆上下文。
+- **用量显示**（#22）：请求 `include_usage`，显示 tokens 与耗时。
+- **模型列表**（#23）：`/models` 结果做成下拉，点一下就能选模型。
+- **Skills 长度上限**（#24）：拼进系统提示词总长超过 20k 字符时截断并提示。
+- **复制回复**（#25）：AI 回复加复制按钮。
+- **附加笔记截断**（#26）：附加的当前笔记过长时截断并提示。
+
+### MCP + Skills（L3，#29–#36、#39–#46）
+
+- MCP：测试连接时显示「测试中」状态；支持「全部测试」；显示上次测试耗时 ms；工具名以 chips 展示；服务器 `name` 去空格并去重；支持 `cwd` 字段；粘贴 JSON 批量导入；一键打开配置目录。
+- Skills：全部启用 / 全部停用；可改 slug；整个目录批量导入；显示启用数与总字符数；system prompt 预览弹窗；已启用的排前面；复制路径 / 打开目录；中文名用 hash / 时间戳生成 slug。
+
+### 同步 / Telegram / Git（L4，#48–#70）
+
+- **S3 同步**：4 并发上传 / 下载；XML entity 解码；同步进度；可取消；失败重试一次；prefix 规范化；相对时间显示；最近 5 条同步日志；`.MD` 大写后缀识别；删除同步可选（默认关）；manifest 清理。
+- **Telegram**：超过 3900 字自动拆条；发送失败重试 + 错误提示；快捷键发送当前笔记；请求超时 10s；「测试发送」调 `getMe` 显示 bot 名；60s 内的同类事件合并。
+- **Git**：一键 `git init`；commit 模板可配；缺 `user.name` / `user.email` 时给出提示；状态栏短 SHA 可复制；自动提交防抖可配；最近 5 条 commit 弹窗。
+
+### UI / UX / 稳健性（L5）
+
+- **首帧**（#71）：先画界面壳，vault 扫描挪到 `on_ready`，启动不再白等。
+- **外部修改**（#76）：回到前台时检测磁盘上的外部改动并刷新。
+- **文件树排序**（#8）：可切换为按最近修改排序。
+- **新建笔记**（#78）：自动聚焦到编辑器。
+- **右键菜单**（#79）：复制 wikilink / 文件路径。
+- **标签页右键**（#80）：关闭其他、移到右侧。
+- **搜索空结果**（#81）：给出空状态与清空按钮。
+- **专注模式**（#82）：`⌘/Ctrl+\` 隐藏侧栏，只留编辑区。
+- **快捷键一览**（#83）：快捷键速查弹窗。
+- **状态栏**（#84）：显示上次保存时间。
+- **日志**（#85）：写入 `app_dir/runenote.log`，1MB 滚动。
+- **脱敏**（#86）：日志与 toast 里的 `api_key` / token 自动打码。
+- **config 原子写**（#87）：`config.json` 同样是「临时文件 → rename」。
+- **单实例锁**（#88）：重复启动不会开出第二个编辑同一 vault 的进程。
+- **panic 处理**（#90）：panic 写入日志，下次启动提示上次异常退出。
+
+### 工程 / 发布 / CI（L6）
+
+- **CI clippy**（#91）：新增 clippy job，只记录 warning 数（基线 34，`cargo clippy --bin runenote`），暂不卡合并。
+- **格式化配置**（#97）：新增 `rustfmt.toml` 与 `.editorconfig`。
+- **协作模板**（#98）：`.github/ISSUE_TEMPLATE/`（bug / feature）与 PR 模板。
+- **Windows CI**（#99）：CI 增加 windows-latest job，x64 上 `cargo check` / `cargo build` / 编译测试目标。
+- **许可证清单**（#100）：`THIRD_PARTY_LICENSES.md` + `scripts/gen_third_party_licenses.sh`（由 `cargo metadata` 生成，169 个第三方 crate，CI 校验是否过期）。
+- **文档**：README（中 / 英）、AGENTS 测试基线（≥150 passed）、`scripts/run-acceptance.sh` 新增 `keys-help` / `focus-mode` / `search-empty` 场景。
+
+### `runenote serve` 同步中心（Track S）
+
+- 同一个 `runenote` 二进制新增 `runenote serve` 子命令：无窗口 HTTP 服务，Bearer token 鉴权。
+- 服务端只做 vault 文件 + 权威 `seq` 变更日志 + `.runenote/history/` 快照；`/events?since=seq` 走 SSE 实时通知；删除墓碑默认保守（关闭）。
+- 客户端：设置里新增「Hub 同步」模式（`sync.mode=hub`），按 `since=seq` 拉取差异、推送本地修改，冲突仍生成 `*.conflict-*` 副本并排除同步，复用现有同步的 `SyncReport` / 取消 / 重试 / 日志能力。
+- 不做网页端、多账号或用户体系。
+
 ## v0.1.2 — 2026-12-18
 
 Pre-publish demo polish:

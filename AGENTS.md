@@ -7,8 +7,11 @@ This file is for any coding agent taking over the repo.
 
 - Read `README.md` (Chinese; `README.en.md` for English) and `CHANGELOG.md`.
   `BRIEF.md` and `REPORT.md` are v0.1 historical snapshots — `CHANGELOG.md` is current.
-- Run `RUSTUP_TOOLCHAIN=1.99.1 cargo test --bin runenote` (expect ~106 passed, 3 ignored).
+- Run `RUSTUP_TOOLCHAIN=1.99.1 cargo test --bin runenote` (expect **≥150 passed**, 3 ignored).
 - `cargo check --bin runenote` must stay at **0 warnings**.
+- `cargo clippy --bin runenote` is recorded, not enforced (0.2.0 baseline: 34 warnings); don't add new ones.
+- Version is `0.2.0` (see `CHANGELOG.md`); `THIRD_PARTY_LICENSES.md` must match `Cargo.lock`
+  (`./scripts/gen_third_party_licenses.sh --check`).
 
 ## Ground rules
 
@@ -19,8 +22,16 @@ This file is for any coding agent taking over the repo.
 - Tests: module unit tests + `src/acceptance_tests.rs` (mock servers in `tests/`); real-network smoke tests are `#[ignore]`.
 - Headless screenshots work in **debug** builds only:
   `cargo run -- --vault fixtures/vault --scene home --snap out/01-home.png`
-  (scenes: `home`, `preview`, `light`, `palette`, `settings`, `ai`, `mcp`, `skills`, `sync-settings`, `search`, `daily`).
-- Release: bump `Cargo.toml` `version`, commit, push tag `vX.Y.Z` (or run the `release` workflow manually).
+  (v0.1 scenes: `home`, `preview`, `light`, `palette`, `settings`, `ai`, `mcp`, `skills`,
+  `sync-settings`, `search`, `daily`; v0.2 scenes: `keys-help`, `focus-mode`,
+  `search-empty` — optional in `scripts/run-acceptance.sh` until they exist).
+- Formatting config lives in `rustfmt.toml` / `.editorconfig`; `cargo fmt --check` is not a
+  CI gate, and lanes must not reformat shared files (`src/state.rs`, `src/view/settings.rs`).
+- CI (`.github/workflows/ci.yml`): `test` (check + test + license freshness), `clippy`
+  (records the warning count, `continue-on-error`), `windows` (windows-latest x64 build/check).
+- Release: bump `Cargo.toml` `version` (plus the `runenote` entry in `Cargo.lock`, or
+  `cargo metadata --locked` will complain), regenerate `THIRD_PARTY_LICENSES.md`, commit,
+  push tag `vX.Y.Z` (or run the `release` workflow manually).
   It builds linux-x64 / macos-arm64 / windows-x64 + `checksums.txt` + `latest.json` as a GitHub Release.
   The updater manifest format and default `update.url` are documented in README §8.
 - Don't run mutating commands against a user's real vault when testing; use temp dirs / `fixtures/vault`.
