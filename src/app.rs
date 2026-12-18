@@ -243,21 +243,28 @@ pub fn poll(s: &mut AppState, t: f64, _tx: &mut Tx) -> bool {
         }
     }
 
-    // 3. Git auto-commit: 2s debounce after save.
+    // 3. Git auto-commit: configurable debounce (default 2s) after save.
     if let Some((name, since)) = s.git.pending.clone() {
+        let debounce = s.config.git.debounce_secs.max(0.5);
         if since == f64::NEG_INFINITY {
             s.git.pending = Some((name, t));
-        } else if t - since >= 2.0 {
+        } else if t - since >= debounce {
             if let Some(root) = s.vault.as_ref().map(|v| v.root.clone()) {
                 let time = chrono::Local::now().format("%H:%M:%S").to_string();
-                let msg = crate::git::auto_commit_message(&name, &time);
-                match crate::git::commit_all(&root, &msg) {
-                    Ok(sha) => {
-                        s.git.last_commit = Some(sha);
-                        s.set_toast(format!("Git 已提交: {msg}"));
-                    }
-                    Err(e) => {
-                        s.set_toast(format!("Git 提交失败: {e}"));
+                let msg = crate::git::render_template(&s.config.git.commit_template, &name, &time);
+                if crate::git::missing_git_identity(&root) {
+                    // Without user.name/user.email git refuses the commit: tell the user why.
+                    s.git.missing_identity = true;
+                    s.set_toast("未配置 git user.name / user.email，已跳过自动提交");
+                } else {
+                    match crate::git::commit_all(&root, &msg) {
+                        Ok(sha) => {
+                            s.git.last_commit = Some(sha);
+                            s.set_toast(format!("Git 已提交: {msg}"));
+                        }
+                        Err(e) => {
+                            s.set_toast(format!("Git 提交失败: {e}"));
+                        }
                     }
                 }
             }
@@ -376,13 +383,22 @@ pub fn poll(s: &mut AppState, t: f64, _tx: &mut Tx) -> bool {
         }
     }
 
-    // 8. Telegram notification result.
+    // 8. Telegram notification result. A failure also raises a toast (the send had no
+    // other visible feedback in the editor).
     let taken = s.notify_slot.lock().ok().and_then(|mut g| g.take());
     if let Some(res) = taken {
-        s.notify_result = Some(match res {
-            Ok(()) => "发送成功".into(),
-            Err(e) => format!("失败: {e}"),
-        });
+        match res {
+            Ok(()) => s.notify_result = Some("发送成功".into()),
+            Err(e) => {
+                s.notify_result = Some(format!("失败: {e}"));
+                s.set_toast(format!("Telegram 发送失败: {}", crate::ai::truncate_chars(&e, 120)));
+            }
+        }
+        changed = true;
+    }
+
+    // 8b. Events merged inside the 60s Telegram window are flushed when it closes.
+    if s.notify_tick(crate::sync::now_secs()) {
         changed = true;
     }
 
@@ -430,6 +446,11 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         } else {
             s.set_toast("已保存");
         }
+        return true;
+    }
+    // ⌘⇧M: send the current note to Telegram.
+    if ev.is_command('m') && ev.mods.shift {
+        s.send_current_note_to_telegram();
         return true;
     }
     if ev.is_command('t') {

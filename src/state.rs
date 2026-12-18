@@ -79,6 +79,9 @@ pub struct SyncConfig {
     pub prefix: String,
     pub access_key: String,
     pub secret_key: String,
+    /// Propagate a local delete to the bucket (off by default: deleting a note never
+    /// removes the remote copy).
+    pub delete_remote: bool,
 }
 
 impl Default for SyncConfig {
@@ -91,6 +94,7 @@ impl Default for SyncConfig {
             prefix: "runenote/".into(),
             access_key: String::new(),
             secret_key: String::new(),
+            delete_remote: false,
         }
     }
 }
@@ -149,10 +153,24 @@ impl NotifyConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct GitConfig {
     pub auto_commit: bool,
+    /// Auto-commit debounce after a save, in seconds.
+    pub debounce_secs: f64,
+    /// Commit message template; `{note}` and `{time}` are substituted.
+    pub commit_template: String,
+}
+
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            auto_commit: false,
+            debounce_secs: 2.0,
+            commit_template: crate::git::DEFAULT_COMMIT_TEMPLATE.to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -470,6 +488,8 @@ pub struct SettingsEdits {
     pub tg_chat_id: TextEdit,
     pub ai_max_tokens: TextEdit,
     pub update_url: TextEdit,
+    pub git_template: TextEdit,
+    pub git_debounce: TextEdit,
 }
 
 impl SettingsEdits {
@@ -488,6 +508,8 @@ impl SettingsEdits {
             tg_chat_id: TextEdit::new(&cfg.notify.chat_id),
             ai_max_tokens: TextEdit::new(&cfg.ai.max_tokens.to_string()),
             update_url: TextEdit::new(&cfg.update.url),
+            git_template: TextEdit::new(&cfg.git.commit_template),
+            git_debounce: TextEdit::new(&cfg.git.debounce_secs.to_string()),
         }
     }
 }
@@ -522,6 +544,12 @@ pub struct SyncState {
     pub slot: Option<SyncSlot>,
     pub test_slot: Option<Arc<Mutex<Option<Result<usize, String>>>>>,
     pub test_result: Option<String>,
+    /// Live processed/total counters and the cancel flag for the running sync.
+    pub progress: Arc<sync::SyncProgress>,
+    /// Unix seconds of the last finished sync (for the relative "3 分钟前" label).
+    pub last_sync_at: Option<i64>,
+    /// The five most recent runs, newest first.
+    pub log: Vec<String>,
 }
 
 impl Default for SyncState {
@@ -534,7 +562,21 @@ impl Default for SyncState {
             slot: None,
             test_slot: None,
             test_result: None,
+            progress: Arc::new(sync::SyncProgress::default()),
+            last_sync_at: None,
+            log: Vec::new(),
         }
+    }
+}
+
+/// How many sync log lines the settings page keeps.
+pub const SYNC_LOG_LEN: usize = 5;
+
+impl SyncState {
+    /// Push a finished run onto the log, keeping the newest [`SYNC_LOG_LEN`] entries.
+    pub fn push_log(&mut self, line: String) {
+        self.log.insert(0, line);
+        self.log.truncate(SYNC_LOG_LEN);
     }
 }
 
@@ -544,6 +586,11 @@ pub struct GitState {
     pub last_commit: Option<String>,
     pub auto_commit: bool,
     pub pending: Option<(String, f64)>,
+    /// `git config user.email/user.name` is unset, so commits will be refused.
+    pub missing_identity: bool,
+    /// Recent-commits popup.
+    pub history_open: bool,
+    pub history: Vec<crate::git::CommitInfo>,
 }
 
 pub struct SearchState {
@@ -663,6 +710,8 @@ pub struct AppState {
     pub manifest: SyncManifest,
     pub notify_result: Option<String>,
     pub notify_slot: NotifySlot,
+    /// Telegram events inside the 60 s window are merged here.
+    pub notify_batch: crate::notify::NotifyBatcher,
     pub git: GitState,
     pub search: SearchState,
     pub update: UpdateState,
@@ -727,6 +776,7 @@ impl AppState {
             manifest: SyncManifest::default(),
             notify_result: None,
             notify_slot: Arc::new(Mutex::new(None)),
+            notify_batch: crate::notify::NotifyBatcher::default(),
             git: GitState::default(),
             search: SearchState::default(),
             update: UpdateState::default(),
@@ -780,9 +830,7 @@ impl AppState {
             self.config.vault_path = Some(v.root.to_string_lossy().to_string());
         }
         self.persist_config();
-        self.git.is_repo = crate::git::is_git_repo(path);
-        self.git.last_commit = if self.git.is_repo { crate::git::last_commit_short(path) } else { None };
-        self.git.auto_commit = self.config.git.auto_commit && self.git.is_repo;
+        self.refresh_git_state();
         self.body_cache.clear();
         self.refresh_search();
         if self.tabs.is_empty() {
@@ -1077,6 +1125,48 @@ impl AppState {
         if self.config.git.auto_commit && self.git.is_repo {
             self.git.pending = Some((note_name.to_string(), f64::NEG_INFINITY));
         }
+    }
+
+    /// Re-read the git state of the open vault (repo? last sha? identity configured?).
+    pub fn refresh_git_state(&mut self) {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        self.git.is_repo = crate::git::is_git_repo(&root);
+        self.git.last_commit = if self.git.is_repo { crate::git::last_commit_short(&root) } else { None };
+        self.git.auto_commit = self.config.git.auto_commit && self.git.is_repo;
+        self.git.missing_identity = self.git.is_repo && crate::git::missing_git_identity(&root);
+    }
+
+    /// One-click `git init` for a vault that is not a repository yet.
+    pub fn git_init_vault(&mut self) {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        match crate::git::init_repo(&root) {
+            Ok(()) => {
+                self.refresh_git_state();
+                self.set_toast("已初始化 Git 仓库（保存笔记后即可自动提交）");
+            }
+            Err(e) => self.set_toast(format!("初始化 Git 仓库失败: {e}")),
+        }
+    }
+
+    /// Load the most recent commits and open the popup.
+    pub fn open_git_history(&mut self) {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        self.git.history = if self.git.is_repo { crate::git::recent_commits(&root, 5) } else { Vec::new() };
+        self.git.history_open = true;
+    }
+
+    pub fn close_git_history(&mut self) {
+        self.git.history_open = false;
+    }
+
+    /// Copy the short SHA of the last commit (status bar click).
+    pub fn copy_short_sha(&mut self, tx: &mut rune::Tx) {
+        let Some(sha) = self.git.last_commit.clone() else {
+            self.set_toast(if self.git.is_repo { "还没有 Git 提交" } else { "当前 vault 不是 Git 仓库" });
+            return;
+        };
+        tx.copy(sha.clone());
+        self.set_toast(format!("已复制 commit {sha}"));
     }
 
     /// Save every dirty tab (used on window close).
@@ -1521,7 +1611,23 @@ impl AppState {
         }
         let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
         self.sync.running = true;
-        self.sync.slot = Some(sync::spawn_sync(root, self.config.sync.clone(), sync_state_path(&self.app_dir)));
+        self.sync.progress = Arc::new(sync::SyncProgress::default());
+        self.sync.progress.start();
+        let progress = Arc::clone(&self.sync.progress);
+        self.sync.slot = Some(sync::spawn_sync(
+            root,
+            self.config.sync.clone(),
+            sync_state_path(&self.app_dir),
+            progress,
+        ));
+    }
+
+    /// Ask the running sync to stop after the current file (safe: no half-written note).
+    pub fn cancel_sync(&mut self) {
+        if self.sync.running {
+            self.sync.progress.cancel();
+            self.set_toast("正在取消同步…");
+        }
     }
 
     pub fn finish_sync_ui(&mut self, report: &SyncReport) {
@@ -1529,25 +1635,50 @@ impl AppState {
         self.sync.last_summary = report.summary();
         self.sync.last_sync_display = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         self.sync.status_short = report.status_short();
+        self.sync.last_sync_at = Some(sync::now_secs());
+        self.sync.push_log(format!(
+            "{} · {} · 已处理 {}",
+            self.sync.last_sync_display,
+            report.summary(),
+            report.progress_label()
+        ));
         self.set_toast(report.summary());
         self.manifest = sync::load_manifest(&sync_state_path(&self.app_dir));
     }
 
     pub fn send_telegram_text(&mut self, text: String) {
         let cfg = self.config.notify.clone();
-        let msg = crate::notify::truncate_telegram(&text);
+        if cfg.bot_token.trim().is_empty() || cfg.chat_id.trim().is_empty() {
+            self.notify_result = Some("失败: Telegram 未配置 token 或 chat id".into());
+            self.set_toast("Telegram 未配置 token 或 chat id");
+            return;
+        }
+        self.spawn_telegram_send(cfg, text);
+        self.set_toast("正在发送到 Telegram…");
+    }
+
+    /// Send on a background thread; the result lands in `notify_slot` for `app::poll`.
+    fn spawn_telegram_send(&mut self, cfg: NotifyConfig, text: String) {
         let slot = Arc::clone(&self.notify_slot);
         std::thread::spawn(move || {
-            let res = if cfg.bot_token.trim().is_empty() || cfg.chat_id.trim().is_empty() {
-                Err("Telegram 未配置".into())
-            } else {
-                crate::notify::send_with_config(&cfg, &msg)
-            };
+            let res = crate::notify::send_with_config(&cfg, &text);
             if let Ok(mut s) = slot.lock() {
                 *s = Some(res);
             }
         });
-        self.set_toast("正在发送到 Telegram…");
+    }
+
+    /// Settings "send test message": `getMe` first so the message names the bot.
+    pub fn send_telegram_test(&mut self) {
+        let cfg = self.config.notify.clone();
+        let slot = Arc::clone(&self.notify_slot);
+        std::thread::spawn(move || {
+            let res = crate::notify::send_test(&cfg).map(|_| ());
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(res);
+            }
+        });
+        self.set_toast("正在发送测试消息…");
     }
 
     pub fn send_note_rel_to_telegram(&mut self, rel: &str) {
@@ -1578,14 +1709,24 @@ impl AppState {
         if !crate::notify::should_notify(&cfg, event) {
             return;
         }
-        let slot = Arc::clone(&self.notify_slot);
-        let msg = crate::notify::truncate_telegram(&text);
-        std::thread::spawn(move || {
-            let res = crate::notify::send_with_config(&cfg, &msg);
-            if let Ok(mut s) = slot.lock() {
-                *s = Some(res);
-            }
-        });
+        // The first event goes out at once; further events inside the 60 s window are merged
+        // into one message that `notify_tick` flushes when the window closes.
+        if let Some(msg) = self.notify_batch.push(sync::now_secs(), text) {
+            self.spawn_telegram_send(cfg, msg);
+        }
+    }
+
+    /// Flush a merged notification once the merge window closed (called from `app::poll`).
+    pub fn notify_tick(&mut self, now: i64) -> bool {
+        if !self.notify_batch.has_pending() {
+            return false;
+        }
+        let Some(text) = self.notify_batch.flush_due(now) else { return false };
+        let cfg = self.config.notify.clone();
+        if cfg.ready() {
+            self.spawn_telegram_send(cfg, text);
+        }
+        true
     }
 
     pub fn send_ai(&mut self, prompt: String) {
@@ -1681,7 +1822,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("refresh", "刷新 vault", ""),
     ("save", "保存", "⌘S"),
     ("sync", "立即同步", ""),
-    ("send-tg", "把当前笔记发到 TG", ""),
+    ("send-tg", "把当前笔记发到 TG", "⌘⇧M"),
     ("daily", "打开/新建今天的每日笔记", "⌘D"),
     ("quick-open", "快速切换", "⌘O"),
     ("palette", "命令面板", "⌘K"),

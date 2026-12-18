@@ -4,18 +4,22 @@
 Usage: python3 tests/mock_tg.py [port]   (default 9002 or MOCK_TG_PORT)
 Routes:
   POST /bot<token>/sendMessage  -> records {token, chat_id, text}; returns {"ok": true, ...}
+  GET  /bot<token>/getMe        -> {"ok": true, "result": {"username": "runenote_test_bot", ...}}
   GET  /__mock/messages         -> {"messages": [...]}
-  POST /__mock/reset            -> clears messages
+  POST /__mock/reset            -> clears messages and queued failures
+  POST /__mock/fail?count=N&status=500 -> next N sendMessage calls answer with `status`
 """
 import json
 import os
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 LOCK = threading.Lock()
 MESSAGES = []
+FAIL = []
+BOT_NAME = "runenote_test_bot"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -33,20 +37,47 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if urlparse(self.path).path == "/__mock/messages":
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path == "/__mock/messages":
             with LOCK:
                 self._json(200, {"messages": list(MESSAGES)})
+            return
+        if path.startswith("/bot") and path.endswith("/getMe"):
+            token = path[len("/bot"):-len("/getMe")]
+            if not token:
+                self._json(200, {"ok": False, "description": "empty token"})
+                return
+            self._json(200, {
+                "ok": True,
+                "result": {
+                    "id": 1,
+                    "is_bot": True,
+                    "first_name": "RuneNote Test",
+                    "username": BOT_NAME,
+                },
+            })
             return
         self._json(404, {"ok": False, "description": "not found"})
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0") or 0)
         raw = self.rfile.read(n) if n else b""
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
+        q = parse_qs(parsed.query, keep_blank_values=True)
         if path == "/__mock/reset":
             with LOCK:
                 MESSAGES.clear()
+                FAIL.clear()
             self._json(200, {"ok": True})
+            return
+        if path == "/__mock/fail":
+            count = int(q.get("count", ["1"])[0] or "1")
+            status = int(q.get("status", ["500"])[0] or "500")
+            with LOCK:
+                FAIL.extend([status] * max(0, count))
+            self._json(200, {"ok": True, "queued": count, "status": status})
             return
         if path.startswith("/bot") and path.endswith("/sendMessage"):
             token = path[len("/bot"):-len("/sendMessage")]
@@ -58,6 +89,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"ok": False, "description": "empty token"})
                 return
             with LOCK:
+                if FAIL:
+                    status = FAIL.pop(0)
+                    self._json(status, {"ok": False, "description": "injected failure"})
+                    return
                 MESSAGES.append({"token": token, "chat_id": payload.get("chat_id"), "text": payload.get("text")})
                 mid = len(MESSAGES)
             self._json(200, {"ok": True, "result": {"message_id": mid}})

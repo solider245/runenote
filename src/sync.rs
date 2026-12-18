@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -148,6 +149,17 @@ pub fn now_amz_date() -> String {
     Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
 }
 
+/// Normalize an S3 key prefix: drop leading slashes, collapse empty segments and make sure a
+/// non-empty prefix ends with exactly one `/`. `""` stays `""` (bucket root).
+pub fn normalize_prefix(prefix: &str) -> String {
+    let parts: Vec<&str> = prefix.trim().split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", parts.join("/"))
+    }
+}
+
 pub struct S3Client {
     pub endpoint: String,
     pub region: String,
@@ -177,7 +189,7 @@ impl S3Client {
             endpoint: cfg.effective_endpoint().trim_end_matches('/').to_string(),
             region: if cfg.region.trim().is_empty() { "auto".into() } else { cfg.region.trim().to_string() },
             bucket: cfg.bucket.trim().to_string(),
-            prefix: cfg.prefix.trim().to_string(),
+            prefix: normalize_prefix(&cfg.prefix),
             access_key: cfg.access_key.trim().to_string(),
             secret_key: cfg.secret_key.trim().to_string(),
             agent,
@@ -253,10 +265,12 @@ impl S3Client {
             }
             let query = canonical_query(&pairs);
             let url = format!("{}/{}?{}", self.endpoint, uri_encode(&self.bucket, true), query);
-            let req = self.signed_request("GET", &url, BTreeMap::new(), b"")?;
-            let resp = req.call().map_err(|e| format!("ListObjectsV2 失败: {e}"))?;
-            let body = resp.into_string().map_err(|e| format!("ListObjectsV2 读取失败: {e}"))?;
-            let page = parse_list_xml(&body, &self.prefix)?;
+            let page = retry_once(|| {
+                let req = self.signed_request("GET", &url, BTreeMap::new(), b"")?;
+                let resp = req.call().map_err(|e| format!("ListObjectsV2 失败: {e}"))?;
+                let body = resp.into_string().map_err(|e| format!("ListObjectsV2 读取失败: {e}"))?;
+                parse_list_xml(&body, &self.prefix)
+            })?;
             out.extend(page.objects);
             if !page.is_truncated {
                 break;
@@ -273,29 +287,78 @@ impl S3Client {
         let url = self.object_url(rel);
         let mut extra = BTreeMap::new();
         extra.insert("content-type".into(), "text/markdown; charset=utf-8".into());
-        let req = self.signed_request("PUT", &url, extra, bytes)?;
-        let resp = req.send_bytes(bytes).map_err(|e| format!("PUT 失败: {e}"))?;
-        let status = resp.status();
-        if (200..300).contains(&status) {
-            Ok(())
-        } else {
-            Err(format!("PUT HTTP {status}"))
-        }
+        retry_once(|| {
+            let req = self.signed_request("PUT", &url, extra.clone(), bytes)?;
+            let resp = req.send_bytes(bytes).map_err(|e| format!("PUT 失败: {e}"))?;
+            let status = resp.status();
+            if (200..300).contains(&status) {
+                Ok(())
+            } else {
+                Err(format!("PUT HTTP {status}"))
+            }
+        })
     }
 
     pub fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> {
         let url = self.object_url(rel);
-        let req = self.signed_request("GET", &url, BTreeMap::new(), b"")?;
-        let resp = req.call().map_err(|e| format!("GET 失败: {e}"))?;
-        let mut buf = Vec::new();
-        use std::io::Read;
-        resp.into_reader().read_to_end(&mut buf).map_err(|e| format!("GET 读取失败: {e}"))?;
-        Ok(buf)
+        retry_once(|| {
+            let req = self.signed_request("GET", &url, BTreeMap::new(), b"")?;
+            let resp = req.call().map_err(|e| format!("GET 失败: {e}"))?;
+            let mut buf = Vec::new();
+            use std::io::Read;
+            resp.into_reader().read_to_end(&mut buf).map_err(|e| format!("GET 读取失败: {e}"))?;
+            Ok(buf)
+        })
+    }
+
+    /// DELETE an object (only used when "propagate deletions" is switched on). A missing key
+    /// (404) counts as success — the desired state is "gone".
+    pub fn delete_object(&self, rel: &str) -> Result<(), String> {
+        let url = self.object_url(rel);
+        retry_once(|| {
+            let req = self.signed_request("DELETE", &url, BTreeMap::new(), b"")?;
+            match req.call() {
+                Ok(resp) if (200..300).contains(&resp.status()) => Ok(()),
+                Ok(resp) => Err(format!("DELETE HTTP {}", resp.status())),
+                Err(ureq::Error::Status(404, _)) => Ok(()),
+                Err(e) => Err(format!("DELETE 失败: {e}")),
+            }
+        })
     }
 
     pub fn test_connection(&self) -> Result<usize, String> {
         let objs = self.list_objects(1)?;
         Ok(objs.len())
+    }
+}
+
+/// Backoff before the single retry.
+pub const RETRY_BACKOFF_MS: u64 = 250;
+
+/// Failures worth one retry: HTTP 5xx and transport/timeout errors. A 4xx (bad credentials,
+/// missing bucket) is the caller's problem and is reported as-is.
+pub fn is_retryable(err: &str) -> bool {
+    let l = err.to_ascii_lowercase();
+    if l.contains("status code 5") || l.contains("http 5") {
+        return true;
+    }
+    l.contains("timed out")
+        || l.contains("timeout")
+        || l.contains("connection reset")
+        || l.contains("broken pipe")
+        || l.contains("temporarily")
+        || l.contains("try again")
+}
+
+/// Run `op`, retrying exactly once after a short backoff when the error looks transient.
+pub fn retry_once<T>(op: impl Fn() -> Result<T, String>) -> Result<T, String> {
+    match op() {
+        Ok(v) => Ok(v),
+        Err(e) if is_retryable(&e) => {
+            std::thread::sleep(std::time::Duration::from_millis(RETRY_BACKOFF_MS));
+            op()
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -329,7 +392,58 @@ fn xml_tag(block: &str, tag: &str) -> Option<String> {
     let close = format!("</{tag}>");
     let start = block.find(&open)? + open.len();
     let end = block[start..].find(&close)? + start;
-    Some(block[start..end].to_string())
+    Some(xml_unescape(&block[start..end]))
+}
+
+/// Decode the XML entities S3 puts in keys and continuation tokens (`&amp;`, `&lt;`, `&gt;`,
+/// `&quot;`, `&apos;` plus numeric `&#NN;` / `&#xHH;`). Unknown entities stay literal.
+pub fn xml_unescape(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let mut adv = 0usize;
+        let decoded = match tail.find(';') {
+            Some(j) if j > 1 && j <= 12 => {
+                let ent = &tail[1..j];
+                let d = match ent {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    _ => {
+                        let code = ent.strip_prefix('#').and_then(|n| match n.strip_prefix(['x', 'X']) {
+                            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                            None => n.parse::<u32>().ok(),
+                        });
+                        code.and_then(char::from_u32)
+                    }
+                };
+                if d.is_some() {
+                    adv = j + 1;
+                }
+                d
+            }
+            _ => None,
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &tail[adv..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Parse ListBucketResult XML (Contents, Key, LastModified, IsTruncated, NextContinuationToken).
@@ -346,7 +460,7 @@ pub fn parse_list_xml(xml: &str, prefix: &str) -> Result<ListPage, String> {
         rest = &after[end + "</Contents>".len()..];
         let Some(key) = xml_tag(block, "Key") else { continue };
         let rel = key.strip_prefix(prefix).unwrap_or(&key).trim_start_matches('/').to_string();
-        if rel.is_empty() || !rel.ends_with(".md") || !syncable_rel(&rel) {
+        if rel.is_empty() || !has_md_ext(&rel) || !syncable_rel(&rel) {
             continue;
         }
         let lm = xml_tag(block, "LastModified")
@@ -356,6 +470,14 @@ pub fn parse_list_xml(xml: &str, prefix: &str) -> Result<ListPage, String> {
         page.objects.push(RemoteObject { key, rel, last_modified: lm });
     }
     Ok(page)
+}
+
+/// `.md` suffix matched case-insensitively, so `笔记.MD` is treated as a note everywhere.
+pub fn has_md_ext(rel: &str) -> bool {
+    match rel.rsplit_once('.') {
+        Some((_, ext)) => ext.eq_ignore_ascii_case("md"),
+        None => false,
+    }
 }
 
 pub fn syncable_rel(rel: &str) -> bool {
@@ -449,18 +571,41 @@ pub fn mtime_secs(path: &Path) -> i64 {
 }
 
 pub fn local_files(root: &Path) -> Vec<(NoteMeta, String, i64)> {
-    let (notes, _) = vault::scan(root);
-    notes
-        .into_iter()
-        .filter(|n| syncable_rel(&n.rel))
-        .map(|n| {
-            let path = root.join(&n.rel);
+    let mut rels = Vec::new();
+    walk_md(root, root, &mut rels);
+    rels.sort();
+    rels.dedup();
+    rels.into_iter()
+        .map(|rel| {
+            let path = root.join(&rel);
             let bytes = fs::read(&path).unwrap_or_default();
             let sha = sha256_hex(&bytes);
             let mtime = mtime_secs(&path);
-            (n, sha, mtime)
+            (NoteMeta::from_rel(&rel), sha, mtime)
         })
         .collect()
+}
+
+/// Collect local note paths with a case-insensitive `.md` suffix (so `笔记.MD` syncs too).
+fn walk_md(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(read) = fs::read_dir(dir) else { return };
+    for entry in read.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+        if vault::is_ignored_component(name) {
+            continue;
+        }
+        if path.is_dir() {
+            walk_md(root, &path, out);
+        } else if has_md_ext(name) {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if syncable_rel(&rel) {
+                    out.push(rel);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -469,12 +614,22 @@ pub struct SyncReport {
     pub downloaded: usize,
     pub skipped: usize,
     pub conflicts: usize,
+    /// Remote objects removed because the local note was deleted and "propagate deletions" is on.
+    pub deleted_remote: usize,
+    /// Stale manifest entries dropped because the file vanished on both sides.
+    pub pruned: usize,
+    /// Files considered in this run (the denominator of the progress counter).
+    pub total: usize,
+    /// Files actually handled (only smaller than `total` when the run was cancelled).
+    pub processed: usize,
+    /// Stopped early because the user pressed cancel.
+    pub cancelled: bool,
     pub errors: Vec<String>,
 }
 
 impl SyncReport {
     pub fn summary(&self) -> String {
-        if self.errors.is_empty() {
+        let mut text = if self.errors.is_empty() {
             format!("同步: ↑{} ↓{} ~{} ⚠{}", self.uploaded, self.downloaded, self.skipped, self.conflicts)
         } else {
             format!(
@@ -485,10 +640,21 @@ impl SyncReport {
                 self.skipped,
                 self.conflicts
             )
+        };
+        if self.deleted_remote > 0 {
+            text.push_str(&format!(" 🗑{}", self.deleted_remote));
         }
+        if self.cancelled {
+            text.push_str("（已取消）");
+        }
+        text
     }
     pub fn status_short(&self) -> String {
         format!("云: ↑{} ↓{}", self.uploaded, self.downloaded)
+    }
+    /// `已处理/总数` for the settings page and status line.
+    pub fn progress_label(&self) -> String {
+        format!("{}/{}", self.processed, self.total)
     }
 }
 
@@ -500,9 +666,134 @@ pub fn now_stamp() -> String {
     chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
 }
 
-/// Two-way sync of `.md` files. Never propagates deletions.
-pub fn sync_vault(root: &Path, client: &S3Client, manifest: &mut SyncManifest, stamp: &str) -> Result<SyncReport, String> {
-    let remote_list = client.list_objects(1000)?;
+/// "3 分钟前" style age for a unix timestamp (used by the settings page).
+pub fn humanize_ago(now: i64, then: i64) -> String {
+    let d = (now - then).max(0);
+    match d {
+        0..=9 => "刚刚".into(),
+        10..=59 => format!("{d} 秒前"),
+        60..=3599 => format!("{} 分钟前", d / 60),
+        3600..=86399 => format!("{} 小时前", d / 3600),
+        _ => format!("{} 天前", d / 86400),
+    }
+}
+
+/// Live progress for a running sync: how many files are done out of the total, plus the
+/// cancel flag the settings page sets.
+#[derive(Debug, Default)]
+pub struct SyncProgress {
+    pub total: AtomicUsize,
+    pub processed: AtomicUsize,
+    pub cancelled: AtomicBool,
+    pub active: AtomicBool,
+}
+
+impl SyncProgress {
+    /// Fresh run: clear the counters *and* a cancel flag left over from a previous run.
+    pub fn start(&self) {
+        self.cancelled.store(false, Ordering::SeqCst);
+        self.begin();
+    }
+    /// Start counting for a run without touching the cancel flag, so a cancel requested
+    /// before the run began is honoured.
+    pub fn begin(&self) {
+        self.total.store(0, Ordering::SeqCst);
+        self.processed.store(0, Ordering::SeqCst);
+        self.active.store(true, Ordering::SeqCst);
+    }
+    pub fn finish(&self) {
+        self.active.store(false, Ordering::SeqCst);
+    }
+    pub fn set_total(&self, n: usize) {
+        self.total.store(n, Ordering::SeqCst);
+    }
+    pub fn inc(&self) {
+        self.processed.fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+    /// `(processed, total)`, clamped so a racing counter never shows more than the total.
+    pub fn snapshot(&self) -> (usize, usize) {
+        let total = self.total.load(Ordering::SeqCst);
+        let done = self.processed.load(Ordering::SeqCst).min(total);
+        (done, total)
+    }
+    pub fn label(&self) -> String {
+        let (done, total) = self.snapshot();
+        if self.is_cancelled() {
+            format!("正在取消… {done}/{total}")
+        } else {
+            format!("同步中… {done}/{total}")
+        }
+    }
+}
+
+/// Per-run knobs. `delete_remote` is off by default, so a local delete never touches the bucket.
+#[derive(Clone, Debug, Default)]
+pub struct SyncOptions {
+    pub delete_remote: bool,
+}
+
+/// Number of concurrent workers used for uploads/downloads.
+pub const SYNC_WORKERS: usize = 4;
+
+/// Drop manifest entries whose file no longer exists locally or remotely. Returns how many
+/// entries were removed.
+pub fn prune_manifest(manifest: &mut SyncManifest, live: &BTreeSet<String>) -> usize {
+    let before = manifest.files.len();
+    manifest.files.retain(|rel, _| live.contains(rel));
+    before - manifest.files.len()
+}
+
+/// What a worker did for one file. Applies to the manifest on the main thread afterwards, so
+/// the manifest stays deterministic no matter which worker finishes first.
+enum RelOutcome {
+    Uploaded { rel: String, sha: String, mtime: i64 },
+    Downloaded { rel: String, sha: String, mtime: i64 },
+    Skipped { rel: String, sha: String, mtime: i64 },
+    Conflict,
+    DeletedRemote { rel: String },
+    Error(String),
+}
+
+/// Two-way sync of `.md` files. Deletions stay local unless `opts.delete_remote` is set.
+/// (The app itself goes through [`spawn_sync`]; this entry point is what tests call.)
+#[allow(dead_code)]
+pub fn sync_vault(
+    root: &Path,
+    client: &S3Client,
+    manifest: &mut SyncManifest,
+    stamp: &str,
+) -> Result<SyncReport, String> {
+    sync_vault_with(root, client, manifest, stamp, &SyncOptions::default(), None)
+}
+
+/// [`sync_vault`] with options, live progress and cancellation. Files are handled by
+/// [`SYNC_WORKERS`] threads (`std::thread::scope`), each grabbing the next unclaimed file.
+pub fn sync_vault_with(
+    root: &Path,
+    client: &S3Client,
+    manifest: &mut SyncManifest,
+    stamp: &str,
+    opts: &SyncOptions,
+    progress: Option<&SyncProgress>,
+) -> Result<SyncReport, String> {
+    if let Some(p) = progress {
+        p.begin();
+    }
+    let remote_list = match client.list_objects(1000) {
+        Ok(l) => l,
+        Err(e) => {
+            if let Some(p) = progress {
+                p.finish();
+            }
+            return Err(e);
+        }
+    };
     let mut remote: BTreeMap<String, RemoteObject> = BTreeMap::new();
     for o in remote_list {
         remote.insert(o.rel.clone(), o);
@@ -511,99 +802,194 @@ pub fn sync_vault(root: &Path, client: &S3Client, manifest: &mut SyncManifest, s
         .into_iter()
         .map(|(n, sha, mt)| (n.rel.clone(), (n, sha, mt)))
         .collect();
-    let rels: BTreeSet<String> = remote.keys().chain(local.keys()).cloned().collect();
-    let mut report = SyncReport::default();
+    let rels: Vec<String> = remote.keys().chain(local.keys()).cloned().collect::<BTreeSet<String>>().into_iter().collect();
+    let total = rels.len();
+    if let Some(p) = progress {
+        p.set_total(total);
+    }
 
-    for rel in rels {
-        match (local.get(&rel), remote.get(&rel)) {
-            (Some((_, lsha, lmt)), None) => {
-                let bytes = fs::read(root.join(&rel)).unwrap_or_default();
-                match client.put_object(&rel, &bytes) {
-                    Ok(()) => {
-                        report.uploaded += 1;
-                        manifest.files.insert(rel.clone(), SyncFile { sha256: lsha.clone(), last_synced_mtime: *lmt });
-                    }
-                    Err(e) => report.errors.push(e),
+    let next = AtomicUsize::new(0);
+    let outcomes: std::sync::Mutex<Vec<(usize, RelOutcome)>> = std::sync::Mutex::new(Vec::new());
+    let workers = SYNC_WORKERS.min(total.max(1));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if progress.map(|p| p.is_cancelled()).unwrap_or(false) {
+                    break;
                 }
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                let Some(rel) = rels.get(i) else { break };
+                let outcome = process_rel(
+                    rel,
+                    root,
+                    client,
+                    local.get(rel),
+                    remote.get(rel),
+                    manifest,
+                    stamp,
+                    opts,
+                );
+                if let Some(p) = progress {
+                    p.inc();
+                }
+                if let Ok(mut guard) = outcomes.lock() {
+                    guard.push((i, outcome));
+                }
+            });
+        }
+    });
+
+    let mut report = SyncReport { total, ..Default::default() };
+    if let Ok(mut guard) = outcomes.into_inner() {
+        guard.sort_by_key(|(i, _)| *i);
+        for (_, outcome) in guard.drain(..) {
+            report.processed += 1;
+            match outcome {
+                RelOutcome::Uploaded { rel, sha, mtime } => {
+                    report.uploaded += 1;
+                    manifest.files.insert(rel, SyncFile { sha256: sha, last_synced_mtime: mtime });
+                }
+                RelOutcome::Downloaded { rel, sha, mtime } => {
+                    report.downloaded += 1;
+                    manifest.files.insert(rel, SyncFile { sha256: sha, last_synced_mtime: mtime });
+                }
+                RelOutcome::Skipped { rel, sha, mtime } => {
+                    report.skipped += 1;
+                    manifest.files.insert(rel, SyncFile { sha256: sha, last_synced_mtime: mtime });
+                }
+                RelOutcome::Conflict => report.conflicts += 1,
+                RelOutcome::DeletedRemote { rel } => {
+                    report.deleted_remote += 1;
+                    manifest.files.remove(&rel);
+                }
+                RelOutcome::Error(e) => report.errors.push(e),
             }
-            (None, Some(robj)) => match client.get_object(&rel) {
-                Ok(bytes) => {
-                    if let Some(path) = vault::note_path(root, &rel) {
-                        if let Some(parent) = path.parent() {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        if fs::write(&path, &bytes).is_ok() {
-                            report.downloaded += 1;
-                            let sha = sha256_hex(&bytes);
-                            manifest.files.insert(
-                                rel.clone(),
-                                SyncFile { sha256: sha, last_synced_mtime: robj.last_modified },
-                            );
-                        }
-                    }
-                }
-                Err(e) => report.errors.push(e),
-            },
-            (Some((_, lsha, lmt)), Some(robj)) => {
-                let remote_bytes = match client.get_object(&rel) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        report.errors.push(e);
-                        continue;
-                    }
-                };
-                let rsha = sha256_hex(&remote_bytes);
-                let action = decide_sync(lsha, *lmt, &rsha, robj.last_modified, manifest.files.get(&rel));
-                match action {
-                    SyncAction::Skip => {
-                        report.skipped += 1;
-                        manifest.files.insert(rel.clone(), SyncFile { sha256: lsha.clone(), last_synced_mtime: *lmt });
-                    }
-                    SyncAction::Upload => {
-                        let bytes = fs::read(root.join(&rel)).unwrap_or_default();
-                        match client.put_object(&rel, &bytes) {
-                            Ok(()) => {
-                                report.uploaded += 1;
-                                manifest.files.insert(rel.clone(), SyncFile { sha256: lsha.clone(), last_synced_mtime: *lmt });
-                            }
-                            Err(e) => report.errors.push(e),
-                        }
-                    }
-                    SyncAction::Download => {
-                        if let Some(path) = vault::note_path(root, &rel) {
-                            if fs::write(&path, &remote_bytes).is_ok() {
-                                report.downloaded += 1;
-                                manifest.files.insert(
-                                    rel.clone(),
-                                    SyncFile { sha256: rsha, last_synced_mtime: robj.last_modified },
-                                );
-                            }
-                        }
-                    }
-                    SyncAction::Conflict => {
-                        let crel = conflict_rel(&rel, stamp);
-                        if let Some(path) = vault::note_path(root, &crel) {
-                            if let Some(parent) = path.parent() {
-                                let _ = fs::create_dir_all(parent);
-                            }
-                            if fs::write(&path, &remote_bytes).is_ok() {
-                                report.conflicts += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            (None, None) => {}
         }
     }
+    report.cancelled = progress.map(|p| p.is_cancelled()).unwrap_or(false);
+
+    // #58: forget manifest entries whose note is gone from both sides.
+    let live: BTreeSet<String> = local.keys().chain(remote.keys()).cloned().collect();
+    report.pruned = prune_manifest(manifest, &live);
+
     manifest.last_sync = now_secs();
+    if let Some(p) = progress {
+        p.finish();
+    }
     Ok(report)
+}
+
+/// One file, start to finish. Reads the manifest but never writes it (see [`sync_vault_with`]).
+#[allow(clippy::too_many_arguments)]
+fn process_rel(
+    rel: &str,
+    root: &Path,
+    client: &S3Client,
+    local: Option<&(NoteMeta, String, i64)>,
+    remote: Option<&RemoteObject>,
+    manifest: &SyncManifest,
+    stamp: &str,
+    opts: &SyncOptions,
+) -> RelOutcome {
+    match (local, remote) {
+        (Some((_, lsha, lmt)), None) => {
+            let bytes = fs::read(root.join(rel)).unwrap_or_default();
+            match client.put_object(rel, &bytes) {
+                Ok(()) => RelOutcome::Uploaded { rel: rel.to_string(), sha: lsha.clone(), mtime: *lmt },
+                Err(e) => RelOutcome::Error(e),
+            }
+        }
+        (None, Some(robj)) => {
+            // The note was synced before and is gone locally: with the toggle on, mirror that
+            // deletion to the bucket; otherwise restore it from the bucket.
+            if opts.delete_remote && manifest.files.contains_key(rel) {
+                return match client.delete_object(rel) {
+                    Ok(()) => RelOutcome::DeletedRemote { rel: rel.to_string() },
+                    Err(e) => RelOutcome::Error(e),
+                };
+            }
+            let bytes = match client.get_object(rel) {
+                Ok(b) => b,
+                Err(e) => return RelOutcome::Error(e),
+            };
+            let Some(path) = vault::note_path(root, rel) else {
+                return RelOutcome::Error(format!("非法路径: {rel}"));
+            };
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            match fs::write(&path, &bytes) {
+                Ok(()) => RelOutcome::Downloaded {
+                    rel: rel.to_string(),
+                    sha: sha256_hex(&bytes),
+                    mtime: robj.last_modified,
+                },
+                Err(e) => RelOutcome::Error(format!("写入失败 {rel}: {e}")),
+            }
+        }
+        (Some((_, lsha, lmt)), Some(robj)) => {
+            let remote_bytes = match client.get_object(rel) {
+                Ok(b) => b,
+                Err(e) => return RelOutcome::Error(e),
+            };
+            let rsha = sha256_hex(&remote_bytes);
+            let action = decide_sync(lsha, *lmt, &rsha, robj.last_modified, manifest.files.get(rel));
+            match action {
+                SyncAction::Skip => {
+                    RelOutcome::Skipped { rel: rel.to_string(), sha: lsha.clone(), mtime: *lmt }
+                }
+                SyncAction::Upload => {
+                    let bytes = fs::read(root.join(rel)).unwrap_or_default();
+                    match client.put_object(rel, &bytes) {
+                        Ok(()) => RelOutcome::Uploaded {
+                            rel: rel.to_string(),
+                            sha: lsha.clone(),
+                            mtime: *lmt,
+                        },
+                        Err(e) => RelOutcome::Error(e),
+                    }
+                }
+                SyncAction::Download => {
+                    let Some(path) = vault::note_path(root, rel) else {
+                        return RelOutcome::Error(format!("非法路径: {rel}"));
+                    };
+                    match fs::write(&path, &remote_bytes) {
+                        Ok(()) => RelOutcome::Downloaded {
+                            rel: rel.to_string(),
+                            sha: rsha,
+                            mtime: robj.last_modified,
+                        },
+                        Err(e) => RelOutcome::Error(format!("写入失败 {rel}: {e}")),
+                    }
+                }
+                SyncAction::Conflict => {
+                    let crel = conflict_rel(rel, stamp);
+                    let Some(path) = vault::note_path(root, &crel) else {
+                        return RelOutcome::Error(format!("非法路径: {crel}"));
+                    };
+                    if let Some(parent) = path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    match fs::write(&path, &remote_bytes) {
+                        Ok(()) => RelOutcome::Conflict,
+                        Err(e) => RelOutcome::Error(format!("冲突副本写入失败 {crel}: {e}")),
+                    }
+                }
+            }
+        }
+        (None, None) => RelOutcome::Error(format!("文件状态异常: {rel}")),
+    }
 }
 
 /// Run sync in a background thread; returns the thread handle and updates shared result slot.
 pub type SyncSlot = Arc<std::sync::Mutex<Option<Result<SyncReport, String>>>>;
 
-pub fn spawn_sync(root: std::path::PathBuf, cfg: SyncConfig, state_path: std::path::PathBuf) -> SyncSlot {
+pub fn spawn_sync(
+    root: std::path::PathBuf,
+    cfg: SyncConfig,
+    state_path: std::path::PathBuf,
+    progress: Arc<SyncProgress>,
+) -> SyncSlot {
     let slot: SyncSlot = Arc::new(std::sync::Mutex::new(None));
     let slot2 = Arc::clone(&slot);
     std::thread::spawn(move || {
@@ -615,7 +1001,8 @@ pub fn spawn_sync(root: std::path::PathBuf, cfg: SyncConfig, state_path: std::pa
         }
         let client = S3Client::from_config(&cfg);
         let mut manifest = load_manifest(&state_path);
-        let result = sync_vault(&root, &client, &mut manifest, &now_stamp());
+        let opts = SyncOptions { delete_remote: cfg.delete_remote };
+        let result = sync_vault_with(&root, &client, &mut manifest, &now_stamp(), &opts, Some(&progress));
         if result.is_ok() {
             let _ = save_manifest(&state_path, &manifest);
         }
@@ -789,9 +1176,173 @@ mod tests {
 
     #[test]
     fn report_summary_format_matches_brief() {
-        let r = SyncReport { uploaded: 3, downloaded: 1, skipped: 5, conflicts: 0, errors: vec![] };
+        let r = SyncReport { uploaded: 3, downloaded: 1, skipped: 5, conflicts: 0, errors: vec![], ..Default::default() };
         assert_eq!(r.summary(), "同步: ↑3 ↓1 ~5 ⚠0");
         assert_eq!(r.status_short(), "云: ↑3 ↓1");
+    }
+
+    #[test]
+    fn report_summary_shows_deletes_cancel_and_progress() {
+        let r = SyncReport {
+            uploaded: 1,
+            deleted_remote: 2,
+            total: 7,
+            processed: 4,
+            cancelled: true,
+            ..Default::default()
+        };
+        assert_eq!(r.summary(), "同步: ↑1 ↓0 ~0 ⚠0 🗑2（已取消）");
+        assert_eq!(r.progress_label(), "4/7");
+    }
+
+    #[test]
+    fn prefix_is_normalized_with_trailing_slash_and_no_leading_slash() {
+        assert_eq!(normalize_prefix("runenote"), "runenote/");
+        assert_eq!(normalize_prefix("runenote/"), "runenote/");
+        assert_eq!(normalize_prefix("/runenote/"), "runenote/");
+        assert_eq!(normalize_prefix("  //a//b  "), "a/b/");
+        assert_eq!(normalize_prefix(""), "");
+        assert_eq!(normalize_prefix("/"), "");
+        let cfg = SyncConfig { prefix: "/runenote".into(), ..Default::default() };
+        assert_eq!(S3Client::from_config(&cfg).prefix, "runenote/");
+    }
+
+    #[test]
+    fn xml_entities_in_keys_and_tokens_are_decoded() {
+        assert_eq!(xml_unescape("a&amp;b.md"), "a&b.md");
+        assert_eq!(xml_unescape("&lt;1&gt; &quot;q&quot; &apos;s&apos;"), "<1> \"q\" 's'");
+        assert_eq!(xml_unescape("&#65;&#x42;"), "AB");
+        assert_eq!(xml_unescape("100% & 0"), "100% & 0");
+        assert_eq!(xml_unescape("&unknown; &amp"), "&unknown; &amp");
+
+        let xml = r#"<ListBucketResult><IsTruncated>false</IsTruncated>
+        <Contents><Key>runenote/a&amp;b.md</Key><LastModified>2026-12-18T00:00:00.000Z</LastModified></Contents>
+        <Contents><Key>runenote/plain.md</Key><LastModified>2026-12-18T00:00:00.000Z</LastModified></Contents>
+        </ListBucketResult>"#;
+        let page = parse_list_xml(xml, "runenote/").unwrap();
+        assert_eq!(page.objects[0].rel, "a&b.md");
+        assert_eq!(page.objects[0].key, "runenote/a&b.md");
+        assert_eq!(page.objects[1].rel, "plain.md");
+    }
+
+    #[test]
+    fn uppercase_md_suffix_is_recognized() {
+        assert!(has_md_ext("笔记.MD"));
+        assert!(has_md_ext("a/b.Md"));
+        assert!(has_md_ext("a.md"));
+        assert!(!has_md_ext("a.markdown"));
+        assert!(!has_md_ext("md"));
+        let xml = r#"<ListBucketResult><Contents><Key>runenote/BIG.MD</Key>
+        <LastModified>2026-12-18T00:00:00.000Z</LastModified></Contents></ListBucketResult>"#;
+        let page = parse_list_xml(xml, "runenote/").unwrap();
+        assert_eq!(page.objects.len(), 1, "uppercase .MD must not be dropped");
+        assert_eq!(page.objects[0].rel, "BIG.MD");
+    }
+
+    #[test]
+    fn local_files_picks_up_uppercase_md() {
+        let root = std::env::temp_dir().join(format!("runenote-upper-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("note.MD"), "upper\n").unwrap();
+        fs::write(root.join("sub/lower.md"), "lower\n").unwrap();
+        fs::write(root.join("ignored.txt"), "text\n").unwrap();
+        let rels: Vec<String> = local_files(&root).into_iter().map(|(n, _, _)| n.rel).collect();
+        assert_eq!(rels, vec!["note.MD".to_string(), "sub/lower.md".to_string()]);
+        assert_eq!(local_files(&root)[0].0.title, "note");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retry_once_retries_transient_errors_only_once() {
+        assert!(is_retryable("PUT 失败: http://x/y: status code 503"));
+        assert!(is_retryable("GET 失败: timed out reading response"));
+        assert!(is_retryable("PUT HTTP 500"));
+        assert!(!is_retryable("GET 失败: status code 403"));
+        assert!(!is_retryable("PUT HTTP 403"));
+
+        let calls = std::cell::Cell::new(0);
+        let res: Result<(), String> = retry_once(|| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Err("GET 失败: status code 500".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(res.is_ok());
+        assert_eq!(calls.get(), 2, "one retry, then success");
+
+        let calls2 = std::cell::Cell::new(0);
+        let res2: Result<(), String> = retry_once(|| {
+            calls2.set(calls2.get() + 1);
+            Err("GET 失败: status code 500".into())
+        });
+        assert!(res2.is_err());
+        assert_eq!(calls2.get(), 2, "transient failure is retried exactly once");
+
+        let calls3 = std::cell::Cell::new(0);
+        let res3: Result<(), String> = retry_once(|| {
+            calls3.set(calls3.get() + 1);
+            Err("GET 失败: status code 403".into())
+        });
+        assert!(res3.is_err());
+        assert_eq!(calls3.get(), 1, "4xx is not retried");
+    }
+
+    #[test]
+    fn progress_tracks_processed_out_of_total() {
+        let p = SyncProgress::default();
+        p.start();
+        p.set_total(3);
+        assert_eq!(p.snapshot(), (0, 3));
+        assert_eq!(p.label(), "同步中… 0/3");
+        p.inc();
+        p.inc();
+        assert_eq!(p.snapshot(), (2, 3));
+        p.cancel();
+        assert!(p.is_cancelled());
+        assert_eq!(p.label(), "正在取消… 2/3");
+        p.inc();
+        p.inc();
+        assert_eq!(p.snapshot(), (3, 3), "never reports more than the total");
+        p.finish();
+        // A new run clears the cancel flag, but `begin` (used by the sync itself) does not,
+        // so a cancel requested before the run starts is honoured.
+        assert!(p.is_cancelled());
+        p.begin();
+        assert!(p.is_cancelled(), "begin keeps a pending cancel");
+        assert_eq!(p.snapshot(), (0, 0));
+        p.start();
+        assert!(!p.is_cancelled());
+    }
+
+    #[test]
+    fn prune_manifest_drops_entries_gone_from_both_sides() {
+        let mut m = SyncManifest::default();
+        for rel in ["a.md", "b.md", "c.md"] {
+            m.files.insert(rel.into(), SyncFile { sha256: "x".into(), last_synced_mtime: 1 });
+        }
+        let live: BTreeSet<String> = ["a.md".to_string()].into_iter().collect();
+        assert_eq!(prune_manifest(&mut m, &live), 2);
+        assert_eq!(m.files.keys().cloned().collect::<Vec<_>>(), vec!["a.md".to_string()]);
+        assert_eq!(prune_manifest(&mut m, &live), 0);
+    }
+
+    #[test]
+    fn humanize_ago_reads_naturally() {
+        assert_eq!(humanize_ago(1000, 1000), "刚刚");
+        assert_eq!(humanize_ago(1005, 1000), "刚刚");
+        assert_eq!(humanize_ago(1030, 1000), "30 秒前");
+        assert_eq!(humanize_ago(1000 + 180, 1000), "3 分钟前");
+        assert_eq!(humanize_ago(1000 + 7200, 1000), "2 小时前");
+        assert_eq!(humanize_ago(1000 + 3 * 86400, 1000), "3 天前");
+        assert_eq!(humanize_ago(900, 1000), "刚刚", "clock skew stays quiet");
+    }
+
+    #[test]
+    fn four_workers_are_used_for_a_sync_run() {
+        assert_eq!(SYNC_WORKERS, 4);
     }
 
     #[test]

@@ -7,6 +7,7 @@ use crate::state::{AppState, SettingsSection, ThemePref, APP_VERSION, RUNE_PINNE
 
 pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     if !s.settings_open {
+        git_history_dialog(s, k, layer);
         return;
     }
     let c = &k.c;
@@ -93,6 +94,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .child(body)
         .footer(footer)
         .build(k, layer);
+    git_history_dialog(s, k, layer);
 }
 
 fn heading(k: &Kit, title: &str) -> El {
@@ -254,18 +256,46 @@ fn sync_section(s: &AppState, k: &Kit) -> El {
                         if !s.sync.running { s.start_sync(); }
                     }).build(k).key("sync-now"))
                 .child(if s.sync.running {
-                    text("同步中…").font(k.ty.small).color(c.text_accent)
+                    row().gap(6.0).items_center()
+                        .child(text(s.sync.progress.label()).font(k.ty.small).color(c.text_accent).key("sync-progress"))
+                        .child(Button::new("取消同步").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
+                            .on_press(|s: &mut AppState| s.cancel_sync()).build(k).key("sync-cancel"))
                 } else if s.sync.last_summary.is_empty() {
-                    text("尚未同步").font(k.ty.small).color(c.text_muted)
+                    row().child(text("尚未同步").font(k.ty.small).color(c.text_muted))
                 } else {
-                    text(format!("上次同步: {} · {}", s.sync.last_sync_display, s.sync.last_summary))
-                        .font(k.ty.small).color(c.text_base).key("sync-last")
+                    let ago = s
+                        .sync
+                        .last_sync_at
+                        .map(|ts| crate::sync::humanize_ago(crate::sync::now_secs(), ts))
+                        .unwrap_or_else(|| s.sync.last_sync_display.clone());
+                    row().child(
+                        text(format!("上次同步: {ago} · {}", s.sync.last_summary))
+                            .font(k.ty.small).color(c.text_base).key("sync-last"),
+                    )
                 }),
         );
     if let Some(tr) = &s.sync.test_result {
         col_el = col_el.child(text(format!("连接测试: {tr}")).font(k.ty.small).color(c.text_muted).key("sync-test-result"));
     }
-    col_el = col_el.child(hint(k, "规则：双向同步 .md；sha256 相同跳过；修改时间差超过 60 秒取较新一方；60 秒内双方都改则生成 .conflict-YYYYMMDD-HHMMSS.md；绝不传播删除。"));
+    col_el = col_el.child(Switch::new(s.config.sync.delete_remote)
+        .label("删除也同步到远端（本地删除笔记时一并删除 bucket 里的副本）")
+        .control_size(ControlSize::Small)
+        .on_toggle(|s: &mut AppState| {
+            s.config.sync.delete_remote = !s.config.sync.delete_remote;
+            s.persist_config();
+        })
+        .build(k)
+        .key("sync-delete-remote"));
+    if !s.sync.log.is_empty() {
+        let mut log_col = col().w_full().gap(2.0).child(text("最近同步记录").font(k.ty.small).color(k.c.text_muted));
+        for (i, line) in s.sync.log.iter().enumerate() {
+            log_col = log_col.child(
+                text(line.clone()).font(k.ty.small).color(k.c.text_faint).key(format!("sync-log-{i}")),
+            );
+        }
+        col_el = col_el.child(log_col);
+    }
+    col_el = col_el.child(hint(k, "规则：双向同步 .md（后缀大小写不敏感），4 个并发 worker；sha256 相同跳过；修改时间差超过 60 秒取较新一方；60 秒内双方都改则生成 .conflict-YYYYMMDD-HHMMSS.md；删除默认不传播，可在上方开启“删除也同步到远端”。"));
     col_el
 }
 
@@ -323,17 +353,17 @@ fn notify_section(s: &AppState, k: &Kit) -> El {
         .child(sw_row)
         .child(
             row().w_full().gap(8.0).items_center()
-                .child(Button::new("发送测试消息").variant(ButtonVariant::Outline).control_size(ControlSize::Small)
-                    .on_press(|s: &mut AppState| s.send_telegram_text("RuneNote 测试消息：通知配置正常".into()))
+                .child(Button::new("测试发送（显示 bot 名）").variant(ButtonVariant::Outline).control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.send_telegram_test())
                     .build(k).key("tg-test-send"))
-                .child(Button::new("发送当前笔记").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
+                .child(Button::new("发送当前笔记 ⌘⇧M").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
                     .on_press(|s: &mut AppState| s.send_current_note_to_telegram())
                     .build(k).key("tg-send-note")),
         );
     if let Some(r) = &s.notify_result {
         col_el = col_el.child(text(format!("通知状态: {r}")).font(k.ty.small).color(c.text_muted).key("tg-result"));
     }
-    col_el = col_el.child(hint(k, "超过 3900 字符的消息会截断并在末尾追加“\u{2026}（已截断）”。"));
+    col_el = col_el.child(hint(k, "超过 3900 字符的消息会拆成多条发送；60 秒内的多条事件合并成一条；失败自动重试 1 次，请求超时 10 秒。"));
     col_el
 }
 
@@ -344,12 +374,34 @@ fn git_section(s: &AppState, k: &Kit) -> El {
     } else {
         "当前 vault 不是 Git 仓库，自动提交已禁用".to_string()
     };
-    col().w_full().gap(10.0)
+    let debounce = s.config.git.debounce_secs.max(0.5);
+    let mut page = col().w_full().gap(10.0)
         .child(heading(k, "Git 自动提交"))
-        .child(text(status).font(k.ty.ui).color(c.text_base).wrap().wrap_anywhere())
+        .child(text(status).font(k.ty.ui).color(c.text_base).wrap().wrap_anywhere());
+    if !s.git.is_repo {
+        page = page.child(
+            Button::new("初始化 Git 仓库（git init）")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.git_init_vault())
+                .build(k)
+                .key("git-init"),
+        );
+    }
+    if s.git.missing_identity {
+        page = page.child(
+            text("未配置 git user.name / user.email，提交会被拒绝：请先运行 git config --global user.email 你的邮箱")
+                .font(k.ty.small)
+                .color(c.text_accent)
+                .wrap()
+                .wrap_anywhere()
+                .key("git-identity-warning"),
+        );
+    }
+    page = page
         .child(
             Switch::new(s.config.git.auto_commit && s.git.is_repo)
-                .label("保存后 2 秒自动 git add -A && git commit")
+                .label(format!("保存后 {debounce:.0} 秒自动 git add -A && git commit"))
                 .on_toggle(|s: &mut AppState| {
                     if !s.git.is_repo {
                         return;
@@ -362,11 +414,66 @@ fn git_section(s: &AppState, k: &Kit) -> El {
                 .disabled(!s.git.is_repo)
                 .key("git-auto-commit"),
         )
-        .child(hint(k, "提交信息格式：runenote: <笔记名> <时间>。非 Git 仓库时该功能自动关闭。"))
+        .child(field_wrap(k, "提交信息模板", TextInput::new(&s.edits.git_template)
+            .width(None)
+            .placeholder(crate::git::DEFAULT_COMMIT_TEMPLATE)
+            .on_edit(|s: &mut AppState| &mut s.edits.git_template)
+            .on_change(|s: &mut AppState, _| apply_settings(s))
+            .build(k).key("settings-git-template"), Some("占位符 {note} 笔记名、{time} 时间；留空回到 runenote: {note} {time}")))
+        .child(field_wrap(k, "自动提交防抖（秒）", TextInput::new(&s.edits.git_debounce)
+            .width(None)
+            .placeholder("2")
+            .on_edit(|s: &mut AppState| &mut s.edits.git_debounce)
+            .on_change(|s: &mut AppState, _| apply_settings(s))
+            .build(k).key("settings-git-debounce"), Some("保存后等待这么久再提交，连续保存只提交一次（最小 0.5 秒）")))
+        .child(hint(k, "非 Git 仓库时自动提交自动关闭；状态栏的短 SHA 点击即可复制。"))
         .child(text(format!("自动提交状态: {}", if s.git.auto_commit { "开启" } else { "关闭" }))
             .font(k.ty.small).color(c.text_muted).key("git-status-line"))
-        .child(text("").font(k.ty.small).color(c.text_faint))
-        .child(text(format!("提示: {}", if s.git.is_repo { "编辑并保存笔记后稍候即可在 git log 看到提交" } else { "可用 git init 将 vault 变为仓库" })).font(k.ty.small).color(c.text_muted))
+        .child(
+            row().w_full().gap(8.0).items_center()
+                .child(Button::new("最近 5 个提交").variant(ButtonVariant::Outline).control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.open_git_history())
+                    .build(k).key("git-history-open"))
+                .child(text(format!("提示: {}", if s.git.is_repo { "编辑并保存笔记后稍候即可在 git log 看到提交" } else { "点上方按钮即可 git init 把 vault 变为仓库" }))
+                    .font(k.ty.small).color(c.text_muted).wrap().wrap_anywhere()),
+        );
+    page
+}
+
+/// Recent-commits popup (5 commits), built next to the settings dialog.
+fn git_history_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if !s.git.history_open {
+        return;
+    }
+    let c = &k.c;
+    let mut body = col().w_full().gap(6.0).child(heading(k, "最近 5 个提交"));
+    if s.git.history.is_empty() {
+        body = body.child(text("还没有提交，或当前 vault 不是 Git 仓库").font(k.ty.small).color(c.text_muted));
+    }
+    for (i, cm) in s.git.history.iter().enumerate() {
+        body = body.child(
+            row().w_full().gap(8.0).items_center()
+                .child(text(cm.sha.clone()).font(k.ty.small).color(c.text_accent).key(format!("git-history-sha-{i}")))
+                .child(text(cm.subject.clone()).font(k.ty.small).color(c.text_base).truncate().grow(1.0).min_w(0.0))
+                .child(text(cm.when.clone()).font(k.ty.small).color(c.text_faint)),
+        );
+    }
+    let footer = row().w_full().padding(12.0).gap(8.0).justify_end().child(
+        Button::new("关闭")
+            .variant(ButtonVariant::Ghost)
+            .on_press(|s: &mut AppState| s.close_git_history())
+            .build(k)
+            .key("git-history-close"),
+    );
+    Dialog::new("git-history", "Git 历史")
+        .open(s.git.history_open)
+        .width(520.0)
+        .height(320.0)
+        .body_padded(true)
+        .on_close(|s: &mut AppState| s.close_git_history())
+        .child(body)
+        .footer(footer)
+        .build(k, layer);
 }
 
 fn about_section(s: &AppState, k: &Kit) -> El {
@@ -492,12 +599,21 @@ pub fn apply_settings(s: &mut AppState) {
     s.config.sync.endpoint = e.sync_endpoint.text.trim().to_string();
     s.config.sync.region = e.sync_region.text.trim().to_string();
     s.config.sync.bucket = e.sync_bucket.text.trim().to_string();
-    s.config.sync.prefix = e.sync_prefix.text.trim().to_string();
+    s.config.sync.prefix = crate::sync::normalize_prefix(&e.sync_prefix.text);
     s.config.sync.access_key = e.sync_access_key.text.trim().to_string();
     s.config.sync.secret_key = e.sync_secret_key.text.trim().to_string();
     s.config.notify.bot_token = e.tg_token.text.trim().to_string();
     s.config.notify.chat_id = e.tg_chat_id.text.trim().to_string();
     s.config.update.url = e.update_url.text.trim().to_string();
+    s.config.git.commit_template = e.git_template.text.trim().to_string();
+    s.config.git.debounce_secs = e
+        .git_debounce
+        .text
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| *v >= 0.5)
+        .unwrap_or(2.0);
     s.config.theme = s.theme;
     s.git.auto_commit = s.config.git.auto_commit && s.git.is_repo;
     s.persist_config();

@@ -46,8 +46,100 @@ pub fn last_commit_short(root: &Path) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+/// Default commit message template; `{note}` and `{time}` are the placeholders.
+pub const DEFAULT_COMMIT_TEMPLATE: &str = "runenote: {note} {time}";
+
 pub fn auto_commit_message(note_name: &str, time: &str) -> String {
     format!("runenote: {note_name} {time}")
+}
+
+/// Expand a commit-message template. An empty template falls back to
+/// [`DEFAULT_COMMIT_TEMPLATE`]; unknown placeholders are left alone.
+pub fn render_template(template: &str, note: &str, time: &str) -> String {
+    let t = template.trim();
+    let t = if t.is_empty() { DEFAULT_COMMIT_TEMPLATE } else { t };
+    let out = t.replace("{note}", note).replace("{time}", time).trim().to_string();
+    if out.is_empty() { auto_commit_message(note, time) } else { out }
+}
+
+/// One-click `git init` for a vault that is not a repository yet.
+pub fn init_repo(root: &Path) -> Result<(), String> {
+    if is_git_repo(root) {
+        return Ok(());
+    }
+    let out = git_cmd(root).args(["init", "-q"]).output().map_err(|e| format!("git init 失败: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git init 失败: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
+fn git_config_value(root: &Path, key: &str) -> Option<String> {
+    let out = Command::new("git").arg("-C").arg(root).args(["config", "--get", key]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if v.is_empty() { None } else { Some(v) }
+}
+
+/// True when `user.name` or `user.email` resolves to nothing, so `git commit` would refuse.
+pub fn missing_git_identity(root: &Path) -> bool {
+    if !is_git_repo(root) {
+        return false;
+    }
+    git_config_value(root, "user.email").is_none() || git_config_value(root, "user.name").is_none()
+}
+
+/// Recognise git's "who are you" refusal in a commit stderr. The English text is what we get
+/// with `LC_ALL=C`; the Chinese strings cover git builds that ignore the locale.
+pub fn is_missing_identity_error(stderr: &str) -> bool {
+    stderr.contains("Please tell me who you are")
+        || stderr.contains("unable to auto-detect email address")
+        || stderr.contains("empty ident name")
+        || stderr.contains("请告诉我您是谁")
+        || stderr.contains("无法自动探测邮件地址")
+}
+
+/// Run a mutating git command with a C locale so error text can be recognised.
+fn git_cmd(root: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(root).env("LC_ALL", "C").env("LANG", "C");
+    c
+}
+
+/// One recent commit for the history popup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitInfo {
+    pub sha: String,
+    pub subject: String,
+    pub when: String,
+}
+
+/// The most recent `limit` commits of `root` (empty when not a repo / no commits yet).
+pub fn recent_commits(root: &Path, limit: usize) -> Vec<CommitInfo> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["log", &format!("-{limit}"), "--format=%h%x09%s%x09%ad", "--date=format:%m-%d %H:%M"])
+        .output();
+    let Ok(out) = out else { return Vec::new() };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut it = line.splitn(3, '\t');
+            let sha = it.next()?.trim().to_string();
+            if sha.is_empty() {
+                return None;
+            }
+            let subject = it.next().unwrap_or_default().trim().to_string();
+            let when = it.next().unwrap_or_default().trim().to_string();
+            Some(CommitInfo { sha, subject, when })
+        })
+        .collect()
 }
 
 /// Stage everything and commit. Returns the new short sha. A clean tree is not an error.
@@ -55,27 +147,24 @@ pub fn commit_all(root: &Path, message: &str) -> Result<String, String> {
     if !is_git_repo(root) {
         return Err("不是 git 仓库".into());
     }
-    let add = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["add", "-A"])
-        .output()
-        .map_err(|e| format!("git add 失败: {e}"))?;
+    let add = git_cmd(root).args(["add", "-A"]).output().map_err(|e| format!("git add 失败: {e}"))?;
     if !add.status.success() {
         return Err(format!("git add 失败: {}", String::from_utf8_lossy(&add.stderr).trim()));
     }
-    let commit = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let commit = git_cmd(root)
         .args(["commit", "-m", message])
         .output()
         .map_err(|e| format!("git commit 失败: {e}"))?;
     if !commit.status.success() {
+        let stderr = String::from_utf8_lossy(&commit.stderr).trim().to_string();
+        if is_missing_identity_error(&stderr) {
+            return Err("未配置 git user.name / user.email，提交被拒绝（git config --global user.email 你的邮箱）".into());
+        }
         // Nothing staged: treat as a no-op and report current HEAD.
         if let Some(sha) = last_commit_short(root) {
             return Ok(sha);
         }
-        return Err(format!("git commit 失败: {}", String::from_utf8_lossy(&commit.stderr).trim()));
+        return Err(format!("git commit 失败: {stderr}"));
     }
     Ok(last_commit_short(root).unwrap_or_default())
 }
@@ -134,6 +223,68 @@ mod tests {
         let _ = fs::remove_dir_all(&plain);
         fs::create_dir_all(&plain).unwrap();
         assert!(commit_all(&plain, "x").is_err());
+        let _ = fs::remove_dir_all(&plain);
+    }
+
+    #[test]
+    fn commit_template_substitutes_note_and_time() {
+        assert_eq!(render_template("", "欢迎", "10:00"), "runenote: 欢迎 10:00");
+        assert_eq!(render_template("  ", "欢迎", "10:00"), "runenote: 欢迎 10:00");
+        assert_eq!(render_template("notes: {note}", "欢迎", "10:00"), "notes: 欢迎");
+        assert_eq!(render_template("sync {time} / {note}", "a", "09:30"), "sync 09:30 / a");
+        assert_eq!(render_template("plain message", "a", "b"), "plain message");
+        assert_eq!(
+            render_template(DEFAULT_COMMIT_TEMPLATE, "a", "b"),
+            auto_commit_message("a", "b")
+        );
+    }
+
+    #[test]
+    fn init_repo_turns_a_plain_dir_into_a_repository() {
+        let dir = std::env::temp_dir().join(format!("runenote-git-init-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.md"), "# A\n").unwrap();
+        assert!(!is_git_repo(&dir));
+        init_repo(&dir).unwrap();
+        assert!(is_git_repo(&dir));
+        assert!(dir.join(".git").exists());
+        // Idempotent: a second call keeps the existing repo.
+        init_repo(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_identity_error_text_is_recognized() {
+        assert!(is_missing_identity_error(
+            "*** Please tell me who you are.\n\nRun\n  git config --global user.email"
+        ));
+        assert!(is_missing_identity_error("fatal: unable to auto-detect email address (got 'x@y.(none)')"));
+        assert!(!is_missing_identity_error("nothing added to commit but untracked files present"));
+    }
+
+    #[test]
+    fn recent_commits_lists_newest_first_and_stops_at_the_limit() {
+        let repo = tmp_repo("history");
+        for i in 1..=7 {
+            fs::write(repo.join(format!("n{i}.md")), "x\n").unwrap();
+            commit_all(&repo, &format!("runenote: n{i} 10:0{i}")).unwrap();
+        }
+        let commits = recent_commits(&repo, 5);
+        assert_eq!(commits.len(), 5, "limit honoured: {commits:?}");
+        assert_eq!(commits[0].subject, "runenote: n7 10:07");
+        assert_eq!(commits[4].subject, "runenote: n3 10:03");
+        assert!(commits[0].sha.len() >= 7);
+        assert!(!commits[0].when.is_empty());
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn recent_commits_on_plain_dir_is_empty() {
+        let plain = std::env::temp_dir().join(format!("runenote-git-nohist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&plain);
+        fs::create_dir_all(&plain).unwrap();
+        assert!(recent_commits(&plain, 5).is_empty());
         let _ = fs::remove_dir_all(&plain);
     }
 }
