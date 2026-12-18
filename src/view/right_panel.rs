@@ -1,0 +1,334 @@
+//! Right sidebar: AI chat panel, outline and backlinks.
+
+use rune::{El, ScrollSpec, TextEdit, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, SegmentedControl, Switch, TextArea};
+
+use crate::state::{AppState, RightTab};
+use crate::vault;
+
+pub fn build(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let idx = match s.right_tab {
+        RightTab::Ai => 0,
+        RightTab::Outline => 1,
+        RightTab::Backlinks => 2,
+    };
+    let tabs = SegmentedControl::new(&["AI", "大纲", "反向链接"], Some(idx))
+        .segment_key(0, "right-ai")
+        .segment_key(1, "right-outline")
+        .segment_key(2, "right-backlinks")
+        .on_pick(|s: &mut AppState, i, _| {
+            s.right_tab = match i {
+                0 => RightTab::Ai,
+                1 => RightTab::Outline,
+                _ => RightTab::Backlinks,
+            };
+        })
+        .build(k)
+        .key("right-tabs");
+    let content = match s.right_tab {
+        RightTab::Ai => ai_panel(s, k),
+        RightTab::Outline => outline_panel(s, k),
+        RightTab::Backlinks => backlinks_panel(s, k),
+    };
+    col()
+        .key("right-panel")
+        .w(s.right_width)
+        .h_full()
+        .shrink_by(0.0)
+        .fill(c.bg_deep)
+        .px(8.0)
+        .pt(8.0)
+        .pb(8.0)
+        .gap(8.0)
+        .child(tabs)
+        .child(content)
+}
+
+fn ai_panel(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let actions = row().w_full().gap(4.0).items_center()
+        .child(
+            Button::new("改写")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    let body = s.active_body();
+                    if body.trim().is_empty() {
+                        s.set_toast("当前笔记为空");
+                    } else {
+                        s.send_ai(crate::ai::rewrite_prompt(&body));
+                    }
+                })
+                .build(k)
+                .key("ai-rewrite"),
+        )
+        .child(
+            Button::new("总结")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    let body = s.active_body();
+                    if body.trim().is_empty() {
+                        s.set_toast("当前笔记为空");
+                    } else {
+                        s.send_ai(crate::ai::summarize_prompt(&body));
+                    }
+                })
+                .build(k)
+                .key("ai-summarize"),
+        )
+        .child(
+            Button::new("翻译")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    let body = s.active_body();
+                    if body.trim().is_empty() {
+                        s.set_toast("当前笔记为空");
+                    } else {
+                        s.send_ai(crate::ai::translate_prompt(&body));
+                    }
+                })
+                .build(k)
+                .key("ai-translate"),
+        );
+    let mut messages = col()
+        .key("ai-messages")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::stick_bottom())
+        .gap(8.0)
+        .py(4.0);
+    if s.ai.messages.is_empty() {
+        messages = messages.child(
+            text("选择上方动作，或在下方输入问题。AI 只会返回文本，不会修改文件。")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap()
+                .wrap_anywhere()
+                .px(4.0),
+        );
+    }
+    for (i, m) in s.ai.messages.iter().enumerate() {
+        if m.error {
+            messages = messages.child(
+                col()
+                    .key(format!("ai-msg-{i}"))
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(8.0)
+                    .fill(c.danger.bg)
+                    .border(1.0, c.danger.border)
+                    .child(
+                        text(m.content.clone())
+                            .font(k.ty.ui)
+                            .color(c.danger.fg)
+                            .wrap()
+                            .wrap_anywhere(),
+                    ),
+            );
+            continue;
+        }
+        messages = match m.role.as_str() {
+            "user" => messages.child(
+                row().w_full().justify_end().child(
+                    col()
+                        .key(format!("ai-msg-{i}"))
+                        .max_w(268.0)
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(8.0)
+                        .fill(c.layer_03)
+                        .child(
+                            text(m.content.clone())
+                                .font(k.ty.ui)
+                                .color(c.text_base)
+                                .wrap()
+                                .wrap_anywhere(),
+                        ),
+                ),
+            ),
+            _ => {
+                let mut bubble = col()
+                    .key(format!("ai-msg-{i}"))
+                    .w_full()
+                    .px(4.0)
+                    .gap(2.0);
+                if m.content.is_empty() {
+                    bubble = bubble.child(
+                        text(if s.ai.streaming { "生成中…" } else { "（空回复）" })
+                            .font(k.ty.small)
+                            .color(c.text_muted),
+                    );
+                } else {
+                    bubble = bubble.child(Markdown::new(m.content.clone()).build(k));
+                }
+                messages.child(bubble)
+            }
+        };
+    }
+    if let Some(err) = &s.ai.last_error {
+        let _ = err;
+    }
+    let mut input_row = row().w_full().gap(6.0).items_center().child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .child(
+                TextArea::new(&s.ai.input)
+                    .placeholder("向 AI 提问…（⌘Return 发送）")
+                    .width(None)
+                    .rows(2)
+                    .auto_grow(2, 6)
+                    .return_inserts_newline(true)
+                    .on_edit(|s: &mut AppState| &mut s.ai.input)
+                    .on_submit(|s: &mut AppState, _| submit_ai(s))
+                    .build(k)
+                    .key("ai-input"),
+            ),
+    );
+    if s.ai.streaming {
+        input_row = input_row.child(
+            Button::new("停止")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.stop_ai())
+                .build(k)
+                .key("ai-stop"),
+        );
+    } else {
+        input_row = input_row.child(
+            Button::new("发送")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| submit_ai(s))
+                .build(k)
+                .key("ai-send"),
+        );
+    }
+    col()
+        .key("ai-panel")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(6.0)
+        .child(actions)
+        .child(
+            row().w_full().items_center().gap(6.0)
+                .child(
+                    text(format!("模型: {}", if s.config.ai.model.trim().is_empty() { "（未设置）" } else { s.config.ai.model.trim() }))
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate()
+                        .key("ai-model-label"),
+                )
+                .child(spacer())
+                .child(
+                    Button::new("清空")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press(|s: &mut AppState| s.clear_ai())
+                        .build(k)
+                        .key("ai-clear"),
+                ),
+        )
+        .child(
+            row().w_full().items_center().gap(6.0).child(
+                Switch::new(s.ai.include_note)
+                    .label("附加当前笔记")
+                    .control_size(ControlSize::Small)
+                    .on_toggle(|s: &mut AppState| s.ai.include_note = !s.ai.include_note)
+                    .build(k)
+                    .key("ai-include-note"),
+            ),
+        )
+        .child(messages)
+        .child(input_row)
+}
+
+fn submit_ai(s: &mut AppState) {
+    let prompt = s.ai.input.text.clone();
+    if prompt.trim().is_empty() || s.ai.streaming {
+        return;
+    }
+    s.ai.input = TextEdit::new("");
+    s.send_ai(prompt);
+}
+
+fn outline_panel(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let mut list = col()
+        .key("outline-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .gap(2.0);
+    let items = vault::outline(&s.active_body());
+    if items.is_empty() {
+        list = list.child(text("当前笔记没有标题").font(k.ty.small).color(c.text_muted).px(4.0));
+    }
+    for (i, item) in items.iter().enumerate() {
+        let line = item.line;
+        list = list.child(
+            row()
+                .key(format!("outline-{i}"))
+                .role("button")
+                .w_full()
+                .py(4.0)
+                .pl(4.0 + (item.level.saturating_sub(1)) as f32 * 12.0)
+                .radius(4.0)
+                .hover(c.hover)
+                .on_press(move |s: &mut AppState| {
+                    s.set_mode(crate::state::EditorMode::Edit);
+                    let _ = line;
+                })
+                .child(
+                    text(item.text.clone())
+                        .font(if item.level == 1 { k.ty.ui_medium } else { k.ty.ui })
+                        .color(if item.level == 1 { c.text_base } else { c.text_muted })
+                        .truncate(),
+                ),
+        );
+    }
+    list
+}
+
+fn backlinks_panel(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let mut list = col()
+        .key("backlinks-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .gap(4.0);
+    if s.active_tab().is_none() {
+        return list.child(text("没有打开的笔记").font(k.ty.small).color(c.text_muted));
+    }
+    if s.backlinks.is_empty() {
+        list = list.child(text("没有反向链接").font(k.ty.small).color(c.text_muted).px(4.0));
+    }
+    for (i, b) in s.backlinks.iter().enumerate() {
+        let rel = b.rel.clone();
+        list = list.child(
+            row()
+                .key(format!("backlink-{i}"))
+                .role("button")
+                .w_full()
+                .py(5.0)
+                .px(6.0)
+                .radius(5.0)
+                .hover(c.hover)
+                .on_press(move |s: &mut AppState| s.open_note(&rel))
+                .child(text(b.title.clone()).font(k.ty.ui).color(c.text_base).truncate())
+                .child(spacer())
+                .child(text(b.rel.clone()).font(k.ty.small).color(c.text_faint).truncate()),
+        );
+    }
+    list
+}
+

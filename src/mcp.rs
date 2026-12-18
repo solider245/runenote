@@ -1,0 +1,285 @@
+//! `mcp.json` IO and stdio JSON-RPC connection testing.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpStatus {
+    Untested,
+    Connected(Vec<String>),
+    Error(String),
+}
+
+impl McpStatus {
+    pub fn label(&self) -> String {
+        match self {
+            McpStatus::Untested => "未测试".into(),
+            McpStatus::Connected(tools) => format!("已连接 · {} 工具", tools.len()),
+            McpStatus::Error(_) => "连接错误".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpServer {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// Session-only toggle; never written to mcp.json.
+    pub enabled: bool,
+    pub status: McpStatus,
+}
+
+impl McpServer {
+    pub fn new(name: impl Into<String>, command: impl Into<String>, args: Vec<String>, env: BTreeMap<String, String>) -> Self {
+        Self { name: name.into(), command: command.into(), args, env, enabled: false, status: McpStatus::Untested }
+    }
+    pub fn tool_names(&self) -> &[String] {
+        match &self.status {
+            McpStatus::Connected(t) => t,
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct McpEntry {
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct McpFile {
+    #[serde(rename = "mcpServers", default)]
+    mcp_servers: BTreeMap<String, McpEntry>,
+}
+
+pub fn parse_mcp_json(text: &str) -> Result<Vec<McpServer>, String> {
+    let file: McpFile = serde_json::from_str(text).map_err(|e| format!("mcp.json 解析失败: {e}"))?;
+    Ok(file
+        .mcp_servers
+        .into_iter()
+        .map(|(name, e)| McpServer::new(name, e.command, e.args, e.env))
+        .collect())
+}
+
+pub fn render_mcp_json(servers: &[McpServer]) -> String {
+    let mut file = McpFile::default();
+    for s in servers {
+        file.mcp_servers.insert(
+            s.name.clone(),
+            McpEntry { command: s.command.clone(), args: s.args.clone(), env: s.env.clone() },
+        );
+    }
+    serde_json::to_string_pretty(&file).unwrap_or_else(|_| "{\"mcpServers\":{}}".into())
+}
+
+pub fn load_mcp(path: &Path) -> Vec<McpServer> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|t| parse_mcp_json(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_mcp(path: &Path, servers: &[McpServer]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(path, render_mcp_json(servers)).map_err(|e| e.to_string())
+}
+
+pub fn parse_args_field(s: &str) -> Vec<String> {
+    s.split_whitespace().map(str::to_string).collect()
+}
+
+pub fn parse_env_field(s: &str) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for line in s.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            if !k.is_empty() {
+                env.insert(k.to_string(), v.trim().to_string());
+            }
+        }
+    }
+    env
+}
+
+fn send_json(stdin: &mut impl Write, v: &serde_json::Value) -> Result<(), String> {
+    let line = serde_json::to_string(v).map_err(|e| e.to_string())?;
+    stdin.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+    stdin.write_all(b"\n").map_err(|e| e.to_string())?;
+    stdin.flush().map_err(|e| e.to_string())
+}
+
+/// Spawn the server, perform `initialize` + `notifications/initialized` + `tools/list`, kill it,
+/// and return the tool names. Bounded by a 5 second timeout.
+pub fn test_connection(server: &McpServer) -> Result<Vec<String>, String> {
+    if server.command.trim().is_empty() {
+        return Err("命令为空".into());
+    }
+    let mut child = Command::new(&server.command)
+        .args(&server.args)
+        .envs(&server.env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("启动失败: {e}"))?;
+
+    let mut stdin = child.stdin.take().ok_or("无法打开 stdin")?;
+    let stdout = child.stdout.take().ok_or("无法打开 stdout")?;
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            match line {
+                Ok(l) => {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let result = (|| -> Result<Vec<String>, String> {
+        let init = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "runenote", "version": "0.1.0" }
+            }
+        });
+        send_json(&mut stdin, &init)?;
+        wait_response(&rx, 1, deadline)?;
+        let note = serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        send_json(&mut stdin, &note)?;
+        let list = serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} });
+        send_json(&mut stdin, &list)?;
+        let resp = wait_response(&rx, 2, deadline)?;
+        let tools = resp
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(|t| t.as_array())
+            .ok_or("响应缺少 result.tools")?;
+        let names: Vec<String> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(str::to_string))
+            .collect();
+        Ok(names)
+    })();
+
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+fn wait_response(rx: &mpsc::Receiver<String>, id: u64, deadline: Instant) -> Result<serde_json::Value, String> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("超时（5 秒）".into());
+        }
+        let Ok(line) = rx.recv_timeout(deadline - now) else {
+            return Err("超时（5 秒）".into());
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Accept newline-delimited JSON (and tolerate Content-Length headers by skipping them).
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if v.get("id").and_then(|i| i.as_u64()) == Some(id) {
+            if let Some(err) = v.get("error") {
+                return Err(format!("JSON-RPC 错误: {err}"));
+            }
+            return Ok(v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_json_roundtrip_add_update_delete() {
+        let mut servers = vec![McpServer::new("mock", "python3", vec!["tests/mock_mcp.py".into()], BTreeMap::from([("K".into(), "V".into())]))];
+        let text = render_mcp_json(&servers);
+        let back = parse_mcp_json(&text).unwrap();
+        assert_eq!(back[0].name, "mock");
+        assert_eq!(back[0].args, vec!["tests/mock_mcp.py"]);
+        assert_eq!(back[0].env.get("K").map(String::as_str), Some("V"));
+        // update
+        servers[0].command = "python3.11".into();
+        let back = parse_mcp_json(&render_mcp_json(&servers)).unwrap();
+        assert_eq!(back[0].command, "python3.11");
+        // delete
+        servers.clear();
+        assert!(parse_mcp_json(&render_mcp_json(&servers)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_enabled_is_not_persisted() {
+        let mut s = McpServer::new("a", "cmd", vec![], BTreeMap::new());
+        s.enabled = true;
+        let back = parse_mcp_json(&render_mcp_json(&[s])).unwrap();
+        assert!(!back[0].enabled);
+    }
+
+    #[test]
+    fn parse_and_render_preserve_format() {
+        let src = r#"{"mcpServers":{"x":{"command":"python3","args":["a.py"],"env":{"A":"1"}}}}"#;
+        let servers = parse_mcp_json(src).unwrap();
+        assert_eq!(servers.len(), 1);
+        let text = render_mcp_json(&servers);
+        assert!(text.contains("\"mcpServers\""));
+        assert!(text.contains("\"x\""));
+    }
+
+    #[test]
+    fn args_and_env_fields_parse() {
+        assert_eq!(parse_args_field("tests/mock_mcp.py  --flag"), vec!["tests/mock_mcp.py", "--flag"]);
+        let env = parse_env_field("A=1\nB = two\nbadline\n");
+        assert_eq!(env.get("A").map(String::as_str), Some("1"));
+        assert_eq!(env.get("B").map(String::as_str), Some("two"));
+        assert_eq!(env.len(), 2);
+    }
+
+    #[test]
+    fn bad_command_reports_error_without_panic() {
+        let s = McpServer::new("bad", "/definitely/not/a/command-xyz", vec![], BTreeMap::new());
+        let r = test_connection(&s);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn empty_command_reports_error() {
+        let s = McpServer::new("empty", "", vec![], BTreeMap::new());
+        assert!(test_connection(&s).is_err());
+    }
+
+    #[test]
+    fn load_missing_mcp_file_is_empty() {
+        let p = std::env::temp_dir().join(format!("runenote-mcp-missing-{}.json", std::process::id()));
+        let _ = fs::remove_file(&p);
+        assert!(load_mcp(&p).is_empty());
+    }
+}

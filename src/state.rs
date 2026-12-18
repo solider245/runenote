@@ -1,0 +1,1504 @@
+//! Plain state types, configuration IO and app-data directory resolution.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePref {
+    System,
+    Light,
+    Dark,
+}
+
+impl Default for ThemePref {
+    fn default() -> Self {
+        ThemePref::System
+    }
+}
+
+impl ThemePref {
+    pub fn resolve(self, system_dark: bool) -> bool {
+        match self {
+            ThemePref::System => system_dark,
+            ThemePref::Light => false,
+            ThemePref::Dark => true,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePref::System => "System",
+            ThemePref::Light => "Light",
+            ThemePref::Dark => "Dark",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AiConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "http://127.0.0.1:3435/v1".into(),
+            api_key: String::new(),
+            model: "deepseek-v4.1-flash".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WindowConfig {
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self { w: 1280.0, h: 800.0 }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SyncConfig {
+    pub enabled: bool,
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: String::new(),
+            region: "auto".into(),
+            bucket: String::new(),
+            prefix: "runenote/".into(),
+            access_key: String::new(),
+            secret_key: String::new(),
+        }
+    }
+}
+
+impl SyncConfig {
+    pub fn effective_endpoint(&self) -> String {
+        std::env::var("RUNENOTE_S3_ENDPOINT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| self.endpoint.clone())
+    }
+    pub fn configured(&self) -> bool {
+        !self.effective_endpoint().trim().is_empty()
+            && !self.bucket.trim().is_empty()
+            && !self.access_key.trim().is_empty()
+            && !self.secret_key.trim().is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct NotifyConfig {
+    pub enabled: bool,
+    pub bot_token: String,
+    pub chat_id: String,
+    /// Sync completed successfully.
+    pub on_sync: bool,
+    /// Sync failed (newer field, defaults on).
+    pub on_sync_fail: bool,
+    /// AI request failed (default off).
+    pub on_ai_error: bool,
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bot_token: String::new(),
+            chat_id: String::new(),
+            on_sync: true,
+            on_sync_fail: true,
+            on_ai_error: false,
+        }
+    }
+}
+
+impl NotifyConfig {
+    pub fn api_base() -> String {
+        std::env::var("RUNENOTE_TG_API_BASE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "https://api.telegram.org".into())
+    }
+    pub fn ready(&self) -> bool {
+        self.enabled && !self.bot_token.trim().is_empty() && !self.chat_id.trim().is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct GitConfig {
+    pub auto_commit: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    pub vault_path: Option<String>,
+    pub theme: ThemePref,
+    pub ai: AiConfig,
+    pub window: WindowConfig,
+    pub sync: SyncConfig,
+    pub notify: NotifyConfig,
+    pub git: GitConfig,
+    pub autosave: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            vault_path: None,
+            theme: ThemePref::System,
+            ai: AiConfig::default(),
+            window: WindowConfig::default(),
+            sync: SyncConfig::default(),
+            notify: NotifyConfig::default(),
+            git: GitConfig::default(),
+            autosave: true,
+        }
+    }
+}
+
+/// `RUNENOTE_APP_DIR` override, else `~/Library/Application Support/RuneNote/`.
+pub fn app_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("RUNENOTE_APP_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join("Library/Application Support/RuneNote")
+}
+
+pub fn config_path(dir: &Path) -> PathBuf {
+    dir.join("config.json")
+}
+pub fn mcp_path(dir: &Path) -> PathBuf {
+    dir.join("mcp.json")
+}
+pub fn skills_dir(dir: &Path) -> PathBuf {
+    dir.join("skills")
+}
+pub fn sync_state_path(dir: &Path) -> PathBuf {
+    dir.join("sync-state.json")
+}
+
+pub fn load_config(dir: &Path) -> Config {
+    fs::read_to_string(config_path(dir))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Config>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_config(dir: &Path, cfg: &Config) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    fs::write(config_path(dir), text).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_round_trip_preserves_all_fields() {
+        let mut cfg = Config::default();
+        cfg.vault_path = Some("/tmp/vault".into());
+        cfg.theme = ThemePref::Dark;
+        cfg.ai.api_key = "k".into();
+        cfg.sync.enabled = true;
+        cfg.sync.endpoint = "http://127.0.0.1:9".into();
+        cfg.notify.chat_id = "42".into();
+        cfg.git.auto_commit = true;
+        let text = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn missing_config_file_uses_defaults() {
+        let dir = std::env::temp_dir().join(format!("runenote-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = load_config(&dir);
+        assert_eq!(cfg.ai.base_url, "http://127.0.0.1:3435/v1");
+        assert!(cfg.autosave);
+        assert_eq!(cfg.sync.prefix, "runenote/");
+    }
+
+    #[test]
+    fn save_then_load_config_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("runenote-cfg2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = Config::default();
+        cfg.theme = ThemePref::Light;
+        cfg.notify.on_ai_error = true;
+        save_config(&dir, &cfg).unwrap();
+        assert_eq!(load_config(&dir), cfg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_pref_resolves() {
+        assert!(ThemePref::Dark.resolve(false));
+        assert!(!ThemePref::Light.resolve(true));
+        assert!(ThemePref::System.resolve(true));
+        assert!(!ThemePref::System.resolve(false));
+    }
+
+    #[test]
+    fn partial_config_json_keeps_defaults() {
+        let cfg: Config = serde_json::from_str(r#"{"theme":"dark","notify":{"on_ai_error":true}}"#).unwrap();
+        assert_eq!(cfg.theme, ThemePref::Dark);
+        assert!(cfg.notify.on_ai_error);
+        assert!(cfg.notify.on_sync);
+        assert!(cfg.autosave);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Application state
+// ---------------------------------------------------------------------------
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use rune::TextEdit;
+
+use crate::ai::{AiMessage, AiTask};
+use crate::mcp::{self, McpServer, McpStatus};
+use crate::search::{self, SearchHit};
+use crate::skills::{self, Skill};
+use crate::sync::{self, SyncManifest, SyncReport, SyncSlot};
+use crate::vault::{self, NoteMeta, Vault};
+
+pub const APP_VERSION: &str = "0.1.0";
+pub const RUNE_PINNED_REV: &str = "6751b5f0a1494b9456f996237a08401c044f8633";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Notes,
+    Mcp,
+    Skills,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RightTab {
+    Ai,
+    Outline,
+    Backlinks,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorMode {
+    Edit,
+    Preview,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchMode {
+    Title,
+    Body,
+}
+
+#[derive(Clone, Debug)]
+pub struct Tab {
+    pub id: u64,
+    pub note_path: String,
+    pub title: String,
+    pub draft: String,
+    pub frontmatter: String,
+    pub dirty: bool,
+    pub mode: EditorMode,
+}
+
+impl Tab {
+    pub fn full_text(&self) -> String {
+        format!("{}{}", self.frontmatter, self.draft)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsSection {
+    General,
+    Ai,
+    Sync,
+    Notify,
+    Git,
+    About,
+}
+
+impl SettingsSection {
+    pub const ALL: [SettingsSection; 6] = [
+        SettingsSection::General,
+        SettingsSection::Ai,
+        SettingsSection::Sync,
+        SettingsSection::Notify,
+        SettingsSection::Git,
+        SettingsSection::About,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsSection::General => "通用",
+            SettingsSection::Ai => "AI",
+            SettingsSection::Sync => "同步 (S3)",
+            SettingsSection::Notify => "通知 (Telegram)",
+            SettingsSection::Git => "Git",
+            SettingsSection::About => "关于",
+        }
+    }
+}
+
+pub struct SettingsEdits {
+    pub ai_base_url: TextEdit,
+    pub ai_api_key: TextEdit,
+    pub ai_model: TextEdit,
+    pub sync_endpoint: TextEdit,
+    pub sync_region: TextEdit,
+    pub sync_bucket: TextEdit,
+    pub sync_prefix: TextEdit,
+    pub sync_access_key: TextEdit,
+    pub sync_secret_key: TextEdit,
+    pub tg_token: TextEdit,
+    pub tg_chat_id: TextEdit,
+}
+
+impl SettingsEdits {
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            ai_base_url: TextEdit::new(&cfg.ai.base_url),
+            ai_api_key: TextEdit::new(&cfg.ai.api_key),
+            ai_model: TextEdit::new(&cfg.ai.model),
+            sync_endpoint: TextEdit::new(&cfg.sync.endpoint),
+            sync_region: TextEdit::new(&cfg.sync.region),
+            sync_bucket: TextEdit::new(&cfg.sync.bucket),
+            sync_prefix: TextEdit::new(&cfg.sync.prefix),
+            sync_access_key: TextEdit::new(&cfg.sync.access_key),
+            sync_secret_key: TextEdit::new(&cfg.sync.secret_key),
+            tg_token: TextEdit::new(&cfg.notify.bot_token),
+            tg_chat_id: TextEdit::new(&cfg.notify.chat_id),
+        }
+    }
+}
+
+pub struct AiState {
+    pub messages: Vec<AiMessage>,
+    pub include_note: bool,
+    pub input: TextEdit,
+    pub streaming: bool,
+    pub task: Option<Arc<Mutex<AiTask>>>,
+    pub last_error: Option<String>,
+}
+
+impl Default for AiState {
+    fn default() -> Self {
+        Self {
+            messages: Vec::new(),
+            include_note: true,
+            input: TextEdit::new(""),
+            streaming: false,
+            task: None,
+            last_error: None,
+        }
+    }
+}
+
+pub struct SyncState {
+    pub running: bool,
+    pub last_summary: String,
+    pub last_sync_display: String,
+    pub status_short: String,
+    pub slot: Option<SyncSlot>,
+    pub test_slot: Option<Arc<Mutex<Option<Result<usize, String>>>>>,
+    pub test_result: Option<String>,
+}
+
+impl Default for SyncState {
+    fn default() -> Self {
+        Self {
+            running: false,
+            last_summary: String::new(),
+            last_sync_display: String::new(),
+            status_short: String::new(),
+            slot: None,
+            test_slot: None,
+            test_result: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct GitState {
+    pub is_repo: bool,
+    pub last_commit: Option<String>,
+    pub auto_commit: bool,
+    pub pending: Option<(String, f64)>,
+}
+
+pub struct SearchState {
+    pub query: TextEdit,
+    pub mode: SearchMode,
+    pub body_hits: Vec<SearchHit>,
+}
+
+impl Default for SearchState {
+    fn default() -> Self {
+        Self { query: TextEdit::new(""), mode: SearchMode::Title, body_hits: Vec::new() }
+    }
+}
+
+pub struct McpForm {
+    pub open: bool,
+    pub name: TextEdit,
+    pub command: TextEdit,
+    pub args: TextEdit,
+    pub env: TextEdit,
+}
+
+impl Default for McpForm {
+    fn default() -> Self {
+        Self {
+            open: false,
+            name: TextEdit::new(""),
+            command: TextEdit::new("python3"),
+            args: TextEdit::new("tests/mock_mcp.py"),
+            env: TextEdit::new(""),
+        }
+    }
+}
+
+pub type McpTask = Arc<Mutex<Option<(String, Result<Vec<String>, String>)>>>;
+pub type NotifySlot = Arc<Mutex<Option<Result<(), String>>>>;
+
+pub struct AppState {
+    pub app_dir: PathBuf,
+    pub config: Config,
+    pub vault: Option<Vault>,
+    pub tabs: Vec<Tab>,
+    pub active_tab: Option<usize>,
+    pub next_tab_id: u64,
+    pub editor: TextEdit,
+    pub editor_tab: Option<u64>,
+    pub last_edit_time: Option<f64>,
+    pub left_width: f32,
+    pub right_width: f32,
+    pub right_tab: RightTab,
+    pub palette_open: bool,
+    pub palette_query: TextEdit,
+    pub palette_index: usize,
+    pub quick_open: bool,
+    pub quick_query: TextEdit,
+    pub quick_index: usize,
+    pub settings_open: bool,
+    pub settings_section: SettingsSection,
+    pub edits: SettingsEdits,
+    pub view: View,
+    pub ai: AiState,
+    pub ai_test_slot: Option<Arc<Mutex<Option<Result<Vec<String>, String>>>>>,
+    pub ai_test_result: Option<String>,
+    pub mcp: Vec<McpServer>,
+    pub mcp_form: McpForm,
+    pub mcp_task: Option<McpTask>,
+    pub skills: Vec<Skill>,
+    pub skills_selected: Option<String>,
+    pub skill_name: TextEdit,
+    pub skill_desc: TextEdit,
+    pub skill_body: TextEdit,
+    pub skill_enabled: bool,
+    pub skill_delete_confirm: bool,
+    pub theme: ThemePref,
+    pub sync: SyncState,
+    pub manifest: SyncManifest,
+    pub notify_result: Option<String>,
+    pub notify_slot: NotifySlot,
+    pub git: GitState,
+    pub search: SearchState,
+    pub toast: Option<String>,
+    pub toast_until: Option<f64>,
+    pub show_ribbon_search_hint: bool,
+    pub rename_open: bool,
+    pub rename_target: Option<String>,
+    pub rename_edit: TextEdit,
+    pub delete_confirm: bool,
+    pub delete_target: Option<String>,
+    pub backlinks: Vec<vault::NoteMeta>,
+    pub note_menu_open: bool,
+    pub note_menu_target: Option<String>,
+}
+
+impl AppState {
+    pub fn setup(app_dir: PathBuf, vault_override: Option<PathBuf>) -> Self {
+        let config = load_config(&app_dir);
+        let edits = SettingsEdits::from_config(&config);
+        let mut s = AppState {
+            app_dir,
+            theme: config.theme,
+            config,
+            vault: None,
+            tabs: Vec::new(),
+            active_tab: None,
+            next_tab_id: 1,
+            editor: TextEdit::new(""),
+            editor_tab: None,
+            last_edit_time: None,
+            left_width: 260.0,
+            right_width: 320.0,
+            right_tab: RightTab::Ai,
+            palette_open: false,
+            palette_query: TextEdit::new(""),
+            palette_index: 0,
+            quick_open: false,
+            quick_query: TextEdit::new(""),
+            quick_index: 0,
+            settings_open: false,
+            settings_section: SettingsSection::Ai,
+            edits,
+            view: View::Notes,
+            ai: AiState::default(),
+            ai_test_slot: None,
+            ai_test_result: None,
+            mcp: Vec::new(),
+            mcp_form: McpForm::default(),
+            mcp_task: None,
+            skills: Vec::new(),
+            skills_selected: None,
+            skill_name: TextEdit::new(""),
+            skill_desc: TextEdit::new(""),
+            skill_body: TextEdit::new(""),
+            skill_enabled: false,
+            skill_delete_confirm: false,
+            sync: SyncState::default(),
+            manifest: SyncManifest::default(),
+            notify_result: None,
+            notify_slot: Arc::new(Mutex::new(None)),
+            git: GitState::default(),
+            search: SearchState::default(),
+            toast: None,
+            toast_until: None,
+            show_ribbon_search_hint: false,
+            rename_open: false,
+            rename_target: None,
+            rename_edit: TextEdit::new(""),
+            delete_confirm: false,
+            delete_target: None,
+            backlinks: Vec::new(),
+            note_menu_open: false,
+            note_menu_target: None,
+        };
+        s.mcp = mcp::load_mcp(&mcp_path(&s.app_dir));
+        s.skills = skills::scan_skills(&skills_dir(&s.app_dir));
+        if let Some(first) = s.skills.first() {
+            let slug = first.slug.clone();
+            s.select_skill(&slug);
+        }
+        s.manifest = sync::load_manifest(&sync_state_path(&s.app_dir));
+        let vault_path = vault_override
+            .or_else(|| s.config.vault_path.as_ref().map(PathBuf::from))
+            .unwrap_or_else(|| default_vault_path());
+        let _ = s.open_vault(&vault_path);
+        s
+    }
+
+    pub fn app_dir_of(&self) -> &Path {
+        &self.app_dir
+    }
+
+    pub fn persist_config(&self) {
+        let _ = save_config(&self.app_dir, &self.config);
+    }
+
+    pub fn open_vault(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if !path.exists() {
+            if is_default_vault_path(path) {
+                create_default_vault(path).map_err(|e| e.to_string())?;
+            } else {
+                return Err(format!("vault 不存在: {}", path.display()));
+            }
+        }
+        let (notes, dirs) = vault::scan(path);
+        let mut expanded = BTreeSet::new();
+        for d in &dirs {
+            if !d.contains('/') {
+                expanded.insert(d.clone());
+            }
+        }
+        self.vault = Some(Vault { root: path.to_path_buf(), notes, dirs, expanded_dirs: expanded });
+        if let Some(v) = &self.vault {
+            self.config.vault_path = Some(v.root.to_string_lossy().to_string());
+        }
+        self.persist_config();
+        self.git.is_repo = crate::git::is_git_repo(path);
+        self.git.last_commit = if self.git.is_repo { crate::git::last_commit_short(path) } else { None };
+        self.git.auto_commit = self.config.git.auto_commit && self.git.is_repo;
+        self.refresh_search();
+        if self.tabs.is_empty() {
+            let welcome = {
+                let v = self.vault.as_ref();
+                let notes = v.map(|v| v.notes.as_slice()).unwrap_or(&[]);
+                vault::resolve_wikilink(notes, "欢迎")
+                    .or_else(|| v.and_then(|v| v.notes.first().map(|n| n.rel.clone())))
+            };
+            if let Some(rel) = welcome {
+                self.open_note(&rel);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn refresh_vault(&mut self) {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        let (notes, dirs) = vault::scan(&root);
+        if let Some(v) = &mut self.vault {
+            v.notes = notes;
+            v.dirs = dirs;
+        }
+        self.refresh_search();
+        if self.git.is_repo {
+            self.git.last_commit = crate::git::last_commit_short(&root);
+        }
+        self.refresh_backlinks();
+    }
+
+    pub fn refresh_search(&mut self) {
+        let q = self.search.query.text.clone();
+        if q.trim().is_empty() || self.search.mode != SearchMode::Body {
+            self.search.body_hits.clear();
+            return;
+        }
+        let Some(v) = &self.vault else {
+            self.search.body_hits.clear();
+            return;
+        };
+        let bodies: Vec<(String, String)> = v
+            .notes
+            .iter()
+            .filter_map(|n| vault::read_note(&v.root, &n.rel).ok().map(|c| (n.rel.clone(), vault::split_frontmatter(&c).1)))
+            .collect();
+        self.search.body_hits = search::search_body(&v.notes, &bodies, &q);
+    }
+
+    pub fn flush_editor_to_tab(&mut self) {
+        let Some(editor_tab) = self.editor_tab else { return };
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == editor_tab) {
+            if tab.mode == EditorMode::Edit && tab.draft != self.editor.text {
+                tab.draft = self.editor.text.clone();
+                tab.dirty = true;
+                self.last_edit_time = None;
+            }
+        }
+    }
+
+    pub fn load_editor_for_active(&mut self) {
+        let Some(idx) = self.active_tab else {
+            self.editor = TextEdit::new("");
+            self.editor_tab = None;
+            return;
+        };
+        let Some(tab) = self.tabs.get(idx) else { return };
+        let mut edit = TextEdit::new(&tab.draft);
+        let end = edit.text.len();
+        edit.anchor = end;
+        edit.focus = end;
+        self.editor = edit;
+        self.editor_tab = Some(tab.id);
+        self.last_edit_time = None;
+        self.refresh_backlinks();
+    }
+
+    /// Recompute backlinks for the active note from disk (called off the view path).
+    pub fn refresh_backlinks(&mut self) {
+        let Some(rel) = self.active_tab().map(|t| t.note_path.clone()) else {
+            self.backlinks.clear();
+            return;
+        };
+        let Some(v) = &self.vault else {
+            self.backlinks.clear();
+            return;
+        };
+        let bodies: Vec<(String, String)> = v
+            .notes
+            .iter()
+            .filter_map(|n| {
+                vault::read_note(&v.root, &n.rel)
+                    .ok()
+                    .map(|c| (n.rel.clone(), vault::split_frontmatter(&c).1))
+            })
+            .collect();
+        self.backlinks = vault::backlinks(&v.notes, &bodies, &rel);
+    }
+
+    pub fn open_note(&mut self, rel: &str) {
+        self.flush_editor_to_tab();
+        if let Some(idx) = self.active_tab {
+            self.save_tab_if_dirty(idx);
+        }
+        if let Some(idx) = self.tabs.iter().position(|t| t.note_path == rel) {
+            self.active_tab = Some(idx);
+            self.load_editor_for_active();
+            return;
+        }
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        let content = vault::read_note(&root, rel).unwrap_or_default();
+        let (fm, body) = vault::split_frontmatter(&content);
+        let title = Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or(rel).to_string();
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab { id, note_path: rel.to_string(), title, draft: body, frontmatter: fm, dirty: false, mode: EditorMode::Edit });
+        self.active_tab = Some(self.tabs.len() - 1);
+        self.load_editor_for_active();
+    }
+
+    pub fn switch_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() || Some(idx) == self.active_tab {
+            return;
+        }
+        self.flush_editor_to_tab();
+        if let Some(old) = self.active_tab {
+            self.save_tab_if_dirty(old);
+        }
+        self.active_tab = Some(idx);
+        self.load_editor_for_active();
+    }
+
+    pub fn close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if Some(idx) == self.active_tab {
+            self.flush_editor_to_tab();
+        }
+        self.save_tab_if_dirty(idx);
+        let id = self.tabs[idx].id;
+        self.tabs.remove(idx);
+        if self.editor_tab == Some(id) {
+            self.editor_tab = None;
+        }
+        let new_active = match self.active_tab {
+            None => None,
+            Some(a) if a == idx => {
+                if self.tabs.is_empty() { None } else { Some(idx.min(self.tabs.len() - 1)) }
+            }
+            Some(a) if a > idx => Some(a - 1),
+            Some(a) => Some(a),
+        };
+        self.active_tab = new_active;
+        self.load_editor_for_active();
+    }
+
+    pub fn new_note(&mut self) -> Option<String> {
+        let root = self.vault.as_ref()?.root.clone();
+        let mut name = "未命名.md".to_string();
+        let mut n = 2;
+        while root.join(&name).exists() {
+            name = format!("未命名 {n}.md");
+            n += 1;
+        }
+        let content = format!("# {}\n\n", name.trim_end_matches(".md"));
+        let _ = vault::write_note(&root, &name, &content);
+        self.refresh_vault();
+        self.open_note(&name);
+        Some(name)
+    }
+
+    pub fn new_folder(&mut self) {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        let mut name = "新文件夹".to_string();
+        let mut n = 2;
+        while root.join(&name).exists() {
+            name = format!("新文件夹 {n}");
+            n += 1;
+        }
+        let _ = vault::new_folder(&root, &name);
+        self.refresh_vault();
+        self.set_toast(format!("已创建文件夹 {name}"));
+    }
+
+    pub fn rename_note(&mut self, rel: &str, new_name: &str) -> Option<String> {
+        let root = self.vault.as_ref()?.root.clone();
+        match vault::rename_note(&root, rel, new_name) {
+            Ok(new_rel) => {
+                for t in self.tabs.iter_mut() {
+                    if t.note_path == rel {
+                        t.note_path = new_rel.clone();
+                        t.title = Path::new(&new_rel).file_stem().and_then(|s| s.to_str()).unwrap_or(&new_rel).to_string();
+                    }
+                }
+                self.refresh_vault();
+                self.set_toast(format!("已重命名为 {new_rel}"));
+                Some(new_rel)
+            }
+            Err(e) => {
+                self.set_toast(format!("重命名失败: {e}"));
+                None
+            }
+        }
+    }
+
+    pub fn delete_note(&mut self, rel: &str) {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        match vault::trash_note(&root, rel) {
+            Ok(trashed) => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.note_path == rel) {
+                    self.close_tab(idx);
+                }
+                self.refresh_vault();
+                self.set_toast(format!("已移入回收站: {trashed}"));
+            }
+            Err(e) => self.set_toast(format!("删除失败: {e}")),
+        }
+    }
+
+    pub fn save_tab_if_dirty(&mut self, idx: usize) -> bool {
+        let Some(tab) = self.tabs.get(idx) else { return false };
+        if !tab.dirty {
+            return false;
+        }
+        if Some(tab.id) == self.editor_tab && tab.mode == EditorMode::Edit {
+            self.flush_editor_to_tab();
+        }
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return false };
+        let Some(tab) = self.tabs.get_mut(idx) else { return false };
+        let full = tab.full_text();
+        let note_name = tab.title.clone();
+        let rel = tab.note_path.clone();
+        match vault::write_note(&root, &rel, &full) {
+            Ok(_) => {
+                tab.dirty = false;
+                let t = tab.id;
+                if Some(t) == self.editor_tab {
+                    self.last_edit_time = None;
+                }
+                self.after_save(&note_name, &rel);
+                true
+            }
+            Err(e) => {
+                self.set_toast(format!("保存失败: {e}"));
+                false
+            }
+        }
+    }
+
+    fn after_save(&mut self, note_name: &str, _rel: &str) {
+        self.set_toast("已保存");
+        self.refresh_backlinks();
+        if self.config.git.auto_commit && self.git.is_repo {
+            self.git.pending = Some((note_name.to_string(), f64::NEG_INFINITY));
+        }
+    }
+
+    /// Save every dirty tab (used on window close).
+    pub fn save_all_tabs(&mut self) {
+        self.flush_editor_to_tab();
+        for idx in 0..self.tabs.len() {
+            self.save_tab_if_dirty(idx);
+        }
+    }
+
+    pub fn save_active(&mut self) -> bool {
+        if let Some(idx) = self.active_tab {
+            if Some(self.tabs[idx].id) == self.editor_tab && self.tabs[idx].mode == EditorMode::Edit {
+                self.flush_editor_to_tab();
+            }
+            self.save_tab_if_dirty(idx)
+        } else {
+            false
+        }
+    }
+
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.active_tab.and_then(|i| self.tabs.get(i))
+    }
+
+    pub fn active_body(&self) -> String {
+        match self.active_tab() {
+            Some(t) => t.draft.clone(),
+            None => String::new(),
+        }
+    }
+
+    pub fn toggle_mode(&mut self) {
+        self.flush_editor_to_tab();
+        if let Some(idx) = self.active_tab {
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                tab.mode = match tab.mode {
+                    EditorMode::Edit => EditorMode::Preview,
+                    EditorMode::Preview => EditorMode::Edit,
+                };
+            }
+            self.load_editor_for_active();
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: EditorMode) {
+        self.flush_editor_to_tab();
+        if let Some(idx) = self.active_tab {
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                tab.mode = mode;
+            }
+            self.load_editor_for_active();
+        }
+    }
+
+    pub fn begin_rename_active(&mut self) {
+        if let Some((rel, title)) = self.active_tab().map(|t| (t.note_path.clone(), t.title.clone())) {
+            self.rename_target = Some(rel);
+            self.rename_edit = TextEdit::new(&title);
+            self.rename_open = true;
+        }
+    }
+
+    pub fn confirm_rename(&mut self) {
+        let Some(rel) = self.rename_target.clone() else {
+            self.rename_open = false;
+            return;
+        };
+        let new_name = self.rename_edit.text.trim().to_string();
+        if new_name.is_empty() {
+            self.set_toast("名称不能为空");
+            return;
+        }
+        self.rename_note(&rel, &new_name);
+        self.rename_open = false;
+        self.rename_target = None;
+    }
+
+    pub fn begin_delete_active(&mut self) {
+        if let Some(tab) = self.active_tab() {
+            self.delete_target = Some(tab.note_path.clone());
+            self.delete_confirm = true;
+        }
+    }
+
+    pub fn confirm_delete(&mut self) {
+        if let Some(rel) = self.delete_target.clone() {
+            self.delete_note(&rel);
+        }
+        self.delete_confirm = false;
+        self.delete_target = None;
+    }
+
+    pub fn open_wikilink(&mut self, target: &str) {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        let notes = self.vault.as_ref().map(|v| v.notes.clone()).unwrap_or_default();
+        if let Some(rel) = vault::resolve_wikilink(&notes, target) {
+            self.open_note(&rel);
+        } else {
+            let rel = vault::wikilink_new_rel(target);
+            if vault::note_path(&root, &rel).is_some() {
+                let _ = vault::write_note(&root, &rel, "");
+                self.refresh_vault();
+                self.open_note(&rel);
+                self.set_toast(format!("已新建笔记 {rel}"));
+            }
+        }
+    }
+
+    pub fn open_daily(&mut self) {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        let date = crate::daily::today();
+        if let Ok(rel) = crate::daily::ensure_daily(&root, &date) {
+            self.refresh_vault();
+            self.open_note(&rel);
+            if let Some(idx) = self.active_tab {
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    tab.mode = EditorMode::Edit;
+                }
+            }
+            self.load_editor_for_active();
+            self.editor.focused = true;
+            let end = self.editor.text.len();
+            self.editor.anchor = end;
+            self.editor.focus = end;
+        }
+    }
+
+    pub fn clear_ai(&mut self) {
+        self.stop_ai();
+        self.ai.messages.clear();
+        self.ai.last_error = None;
+        self.ai.streaming = false;
+        self.ai.task = None;
+    }
+
+    pub fn start_ai_test(&mut self) {
+        self.ai_test_result = Some("测试中…".into());
+        let base = self.config.ai.base_url.clone();
+        let key = self.config.ai.api_key.clone();
+        self.ai_test_slot = Some(crate::ai::spawn_test_models(base, key));
+    }
+
+    pub fn toggle_skill_by_slug(&mut self, slug: &str) {
+        let dir = skills_dir(&self.app_dir);
+        let mut now = false;
+        if let Some(sk) = self.skills.iter_mut().find(|s| s.slug == slug) {
+            sk.enabled = !sk.enabled;
+            now = sk.enabled;
+            let _ = skills::save_skill(&dir, sk);
+        }
+        if self.skills_selected.as_deref() == Some(slug) {
+            self.skill_enabled = now;
+        }
+        self.set_toast(if now { "已启用 skill" } else { "已停用 skill" });
+    }
+
+    pub fn open_note_menu(&mut self, rel: &str) {
+        self.note_menu_target = Some(rel.to_string());
+        self.note_menu_open = true;
+    }
+
+    pub fn close_note_menu(&mut self) {
+        self.note_menu_open = false;
+        self.note_menu_target = None;
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some(msg.into());
+        self.toast_until = None;
+    }
+
+    pub fn select_skill(&mut self, slug: &str) {
+        if let Some(s) = self.skills.iter().find(|s| s.slug == slug) {
+            self.skills_selected = Some(s.slug.clone());
+            self.skill_name = TextEdit::new(&s.name);
+            self.skill_desc = TextEdit::new(&s.description);
+            self.skill_body = TextEdit::new(&s.body);
+            self.skill_enabled = s.enabled;
+            self.skill_delete_confirm = false;
+        }
+    }
+
+    pub fn save_selected_skill(&mut self) {
+        let Some(slug) = self.skills_selected.clone() else { return };
+        let dir = skills_dir(&self.app_dir);
+        let mut saved_name = None;
+        let mut err = None;
+        if let Some(s) = self.skills.iter_mut().find(|s| s.slug == slug) {
+            s.name = self.skill_name.text.trim().to_string();
+            s.description = self.skill_desc.text.trim().to_string();
+            s.body = self.skill_body.text.clone();
+            s.enabled = self.skill_enabled;
+            match skills::save_skill(&dir, s) {
+                Ok(()) => saved_name = Some(s.name.clone()),
+                Err(e) => err = Some(e.to_string()),
+            }
+        }
+        if let Some(e) = err {
+            self.set_toast(format!("保存 skill 失败: {e}"));
+        } else if let Some(n) = saved_name {
+            self.set_toast(format!("已保存 skill: {n}"));
+        }
+    }
+
+    pub fn toggle_selected_skill(&mut self) {
+        self.skill_enabled = !self.skill_enabled;
+        self.save_selected_skill();
+    }
+
+    pub fn new_skill(&mut self) {
+        let dir = skills_dir(&self.app_dir);
+        let slug = skills::unique_slug(&dir, "new-skill");
+        let skill = Skill::template(slug.clone());
+        if let Err(e) = skills::save_skill(&dir, &skill) {
+            self.set_toast(format!("新建 skill 失败: {e}"));
+            return;
+        }
+        self.skills = skills::scan_skills(&dir);
+        self.select_skill(&slug);
+        self.set_toast("已新建 skill");
+    }
+
+    pub fn delete_selected_skill(&mut self) {
+        let Some(slug) = self.skills_selected.clone() else { return };
+        let _ = skills::delete_skill(&skills_dir(&self.app_dir), &slug);
+        self.skills = skills::scan_skills(&skills_dir(&self.app_dir));
+        self.skills_selected = None;
+        self.skill_delete_confirm = false;
+        if let Some(first) = self.skills.first().map(|s| s.slug.clone()) {
+            self.select_skill(&first);
+        }
+        self.set_toast("已删除 skill");
+    }
+
+    pub fn open_mcp_form(&mut self, edit: Option<&McpServer>) {
+        match edit {
+            Some(server) => {
+                self.mcp_form.name = TextEdit::new(&server.name);
+                self.mcp_form.command = TextEdit::new(&server.command);
+                self.mcp_form.args = TextEdit::new(server.args.join(" "));
+                self.mcp_form.env = TextEdit::new(
+                    server.env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"),
+                );
+            }
+            None => {
+                self.mcp_form.name = TextEdit::new("");
+                self.mcp_form.command = TextEdit::new("python3");
+                self.mcp_form.args = TextEdit::new("tests/mock_mcp.py");
+                self.mcp_form.env = TextEdit::new("");
+            }
+        }
+        self.mcp_form.open = true;
+    }
+
+    pub fn reload_mcp_from_disk(&mut self) {
+        self.mcp = mcp::load_mcp(&mcp_path(&self.app_dir));
+    }
+
+    pub fn persist_mcp(&mut self) {
+        if let Err(e) = mcp::save_mcp(&mcp_path(&self.app_dir), &self.mcp) {
+            self.set_toast(format!("保存 mcp.json 失败: {e}"));
+        }
+    }
+
+    pub fn add_or_update_mcp_from_form(&mut self) {
+        let name = self.mcp_form.name.text.trim().to_string();
+        let command = self.mcp_form.command.text.trim().to_string();
+        if name.is_empty() || command.is_empty() {
+            self.set_toast("请填写 name 和 command");
+            return;
+        }
+        let args = mcp::parse_args_field(&self.mcp_form.args.text);
+        let env = mcp::parse_env_field(&self.mcp_form.env.text);
+        if let Some(existing) = self.mcp.iter_mut().find(|s| s.name == name) {
+            existing.command = command;
+            existing.args = args;
+            existing.env = env;
+            existing.status = McpStatus::Untested;
+        } else {
+            self.mcp.push(McpServer::new(name.clone(), command, args, env));
+        }
+        self.mcp.sort_by(|a, b| a.name.cmp(&b.name));
+        self.persist_mcp();
+        self.mcp_form.open = false;
+        self.set_toast(format!("已保存 MCP server: {name}"));
+    }
+
+    pub fn delete_mcp(&mut self, name: &str) {
+        self.mcp.retain(|s| s.name != name);
+        self.persist_mcp();
+        self.set_toast(format!("已删除 MCP server: {name}"));
+    }
+
+    pub fn test_mcp(&mut self, name: &str) {
+        let Some(server) = self.mcp.iter().find(|s| s.name == name).cloned() else { return };
+        if let Some(s) = self.mcp.iter_mut().find(|s| s.name == name) {
+            s.status = McpStatus::Untested;
+        }
+        let slot: McpTask = Arc::new(Mutex::new(None));
+        let slot2 = Arc::clone(&slot);
+        let n = name.to_string();
+        std::thread::spawn(move || {
+            let res = mcp::test_connection(&server);
+            if let Ok(mut s) = slot2.lock() {
+                *s = Some((n, res));
+            }
+        });
+        self.mcp_task = Some(slot);
+    }
+
+    pub fn start_sync(&mut self) {
+        if self.sync.running {
+            return;
+        }
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        self.sync.running = true;
+        self.sync.slot = Some(sync::spawn_sync(root, self.config.sync.clone(), sync_state_path(&self.app_dir)));
+    }
+
+    pub fn finish_sync_ui(&mut self, report: &SyncReport) {
+        self.sync.running = false;
+        self.sync.last_summary = report.summary();
+        self.sync.last_sync_display = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        self.sync.status_short = report.status_short();
+        self.set_toast(report.summary());
+        self.manifest = sync::load_manifest(&sync_state_path(&self.app_dir));
+    }
+
+    pub fn send_telegram_text(&mut self, text: String) {
+        let cfg = self.config.notify.clone();
+        let msg = crate::notify::truncate_telegram(&text);
+        let slot = Arc::clone(&self.notify_slot);
+        std::thread::spawn(move || {
+            let res = if cfg.bot_token.trim().is_empty() || cfg.chat_id.trim().is_empty() {
+                Err("Telegram 未配置".into())
+            } else {
+                crate::notify::send_with_config(&cfg, &msg)
+            };
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(res);
+            }
+        });
+        self.set_toast("正在发送到 Telegram…");
+    }
+
+    pub fn send_note_rel_to_telegram(&mut self, rel: &str) {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        match vault::read_note(&root, rel) {
+            Ok(content) => {
+                if content.trim().is_empty() {
+                    self.set_toast("笔记内容为空");
+                } else {
+                    self.send_telegram_text(content);
+                }
+            }
+            Err(e) => self.set_toast(format!("读取笔记失败: {e}")),
+        }
+    }
+
+    pub fn send_current_note_to_telegram(&mut self) {
+        let body = self.active_body();
+        if body.trim().is_empty() {
+            self.set_toast("当前没有笔记内容");
+            return;
+        }
+        self.send_telegram_text(body);
+    }
+
+    pub fn notify_event(&mut self, event: crate::notify::NotifyEvent, text: String) {
+        let cfg = self.config.notify.clone();
+        if !crate::notify::should_notify(&cfg, event) {
+            return;
+        }
+        let slot = Arc::clone(&self.notify_slot);
+        let msg = crate::notify::truncate_telegram(&text);
+        std::thread::spawn(move || {
+            let res = crate::notify::send_with_config(&cfg, &msg);
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(res);
+            }
+        });
+    }
+
+    pub fn send_ai(&mut self, prompt: String) {
+        let prompt = prompt.trim().to_string();
+        if prompt.is_empty() || self.ai.streaming {
+            return;
+        }
+        self.ai.messages.push(AiMessage::user(prompt.clone()));
+        let note = if self.ai.include_note { Some(self.active_body()) } else { None };
+        let system = crate::ai::build_system_prompt(&self.skills, note.as_deref());
+        let history: Vec<AiMessage> = self.ai.messages[..self.ai.messages.len() - 1].to_vec();
+        let body = crate::ai::build_request(&self.config.ai.model, &system, &history, &prompt);
+        let task = crate::ai::spawn_chat(self.config.ai.base_url.clone(), self.config.ai.api_key.clone(), body);
+        let empty_msg = {
+            let task_guard = task.lock().unwrap();
+            task_guard.error.is_some() && task_guard.done
+        };
+        if empty_msg {
+            let err = task.lock().unwrap().error.clone().unwrap_or_default();
+            self.ai.last_error = Some(err.clone());
+            self.ai.messages.push(AiMessage::error(err.clone()));
+            self.notify_event(crate::notify::NotifyEvent::AiError, err);
+            return;
+        }
+        self.ai.messages.push(AiMessage::assistant(""));
+        self.ai.streaming = true;
+        self.ai.task = Some(task);
+        self.ai.last_error = None;
+    }
+
+    pub fn stop_ai(&mut self) {
+        if let Some(task) = &self.ai.task {
+            crate::ai::stop_task(task);
+        }
+    }
+
+    pub fn run_command(&mut self, cmd: &str) {
+        match cmd {
+            "new-note" => {
+                self.view = View::Notes;
+                self.new_note();
+            }
+            "new-folder" => {
+                self.view = View::Notes;
+                self.new_folder();
+            }
+            "toggle-mode" => {
+                self.view = View::Notes;
+                self.toggle_mode();
+            }
+            "toggle-theme" => {
+                self.theme = match self.theme {
+                    ThemePref::Dark => ThemePref::Light,
+                    ThemePref::Light => ThemePref::Dark,
+                    ThemePref::System => ThemePref::Dark,
+                };
+                self.config.theme = self.theme;
+                self.persist_config();
+            }
+            "open-settings" => self.settings_open = true,
+            "ai-panel" => {
+                self.view = View::Notes;
+                self.right_tab = RightTab::Ai;
+            }
+            "mcp" => self.view = View::Mcp,
+            "skills" => self.view = View::Skills,
+            "refresh" => self.refresh_vault(),
+            "save" => {
+                self.save_active();
+            }
+            "sync" => self.start_sync(),
+            "send-tg" => self.send_current_note_to_telegram(),
+            "daily" => {
+                self.view = View::Notes;
+                self.open_daily();
+            }
+            "quick-open" => self.quick_open = true,
+            "palette" => self.palette_open = true,
+            _ => {}
+        }
+    }
+}
+
+pub const COMMANDS: &[(&str, &str, &str)] = &[
+    ("new-note", "新建笔记", "⌘N"),
+    ("new-folder", "新建文件夹", ""),
+    ("toggle-mode", "切换编辑/预览", "⌘E"),
+    ("toggle-theme", "切换主题", ""),
+    ("open-settings", "打开设置", "⌘,"),
+    ("ai-panel", "AI 面板", ""),
+    ("mcp", "MCP 管理器", ""),
+    ("skills", "Skill 管理器", ""),
+    ("refresh", "刷新 vault", ""),
+    ("save", "保存", "⌘S"),
+    ("sync", "立即同步", ""),
+    ("send-tg", "把当前笔记发到 TG", ""),
+    ("daily", "打开/新建今天的每日笔记", "⌘D"),
+    ("quick-open", "快速切换", "⌘O"),
+    ("palette", "命令面板", "⌘K"),
+];
+
+pub fn filtered_commands(query: &str) -> Vec<(&'static str, &'static str, &'static str)> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return COMMANDS.to_vec();
+    }
+    COMMANDS
+        .iter()
+        .filter(|(id, label, _)| {
+            crate::search::fuzzy_score(&q, &label.to_lowercase()).is_some()
+                || crate::search::fuzzy_score(&q, id).is_some()
+        })
+        .copied()
+        .collect()
+}
+
+pub fn default_vault_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join("Documents/RuneVault")
+}
+
+fn is_default_vault_path(path: &Path) -> bool {
+    path == default_vault_path()
+}
+
+pub fn create_default_vault(root: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(root)?;
+    let welcome = root.join("欢迎.md");
+    if !welcome.exists() {
+        fs::write(
+            &welcome,
+            "# 欢迎使用 RuneNote\n\n这是一个兼容 Obsidian 的纯 Markdown vault。\n\n继续阅读 [[使用说明]]。\n",
+        )?;
+    }
+    let guide = root.join("使用说明.md");
+    if !guide.exists() {
+        fs::write(
+            &guide,
+            "# 使用说明\n\n- ⌘K 命令面板\n- ⌘O 快速切换\n- ⌘D 每日笔记\n- ⌘E 编辑/预览\n\n返回 [[欢迎]]。\n",
+        )?;
+    }
+    Ok(())
+}
+
+/// Flat visible tree rows for the sidebar: directories then notes, honouring expansion.
+pub enum TreeRow {
+    Dir { rel: String, depth: usize, expanded: bool },
+    Note { rel: String, title: String, depth: usize },
+}
+
+pub fn tree_rows(v: &Vault) -> Vec<TreeRow> {
+    let mut rows = Vec::new();
+    let mut children_dirs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut children_notes: BTreeMap<String, Vec<&NoteMeta>> = BTreeMap::new();
+    for d in &v.dirs {
+        let (parent, name) = match d.rsplit_once('/') {
+            Some((p, _)) => (p.to_string(), d.clone()),
+            None => (String::new(), d.clone()),
+        };
+        children_dirs.entry(parent).or_default().push(name);
+    }
+    for n in &v.notes {
+        let parent = Path::new(&n.rel).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        children_notes.entry(parent).or_default().push(n);
+    }
+    fn visit(
+        parent: &str,
+        depth: usize,
+        v: &Vault,
+        dirs: &BTreeMap<String, Vec<String>>,
+        notes: &BTreeMap<String, Vec<&NoteMeta>>,
+        rows: &mut Vec<TreeRow>,
+    ) {
+        if let Some(ds) = dirs.get(parent) {
+            let mut ds = ds.clone();
+            ds.sort();
+            for d in ds {
+                let expanded = v.expanded_dirs.contains(&d);
+                rows.push(TreeRow::Dir { rel: d.clone(), depth, expanded });
+                if expanded {
+                    visit(&d, depth + 1, v, dirs, notes, rows);
+                }
+            }
+        }
+        if let Some(ns) = notes.get(parent) {
+            let mut ns = ns.clone();
+            ns.sort_by(|a, b| a.title.cmp(&b.title));
+            for n in ns {
+                rows.push(TreeRow::Note { rel: n.rel.clone(), title: n.title.clone(), depth });
+            }
+        }
+    }
+    visit("", 0, v, &children_dirs, &children_notes, &mut rows);
+    rows
+}
+
+#[cfg(test)]
+mod tree_rows_tests {
+    use super::*;
+
+    #[test]
+    fn fixture_tree_shows_nested_note_when_folder_expanded() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/vault");
+        let (notes, dirs) = vault::scan(&root);
+        let mut expanded = BTreeSet::new();
+        for d in &dirs { if !d.contains('/') { expanded.insert(d.clone()); } }
+        let v = Vault { root, notes, dirs, expanded_dirs: expanded };
+        let rows = tree_rows(&v);
+        let labels: Vec<String> = rows.iter().map(|r| match r {
+            TreeRow::Dir { rel, .. } => format!("D:{rel}"),
+            TreeRow::Note { rel, .. } => format!("N:{rel}"),
+        }).collect();
+        assert!(labels.iter().any(|l| l == "N:文件夹/嵌套.md"), "{labels:?}");
+    }
+}
