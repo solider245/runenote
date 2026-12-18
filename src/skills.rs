@@ -134,14 +134,32 @@ pub fn unique_slug(dir: &Path, base: &str) -> String {
     candidate
 }
 
-/// Concatenate enabled skill bodies for the AI system prompt.
+/// Combined length cap for enabled skill bodies injected into the AI system prompt.
+pub const SKILL_CHAR_LIMIT: usize = 20_000;
+
+/// Concatenate enabled skill bodies for the AI system prompt, stopping at
+/// [`SKILL_CHAR_LIMIT`] and noting the cut.
 pub fn skills_system_suffix(skills: &[Skill]) -> String {
     let mut out = String::new();
+    let mut used = 0usize;
+    let mut truncated = false;
     for s in skills.iter().filter(|s| s.enabled) {
+        // "\n\n---\n\n# Skill: " (16) + name + "\n" (1) + body
+        let block = 16 + s.name.chars().count() + 1 + s.body.chars().count();
+        if used + block > SKILL_CHAR_LIMIT {
+            truncated = true;
+            break;
+        }
+        used += block;
         out.push_str("\n\n---\n\n# Skill: ");
         out.push_str(&s.name);
         out.push('\n');
         out.push_str(&s.body);
+    }
+    if truncated {
+        out.push_str(&format!(
+            "\n\n[已截断：启用的 skill 正文总长超过 {SKILL_CHAR_LIMIT} 字符，后面的 skill 未附上]"
+        ));
     }
     out
 }

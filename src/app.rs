@@ -145,11 +145,16 @@ fn scene_ai(s: &mut AppState) {
     s.ai.include_note = true;
     s.ai.streaming = false;
     s.ai.last_error = None;
+    s.ai.notice = None;
+    s.ai.usage = Some(crate::ai::TokenUsage { prompt_tokens: 812, completion_tokens: 96, total_tokens: 908 });
+    s.ai.duration_ms = Some(2_450);
+    s.ai.show_reasoning = true;
     s.ai.messages = vec![
         AiMessage::user("请总结这篇笔记的要点"),
         AiMessage::assistant(
             "## 欢迎使用 RuneNote\n\n- 兼容 Obsidian 的纯 Markdown vault，frontmatter 原样保留\n- 支持 `[[wikilink]]` 跳转，目标不存在时自动创建\n- 右侧 AI 面板支持改写、总结、翻译与自定义 Skill",
-        ),
+        )
+        .with_reasoning("先看标题层级，再提取三条最常用的功能作为要点。"),
     ];
 }
 
@@ -284,22 +289,43 @@ pub fn poll(s: &mut AppState, t: f64, _tx: &mut Tx) -> bool {
     // 5. AI streaming task.
     if s.ai.streaming {
         if let Some(task) = s.ai.task.clone() {
-            let (delta, done, error) = {
+            let (delta, reasoning, done, error, notice, usage, duration_ms) = {
                 match task.lock() {
-                    Ok(g) => (g.delta.clone(), g.done, g.error.clone()),
-                    Err(_) => (String::new(), true, Some("AI 任务状态异常".into())),
+                    Ok(g) => (
+                        g.delta.clone(),
+                        g.reasoning.clone(),
+                        g.done,
+                        g.error.clone(),
+                        g.notice.clone(),
+                        g.usage,
+                        g.duration_ms,
+                    ),
+                    Err(_) => (String::new(), String::new(), true, Some("AI 任务状态异常".into()), None, None, None),
                 }
             };
             if let Some(last) = s.ai.messages.last_mut() {
-                if last.role == "assistant" && !last.error && last.content != delta {
-                    last.content = delta;
-                    changed = true;
+                if last.role == "assistant" && !last.error {
+                    if last.content != delta {
+                        last.content = delta;
+                        changed = true;
+                    }
+                    if last.reasoning != reasoning {
+                        last.reasoning = reasoning;
+                        changed = true;
+                    }
                 }
             }
             if done {
                 s.ai.streaming = false;
                 s.ai.task = None;
+                s.ai.usage = usage;
+                s.ai.duration_ms = duration_ms;
+                s.ai.notice = notice;
                 if let Some(err) = error {
+                    // Drop the empty placeholder so the error bubble is the only reply shown.
+                    if s.ai.messages.last().is_some_and(|m| m.role == "assistant" && !m.error && m.content.is_empty()) {
+                        s.ai.messages.pop();
+                    }
                     s.ai.last_error = Some(err.clone());
                     s.ai.messages.push(AiMessage::error(err.clone()));
                     s.notify_event(NotifyEvent::AiError, err);
@@ -364,11 +390,19 @@ pub fn poll(s: &mut AppState, t: f64, _tx: &mut Tx) -> bool {
         let taken = slot.lock().ok().and_then(|mut g| g.take());
         match taken {
             Some(Ok(models)) => {
+                s.ai.models = models.clone();
+                if models.is_empty() {
+                    // Nothing to pick from: close the dropdown instead of showing "加载中".
+                    s.ai.models_open = false;
+                }
                 let joined = if models.is_empty() { "（空列表）".to_string() } else { models.join(", ") };
                 s.ai_test_result = Some(format!("连接正常，模型: {joined}"));
                 changed = true;
             }
             Some(Err(e)) => {
+                // Close the model dropdown so it never sits on "加载中" after a failure.
+                s.ai.models_open = false;
+                s.set_toast(format!("获取模型列表失败: {}", crate::ai::truncate_chars(&e, 120)));
                 s.ai_test_result = Some(format!("连接失败: {e}"));
                 changed = true;
             }
