@@ -43,6 +43,8 @@ pub struct AiConfig {
     pub api_key: String,
     pub model: String,
     pub max_tokens: u32,
+    /// Sampling temperature (0–2); clamped on read.
+    pub temperature: f32,
 }
 
 impl Default for AiConfig {
@@ -52,6 +54,7 @@ impl Default for AiConfig {
             api_key: String::new(),
             model: "gpt-4o-mini".into(),
             max_tokens: 4096,
+            temperature: crate::ai::DEFAULT_TEMPERATURE,
         }
     }
 }
@@ -519,6 +522,7 @@ pub struct SettingsEdits {
     pub tg_token: TextEdit,
     pub tg_chat_id: TextEdit,
     pub ai_max_tokens: TextEdit,
+    pub ai_temperature: TextEdit,
     pub update_url: TextEdit,
 }
 
@@ -537,6 +541,7 @@ impl SettingsEdits {
             tg_token: TextEdit::new(&cfg.notify.bot_token),
             tg_chat_id: TextEdit::new(&cfg.notify.chat_id),
             ai_max_tokens: TextEdit::new(&cfg.ai.max_tokens.to_string()),
+            ai_temperature: TextEdit::new(&cfg.ai.temperature.to_string()),
             update_url: TextEdit::new(&cfg.update.url),
         }
     }
@@ -549,6 +554,19 @@ pub struct AiState {
     pub streaming: bool,
     pub task: Option<Arc<Mutex<AiTask>>>,
     pub last_error: Option<String>,
+    /// Prompt of the most recent request, kept so a failed one can be retried.
+    pub last_prompt: Option<String>,
+    /// Non-fatal hint for the last reply (e.g. `max_tokens` ran out).
+    pub notice: Option<String>,
+    /// Token usage reported by the last completed request.
+    pub usage: Option<crate::ai::TokenUsage>,
+    /// Wall-clock duration of the last completed request.
+    pub duration_ms: Option<u64>,
+    /// Model ids fetched from `GET /models`, shown as a dropdown.
+    pub models: Vec<String>,
+    pub models_open: bool,
+    /// Show the `reasoning_content` traces collected from reasoning models.
+    pub show_reasoning: bool,
 }
 
 impl Default for AiState {
@@ -560,6 +578,13 @@ impl Default for AiState {
             streaming: false,
             task: None,
             last_error: None,
+            last_prompt: None,
+            notice: None,
+            usage: None,
+            duration_ms: None,
+            models: Vec::new(),
+            models_open: false,
+            show_reasoning: false,
         }
     }
 }
@@ -1402,6 +1427,53 @@ impl AppState {
         self.ai.last_error = None;
         self.ai.streaming = false;
         self.ai.task = None;
+        self.ai.last_prompt = None;
+        self.ai.notice = None;
+        self.ai.usage = None;
+        self.ai.duration_ms = None;
+        self.ai.models_open = false;
+    }
+
+    /// Open/close the model dropdown; fetch `/models` the first time it is opened.
+    pub fn toggle_ai_models(&mut self) {
+        if self.ai.models.is_empty() {
+            self.ai.models_open = true;
+            self.start_ai_test();
+        } else {
+            self.ai.models_open = !self.ai.models_open;
+        }
+    }
+
+    /// Pick a model from the `/models` dropdown.
+    pub fn select_ai_model(&mut self, model: &str) {
+        let model = model.trim().to_string();
+        if model.is_empty() {
+            return;
+        }
+        self.config.ai.model = model.clone();
+        self.edits.ai_model = TextEdit::new(&model);
+        self.ai.models_open = false;
+        self.persist_config();
+        self.set_toast(format!("模型已切换为 {model}"));
+    }
+
+    /// Re-send the last prompt after a failure, replacing the failed bubble.
+    pub fn retry_ai(&mut self) {
+        if self.ai.streaming {
+            return;
+        }
+        let Some(prompt) = self.ai.last_prompt.clone() else {
+            self.set_toast("没有可重试的请求");
+            return;
+        };
+        while self.ai.messages.last().is_some_and(|m| m.error) {
+            self.ai.messages.pop();
+        }
+        if self.ai.messages.last().is_some_and(|m| m.role == "user" && m.content == prompt) {
+            self.ai.messages.pop();
+        }
+        self.ai.last_error = None;
+        self.send_ai(prompt);
     }
 
     pub fn start_ai_test(&mut self) {
@@ -1785,10 +1857,24 @@ impl AppState {
             return;
         }
         self.ai.messages.push(AiMessage::user(prompt.clone()));
+        self.ai.last_prompt = Some(prompt.clone());
         let note = if self.ai.include_note { Some(self.active_body()) } else { None };
+        if note.as_deref().is_some_and(crate::ai::note_truncated) {
+            self.set_toast(format!(
+                "当前笔记超过 {} 字符，已截断后附加",
+                crate::ai::NOTE_CHAR_LIMIT
+            ));
+        }
         let system = crate::ai::build_system_prompt(&self.skills, note.as_deref());
         let history: Vec<AiMessage> = self.ai.messages[..self.ai.messages.len() - 1].to_vec();
-        let body = crate::ai::build_request(&self.config.ai.model, &system, &history, &prompt, self.config.ai.max_tokens);
+        let body = crate::ai::build_request(
+            &self.config.ai.model,
+            &system,
+            &history,
+            &prompt,
+            self.config.ai.max_tokens,
+            self.config.ai.temperature,
+        );
         let task = crate::ai::spawn_chat(self.config.ai.base_url.clone(), self.config.ai.api_key.clone(), body);
         let empty_msg = {
             let task_guard = task.lock().unwrap();
@@ -1805,6 +1891,9 @@ impl AppState {
         self.ai.streaming = true;
         self.ai.task = Some(task);
         self.ai.last_error = None;
+        self.ai.notice = None;
+        self.ai.usage = None;
+        self.ai.duration_ms = None;
     }
 
     pub fn stop_ai(&mut self) {

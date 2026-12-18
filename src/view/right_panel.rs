@@ -1,7 +1,7 @@
 //! Right sidebar: AI chat panel, outline and backlinks.
 
 use rune::{El, ScrollSpec, TextEdit, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, SegmentedControl, Switch, TextArea};
+use rune_kit::{Button, ButtonVariant, ControlSize, CopyButton, Kit, Markdown, SegmentedControl, Switch, TextArea};
 
 use crate::state::{AppState, RightTab};
 use crate::vault;
@@ -113,23 +113,36 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
     }
     for (i, m) in s.ai.messages.iter().enumerate() {
         if m.error {
-            messages = messages.child(
-                col()
-                    .key(format!("ai-msg-{i}"))
-                    .w_full()
-                    .px(10.0)
-                    .py(8.0)
-                    .radius(8.0)
-                    .fill(c.danger.bg)
-                    .border(1.0, c.danger.border)
-                    .child(
-                        text(m.content.clone())
-                            .font(k.ty.ui)
-                            .color(c.danger.fg)
-                            .wrap()
-                            .wrap_anywhere(),
+            let mut bubble = col()
+                .key(format!("ai-msg-{i}"))
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(c.danger.bg)
+                .border(1.0, c.danger.border)
+                .gap(6.0)
+                .child(
+                    text(m.content.clone())
+                        .font(k.ty.ui)
+                        .color(c.danger.fg)
+                        .wrap()
+                        .wrap_anywhere(),
+                );
+            // A failed request can be retried with the same prompt, without retyping it.
+            if i + 1 == s.ai.messages.len() && s.ai.last_prompt.is_some() {
+                bubble = bubble.child(
+                    row().w_full().child(
+                        Button::new("重试")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Mini)
+                            .on_press(|s: &mut AppState| s.retry_ai())
+                            .build(k)
+                            .key("ai-retry"),
                     ),
-            );
+                );
+            }
+            messages = messages.child(bubble);
             continue;
         }
         messages = match m.role.as_str() {
@@ -157,6 +170,27 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                     .w_full()
                     .px(4.0)
                     .gap(2.0);
+                // `reasoning_content` lives next to the answer, never mixed into it.
+                if s.ai.show_reasoning && !m.reasoning.is_empty() {
+                    bubble = bubble.child(
+                        col()
+                            .key(format!("ai-reasoning-{i}"))
+                            .w_full()
+                            .px(8.0)
+                            .py(6.0)
+                            .radius(6.0)
+                            .fill(c.layer_02)
+                            .gap(2.0)
+                            .child(text("推理过程").font(k.ty.small).color(c.text_faint))
+                            .child(
+                                text(m.reasoning.clone())
+                                    .font(k.ty.small)
+                                    .color(c.text_muted)
+                                    .wrap()
+                                    .wrap_anywhere(),
+                            ),
+                    );
+                }
                 if m.content.is_empty() {
                     bubble = bubble.child(
                         text(if s.ai.streaming { "生成中…" } else { "（空回复）" })
@@ -165,6 +199,17 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                     );
                 } else {
                     bubble = bubble.child(Markdown::new(m.content.clone()).build(k));
+                    bubble = bubble.child(
+                        row().w_full().items_center().child(spacer()).child(
+                            CopyButton::new(m.content.clone())
+                                .show_label(true)
+                                .label("复制")
+                                .control_size(ControlSize::Mini)
+                                .variant(ButtonVariant::Ghost)
+                                .build(k)
+                                .key(format!("ai-copy-{i}")),
+                        ),
+                    );
                 }
                 messages.child(bubble)
             }
@@ -173,6 +218,8 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
     if let Some(err) = &s.ai.last_error {
         let _ = err;
     }
+    let has_reasoning = s.ai.messages.iter().any(|m| !m.reasoning.is_empty());
+    let stats = crate::ai::stats_line(s.ai.usage, s.ai.duration_ms);
     let mut input_row = row().w_full().gap(6.0).items_center().child(
         col()
             .grow(1.0)
@@ -209,7 +256,7 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                 .key("ai-send"),
         );
     }
-    col()
+    let mut panel = col()
         .key("ai-panel")
         .w_full()
         .grow(1.0)
@@ -227,6 +274,14 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                 )
                 .child(spacer())
                 .child(
+                    Button::new(if s.ai.models.is_empty() { "获取模型" } else { "模型列表" })
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press(|s: &mut AppState| s.toggle_ai_models())
+                        .build(k)
+                        .key("ai-models-toggle"),
+                )
+                .child(
                     Button::new("清空")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
@@ -234,19 +289,83 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                         .build(k)
                         .key("ai-clear"),
                 ),
-        )
-        .child(
+        );
+    // `/models` dropdown: reuse the connection test to fetch the model ids.
+    if s.ai.models_open {
+        let mut list = col()
+            .key("ai-models-list")
+            .w_full()
+            .gap(2.0)
+            .px(4.0)
+            .py(4.0)
+            .radius(6.0)
+            .fill(c.layer_02);
+        if s.ai.models.is_empty() {
+            list = list.child(
+                text("正在获取 /models …").font(k.ty.small).color(c.text_muted).px(4.0),
+            );
+        }
+        for (mi, model) in s.ai.models.iter().enumerate() {
+            let picked = model.clone();
+            list = list.child(
+                row()
+                    .key(format!("ai-model-{mi}"))
+                    .role("button")
+                    .w_full()
+                    .py(3.0)
+                    .px(5.0)
+                    .radius(4.0)
+                    .hover(c.hover)
+                    .on_press(move |s: &mut AppState| s.select_ai_model(&picked))
+                    .child(text(model.clone()).font(k.ty.small).color(c.text_base).truncate()),
+            );
+        }
+        panel = panel.child(list);
+    }
+    panel = panel.child(
+        row().w_full().items_center().gap(6.0).child(
+            Switch::new(s.ai.include_note)
+                .label("附加当前笔记")
+                .control_size(ControlSize::Small)
+                .on_toggle(|s: &mut AppState| s.ai.include_note = !s.ai.include_note)
+                .build(k)
+                .key("ai-include-note"),
+        ),
+    );
+    if has_reasoning {
+        panel = panel.child(
             row().w_full().items_center().gap(6.0).child(
-                Switch::new(s.ai.include_note)
-                    .label("附加当前笔记")
+                Switch::new(s.ai.show_reasoning)
+                    .label("显示推理过程")
                     .control_size(ControlSize::Small)
-                    .on_toggle(|s: &mut AppState| s.ai.include_note = !s.ai.include_note)
+                    .on_toggle(|s: &mut AppState| s.ai.show_reasoning = !s.ai.show_reasoning)
                     .build(k)
-                    .key("ai-include-note"),
+                    .key("ai-show-reasoning"),
             ),
-        )
-        .child(messages)
-        .child(input_row)
+        );
+    }
+    panel = panel.child(messages);
+    if !stats.is_empty() {
+        panel = panel.child(
+            text(stats)
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .wrap()
+                .wrap_anywhere()
+                .key("ai-stats"),
+        );
+    }
+    if let Some(notice) = &s.ai.notice {
+        panel = panel.child(
+            text(notice.clone())
+                .font(k.ty.small)
+                .color(c.text_accent)
+                .wrap()
+                .wrap_anywhere()
+                .key("ai-notice"),
+        );
+    }
+    panel.child(input_row)
 }
 
 fn submit_ai(s: &mut AppState) {

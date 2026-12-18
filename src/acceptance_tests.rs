@@ -320,6 +320,181 @@ fn ai_test_connection_lists_models_from_mock() {
     assert!(crate::ai::test_models(&format!("{}/v1", mock.base()), "").is_err());
 }
 
+// §17 + §22 reasoning_content is kept apart, usage and duration are recorded, and the
+// request carries temperature + stream_options.include_usage.
+#[test]
+fn ai_reasoning_usage_and_temperature_e2e() {
+    let mock = MockServer::start("tests/mock_sse_ai.py");
+    let root = tmp_dir("ai-reasoning");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("note.md"), "# Note\n\nbody\n").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.ai.base_url = format!("{}/v1", mock.base());
+    cfg.ai.api_key = "sk-test-not-real".into();
+    cfg.ai.model = "mock-model".into();
+    cfg.ai.max_tokens = 777;
+    cfg.ai.temperature = 0.25;
+    let mut rt = runtime_for(&app_dir, &vault, &cfg);
+    http_post(&format!("{}/__mock/mode?m=reasoning", mock.base()), "{}");
+    rt.update(|s, _| {
+        s.ai.include_note = false;
+        s.send_ai("请回答".into());
+    });
+    let mut ok = false;
+    for _ in 0..250 {
+        rt.frame(0.02);
+        if rt.state.ai.messages.last().is_some_and(|m| m.role == "assistant" && m.content == "这是带推理的回复。") {
+            ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ok, "reply not completed; messages={:?}", rt.state.ai.messages);
+    assert!(!rt.state.ai.streaming);
+    let last = rt.state.ai.messages.last().unwrap();
+    assert_eq!(last.reasoning, "先看用户意图，再组织回答。", "reasoning must be kept apart from content");
+    assert!(!last.content.contains("先看用户意图"), "reasoning must not leak into the answer");
+    let usage = rt.state.ai.usage.expect("usage from stream_options.include_usage");
+    assert_eq!(usage.total_tokens, 18);
+    assert_eq!(usage.prompt_tokens, 11);
+    assert!(rt.state.ai.duration_ms.is_some());
+    assert!(rt.state.ai.notice.is_none(), "a complete 回复 has no notice");
+    let raw = http_get(&format!("{}/__mock/requests", mock.base()));
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let body = &v["requests"][0]["body"];
+    assert_eq!(body["temperature"], 0.25);
+    assert_eq!(body["stream_options"]["include_usage"], true);
+    assert_eq!(body["max_tokens"], 777);
+    let _ = fs::remove_dir_all(&root);
+}
+
+// §18 empty content + finish_reason=length surfaces an explicit max_tokens error.
+#[test]
+fn ai_empty_content_with_length_finish_reports_max_tokens() {
+    let mock = MockServer::start("tests/mock_sse_ai.py");
+    let root = tmp_dir("ai-length");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.ai.base_url = format!("{}/v1", mock.base());
+    cfg.ai.api_key = "sk-test-not-real".into();
+    cfg.ai.model = "mock-model".into();
+    cfg.ai.max_tokens = 321;
+    let mut rt = runtime_for(&app_dir, &vault, &cfg);
+    http_post(&format!("{}/__mock/mode?m=length", mock.base()), "{}");
+    rt.update(|s, _| {
+        s.ai.include_note = false;
+        s.send_ai("被截断的问题".into());
+    });
+    let mut ok = false;
+    for _ in 0..250 {
+        rt.frame(0.02);
+        if rt.state.ai.messages.last().is_some_and(|m| m.error && m.content.contains("max_tokens 用尽")) {
+            ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ok, "expected a max_tokens error bubble; messages={:?}", rt.state.ai.messages);
+    assert!(!rt.state.ai.streaming);
+    let err = rt.state.ai.messages.last().unwrap().content.clone();
+    assert!(err.contains("321"), "error should name the limit: {err}");
+    let roles: Vec<bool> = rt.state.ai.messages.iter().map(|m| m.error).collect();
+    assert_eq!(roles, vec![false, true], "the empty placeholder must be replaced by the error");
+    assert_eq!(rt.state.ai.last_prompt.as_deref(), Some("被截断的问题"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+// §20 retrying after a failure re-sends the same prompt without duplicating bubbles.
+#[test]
+fn ai_retry_reuses_last_prompt_and_models_dropdown_selects() {
+    let root = tmp_dir("ai-retry");
+    let app_dir = root.join("app");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+    // No API key -> the request fails immediately, so retry is deterministic and offline.
+    let mut s = app_state(&app_dir, &vault, &Config::default());
+    s.send_ai("第一问".into());
+    assert_eq!(s.ai.last_prompt.as_deref(), Some("第一问"));
+    assert!(s.ai.messages.last().unwrap().error);
+    let before = s.ai.messages.len();
+    s.retry_ai();
+    assert_eq!(s.ai.messages.len(), before, "retry replaces the failed attempt, it does not stack bubbles");
+    assert_eq!(s.ai.messages.first().unwrap().content, "第一问");
+    assert!(s.ai.messages.last().unwrap().error);
+    assert!(s.ai.messages.last().unwrap().content.contains("API Key"));
+    let user_msgs = s.ai.messages.iter().filter(|m| m.role == "user").count();
+    assert_eq!(user_msgs, 1, "the prompt must not be duplicated");
+
+    // §23 picking a model from the /models dropdown updates config and persists it.
+    s.ai.models = vec!["mock-model".into(), "mock-reasoner".into()];
+    s.ai.models_open = true;
+    s.select_ai_model("mock-reasoner");
+    assert_eq!(s.config.ai.model, "mock-reasoner");
+    assert_eq!(s.edits.ai_model.text, "mock-reasoner");
+    assert!(!s.ai.models_open);
+    let disk = crate::state::load_config(&app_dir);
+    assert_eq!(disk.ai.model, "mock-reasoner");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// §16 + §23 temperature from the settings field is clamped and persisted; the model
+// dropdown is filled from the mock `/models` endpoint.
+#[test]
+fn ai_settings_temperature_and_models_fetch() {
+    let mock = MockServer::start("tests/mock_sse_ai.py");
+    let root = tmp_dir("ai-settings");
+    let app_dir = root.join("app");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.ai.base_url = format!("{}/v1", mock.base());
+    cfg.ai.api_key = "sk-test-not-real".into();
+    let mut s = app_state(&app_dir, &vault, &cfg);
+    assert_eq!(s.config.ai.temperature, crate::ai::DEFAULT_TEMPERATURE);
+    s.edits.ai_temperature = TextEdit::new("1.25");
+    crate::view::settings::apply_settings(&mut s);
+    assert_eq!(s.config.ai.temperature, 1.25);
+    let disk = crate::state::load_config(&app_dir);
+    assert_eq!(disk.ai.temperature, 1.25);
+    // Out-of-range and garbage values fall back to the default.
+    s.edits.ai_temperature = TextEdit::new("9");
+    crate::view::settings::apply_settings(&mut s);
+    assert_eq!(s.config.ai.temperature, 2.0);
+    s.edits.ai_temperature = TextEdit::new("abc");
+    crate::view::settings::apply_settings(&mut s);
+    assert_eq!(s.config.ai.temperature, crate::ai::DEFAULT_TEMPERATURE);
+
+    // The dropdown reuses `GET /models` through the connection test slot.
+    s.edits.ai_temperature = TextEdit::new("0.7");
+    let mut rt = Runtime::new(s, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    rt.frame(0.0);
+    rt.update(|s, _| s.toggle_ai_models());
+    let mut ok = false;
+    for _ in 0..250 {
+        rt.frame(0.02);
+        if rt.state.ai.models.len() == 2 {
+            ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ok, "models not fetched; models={:?} result={:?}", rt.state.ai.models, rt.state.ai_test_result);
+    assert_eq!(rt.state.ai.models, vec!["mock-model".to_string(), "mock-reasoner".to_string()]);
+    assert!(rt.state.ai.models_open);
+    rt.update(|s, _| s.select_ai_model("mock-reasoner"));
+    assert_eq!(rt.state.config.ai.model, "mock-reasoner");
+    let _ = fs::remove_dir_all(&root);
+}
+
 // §7 #7 MCP CRUD, connection to mock_mcp.py, bad command error, session-only enabled toggle.
 #[test]
 fn mcp_crud_connection_and_error_handling() {

@@ -3,29 +3,76 @@
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::skills::{skills_system_suffix, Skill};
 
 pub const BASE_SYSTEM_PROMPT: &str =
     "You are a helpful writing assistant inside RuneNote, an Obsidian-style markdown notes app. Answer concisely in the user's language.";
+/// Longest note body that is attached to the system prompt.
 pub const NOTE_CHAR_LIMIT: usize = 24_000;
+/// Sampling temperature used when the config does not provide a usable value.
+pub const DEFAULT_TEMPERATURE: f32 = 0.7;
+/// Highest temperature most OpenAI-compatible endpoints accept.
+pub const MAX_TEMPERATURE: f32 = 2.0;
+/// Chat history is trimmed to the most recent N messages …
+pub const HISTORY_MAX_MESSAGES: usize = 12;
+/// … and to at most this many characters in total.
+pub const HISTORY_CHAR_LIMIT: usize = 24_000;
+/// Connecting must never block the background thread for long.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A streaming reply may pause between chunks, so the read timeout is generous.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(90);
+/// Writing the request body (long notes) gets its own bound.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AiMessage {
     pub role: String,
     pub content: String,
+    /// Reasoning trace (`reasoning_content`) kept apart from the answer text.
+    pub reasoning: String,
     pub error: bool,
 }
 
 impl AiMessage {
     pub fn user(content: impl Into<String>) -> Self {
-        Self { role: "user".into(), content: content.into(), error: false }
+        Self { role: "user".into(), content: content.into(), reasoning: String::new(), error: false }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
-        Self { role: "assistant".into(), content: content.into(), error: false }
+        Self { role: "assistant".into(), content: content.into(), reasoning: String::new(), error: false }
     }
     pub fn error(content: impl Into<String>) -> Self {
-        Self { role: "assistant".into(), content: content.into(), error: true }
+        Self { role: "assistant".into(), content: content.into(), reasoning: String::new(), error: true }
+    }
+    pub fn with_reasoning(mut self, reasoning: impl Into<String>) -> Self {
+        self.reasoning = reasoning.into();
+        self
+    }
+}
+
+/// Token accounting as reported by the API (`usage` object).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub total_tokens: u32,
+}
+
+impl TokenUsage {
+    /// Read a `usage` object; returns `None` when it carries no token counts.
+    pub fn parse(v: &serde_json::Value) -> Option<Self> {
+        let num = |key: &str| v.get(key).and_then(|x| x.as_u64()).map(|x| x as u32);
+        let prompt = num("prompt_tokens");
+        let completion = num("completion_tokens");
+        let total = num("total_tokens");
+        if prompt.is_none() && completion.is_none() && total.is_none() {
+            return None;
+        }
+        let prompt = prompt.unwrap_or(0);
+        let completion = completion.unwrap_or(0);
+        let total = total.unwrap_or(prompt + completion);
+        Some(Self { prompt_tokens: prompt, completion_tokens: completion, total_tokens: total })
     }
 }
 
@@ -37,6 +84,19 @@ pub fn truncate_chars(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
+/// Temperature clamped into `0..=2`; non-finite or missing values fall back to [`DEFAULT_TEMPERATURE`].
+pub fn clamp_temperature(value: f32) -> f32 {
+    if !value.is_finite() {
+        return DEFAULT_TEMPERATURE;
+    }
+    value.clamp(0.0, MAX_TEMPERATURE)
+}
+
+/// Whether the note attached to the system prompt had to be cut at [`NOTE_CHAR_LIMIT`].
+pub fn note_truncated(note: &str) -> bool {
+    note.chars().count() > NOTE_CHAR_LIMIT
+}
+
 /// Base prompt + enabled skill bodies + optional current note (truncated to 24k chars).
 pub fn build_system_prompt(skills: &[Skill], current_note: Option<&str>) -> String {
     let mut s = BASE_SYSTEM_PROMPT.to_string();
@@ -44,28 +104,73 @@ pub fn build_system_prompt(skills: &[Skill], current_note: Option<&str>) -> Stri
     if let Some(note) = current_note {
         s.push_str("\n\n---\n\n# Current Note\n");
         s.push_str(truncate_chars(note, NOTE_CHAR_LIMIT));
+        if note_truncated(note) {
+            s.push_str(&format!("\n\n[已截断：当前笔记超过 {NOTE_CHAR_LIMIT} 字符，仅附上前 {NOTE_CHAR_LIMIT} 字符]"));
+        }
     }
     s
 }
 
+/// Most recent live (non-error) history that fits [`HISTORY_MAX_MESSAGES`] and
+/// [`HISTORY_CHAR_LIMIT`]. The newest message is kept even when it alone exceeds the
+/// character budget, truncated so the total stays within the limit.
+pub fn trim_history(history: &[AiMessage]) -> Vec<AiMessage> {
+    let live: Vec<&AiMessage> = history.iter().filter(|m| !m.error).collect();
+    let start = live.len().saturating_sub(HISTORY_MAX_MESSAGES);
+    let mut picked: Vec<AiMessage> = Vec::new();
+    let mut total = 0usize;
+    for m in live[start..].iter().rev() {
+        let chars = m.content.chars().count();
+        if total + chars > HISTORY_CHAR_LIMIT {
+            if picked.is_empty() {
+                let mut only = (*m).clone();
+                only.content = truncate_chars(&m.content, HISTORY_CHAR_LIMIT).to_string();
+                picked.push(only);
+            }
+            break;
+        }
+        total += chars;
+        picked.push((*m).clone());
+    }
+    picked.reverse();
+    picked
+}
+
 /// Body for `POST {base_url}/chat/completions`.
-pub fn build_request(model: &str, system_prompt: &str, history: &[AiMessage], prompt: &str, max_tokens: u32) -> serde_json::Value {
+pub fn build_request(
+    model: &str,
+    system_prompt: &str,
+    history: &[AiMessage],
+    prompt: &str,
+    max_tokens: u32,
+    temperature: f32,
+) -> serde_json::Value {
     let mut messages = vec![serde_json::json!({ "role": "system", "content": system_prompt })];
-    for m in history.iter().filter(|m| !m.error) {
+    for m in trim_history(history) {
         messages.push(serde_json::json!({ "role": m.role, "content": m.content }));
     }
     messages.push(serde_json::json!({ "role": "user", "content": prompt }));
+    let temperature = (clamp_temperature(temperature) as f64 * 100.0).round() / 100.0;
     serde_json::json!({
         "model": model,
         "stream": true,
         "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream_options": { "include_usage": true },
         "messages": messages
     })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SseEvent {
+    /// Answer text.
     Delta(String),
+    /// Reasoning trace (`reasoning_content` / `reasoning`), shown apart from the answer.
+    Reasoning(String),
+    /// The choice ended; carries `finish_reason` (`stop`, `length`, …).
+    Finish(String),
+    /// An `error` object delivered inside the stream.
+    Error(String),
     Done,
     Ignore,
 }
@@ -91,32 +196,129 @@ pub fn parse_sse_line(line: &str) -> SseEvent {
             .and_then(|m| m.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| msg.to_string());
-        return SseEvent::Delta(format!("\u{1}ERROR:{text}"));
+        return SseEvent::Error(text);
     }
-    let choices = v.get("choices").and_then(|c| c.as_array());
-    let Some(first) = choices.and_then(|c| c.first()) else { return SseEvent::Ignore };
-    let content = first
-        .get("delta")
+    let first = v.get("choices").and_then(|c| c.as_array()).and_then(|c| c.first());
+    let Some(first) = first else { return SseEvent::Ignore };
+    let delta = first.get("delta");
+    let message = first.get("message");
+    let content = delta
         .and_then(|d| d.get("content"))
         .and_then(|c| c.as_str())
-        .or_else(|| first.get("message").and_then(|m| m.get("content")).and_then(|c| c.as_str()))
+        .or_else(|| message.and_then(|m| m.get("content")).and_then(|c| c.as_str()))
         .or_else(|| first.get("text").and_then(|t| t.as_str()));
-    match content {
-        Some(c) if !c.is_empty() => SseEvent::Delta(c.to_string()),
-        _ => SseEvent::Ignore,
+    if let Some(c) = content.filter(|c| !c.is_empty()) {
+        return SseEvent::Delta(c.to_string());
     }
+    let reasoning = delta
+        .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
+        .and_then(|r| r.as_str())
+        .or_else(|| {
+            message
+                .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
+                .and_then(|r| r.as_str())
+        });
+    if let Some(r) = reasoning.filter(|r| !r.is_empty()) {
+        return SseEvent::Reasoning(r.to_string());
+    }
+    if let Some(f) = first.get("finish_reason").and_then(|f| f.as_str()).filter(|f| !f.is_empty()) {
+        return SseEvent::Finish(f.to_string());
+    }
+    SseEvent::Ignore
+}
+
+/// Token accounting carried by a `usage` object on any SSE line (usually the last one).
+pub fn extract_usage(line: &str) -> Option<TokenUsage> {
+    let payload = line.trim().strip_prefix("data:")?.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(payload).ok()?;
+    v.get("usage").and_then(TokenUsage::parse)
+}
+
+/// What a finished stream means for the user: an error (nothing usable came back) or a
+/// notice to show next to the reply.
+pub fn stream_outcome(content_len: usize, finish_reason: Option<&str>, max_tokens: u32) -> Result<Option<String>, String> {
+    let length = finish_reason == Some("length");
+    if content_len == 0 && length {
+        return Err(format!(
+            "AI 回复为空：max_tokens 用尽（当前 {max_tokens}）。请在设置 → AI 中调大 Max tokens 后重试"
+        ));
+    }
+    if length {
+        return Ok(Some(format!(
+            "回复被截断：max_tokens 用尽（当前 {max_tokens}），可在设置 → AI 中调大 Max tokens"
+        )));
+    }
+    Ok(None)
+}
+
+/// `820ms` / `3.4s` — compact duration for the stats line.
+pub fn format_duration(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    }
+}
+
+/// One-line stats under the reply: token usage plus wall-clock duration.
+pub fn stats_line(usage: Option<TokenUsage>, duration_ms: Option<u64>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(u) = usage {
+        parts.push(format!(
+            "tokens {}（提示 {} / 回复 {}）",
+            u.total_tokens, u.prompt_tokens, u.completion_tokens
+        ));
+    }
+    if let Some(ms) = duration_ms {
+        parts.push(format!("耗时 {}", format_duration(ms)));
+    }
+    parts.join(" · ")
 }
 
 #[derive(Default)]
 pub struct AiTask {
     pub delta: String,
+    /// Reasoning trace streamed alongside (or instead of) the answer text.
+    pub reasoning: String,
     pub done: bool,
     pub error: Option<String>,
+    /// Non-fatal hint (e.g. the reply was cut off by `max_tokens`).
+    pub notice: Option<String>,
+    pub usage: Option<TokenUsage>,
+    pub duration_ms: Option<u64>,
     pub cancel: Arc<AtomicBool>,
+}
+
+/// Agent carrying the connect / read / write timeouts used for every AI request.
+pub fn agent_with_timeouts(connect: Duration, read: Duration, write: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(connect)
+        .timeout_read(read)
+        .timeout_write(write)
+        .build()
+}
+
+/// The agent used in production: 10s connect, 90s read, 30s write.
+pub fn ai_agent() -> ureq::Agent {
+    agent_with_timeouts(CONNECT_TIMEOUT, READ_TIMEOUT, WRITE_TIMEOUT)
 }
 
 /// Synchronous streaming request used by the background thread and tests.
 pub fn run_chat_stream(
+    base_url: &str,
+    api_key: &str,
+    body: &serde_json::Value,
+    task: &Arc<Mutex<AiTask>>,
+) -> Result<String, String> {
+    chat_stream_with_agent(&ai_agent(), base_url, api_key, body, task)
+}
+
+/// [`run_chat_stream`] with an explicit agent (tests inject short timeouts).
+pub fn chat_stream_with_agent(
+    agent: &ureq::Agent,
     base_url: &str,
     api_key: &str,
     body: &serde_json::Value,
@@ -133,7 +335,8 @@ pub fn run_chat_stream(
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let payload = body.to_string();
     let cancel = task.lock().map(|t| t.cancel.clone()).unwrap_or_default();
-    let resp = ureq::post(&url)
+    let resp = agent
+        .post(&url)
         .set("Authorization", &format!("Bearer {}", api_key.trim()))
         .set("Content-Type", "application/json")
         .set("Accept", "text/event-stream")
@@ -159,15 +362,22 @@ pub fn run_chat_stream(
         }
     };
     let reader = BufReader::new(resp.into_reader());
+    let started = Instant::now();
     let mut full = String::new();
+    let mut reasoning = String::new();
+    let mut finish: Option<String> = None;
+    let mut usage: Option<TokenUsage> = None;
     for line in reader.lines() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         let Ok(line) = line else { break };
+        if let Some(u) = extract_usage(&line) {
+            usage = Some(u);
+        }
         match parse_sse_line(&line) {
-            SseEvent::Delta(d) if d.starts_with('\u{1}') => {
-                let msg = format!("AI 请求失败: {}", &d[2..]);
+            SseEvent::Error(text) => {
+                let msg = format!("AI 请求失败: {text}");
                 if let Ok(mut t) = task.lock() {
                     t.error = Some(msg.clone());
                     t.done = true;
@@ -180,15 +390,35 @@ pub fn run_chat_stream(
                     t.delta = full.clone();
                 }
             }
+            SseEvent::Reasoning(r) => {
+                reasoning.push_str(&r);
+                if let Ok(mut t) = task.lock() {
+                    t.reasoning = reasoning.clone();
+                }
+            }
+            SseEvent::Finish(f) => finish = Some(f),
             SseEvent::Done => break,
             SseEvent::Ignore => {}
         }
     }
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let max_tokens = body.get("max_tokens").and_then(|m| m.as_u64()).unwrap_or(0) as u32;
+    let outcome = stream_outcome(full.chars().count(), finish.as_deref(), max_tokens);
     if let Ok(mut t) = task.lock() {
         t.delta = full.clone();
+        t.reasoning = reasoning.clone();
+        t.usage = usage;
+        t.duration_ms = Some(duration_ms);
         t.done = true;
+        match &outcome {
+            Ok(notice) => t.notice = notice.clone(),
+            Err(msg) => t.error = Some(msg.clone()),
+        }
     }
-    Ok(full)
+    match outcome {
+        Ok(_) => Ok(full),
+        Err(msg) => Err(msg),
+    }
 }
 
 /// Spawn the streaming request on a background thread; state polls the shared task.
@@ -215,7 +445,8 @@ pub fn test_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String>
         return Err("未配置 API Key".into());
     }
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let resp = ureq::get(&url)
+    let resp = ai_agent()
+        .get(&url)
         .set("Authorization", &format!("Bearer {}", api_key.trim()))
         .call();
     let resp = match resp {
@@ -310,7 +541,46 @@ mod tests {
         let long = "x".repeat(30_000);
         let p = build_system_prompt(&[], Some(&long));
         let note_part = p.split("# Current Note\n").nth(1).unwrap();
-        assert_eq!(note_part.chars().count(), 24_000);
+        let body = note_part.split("\n\n[已截断").next().unwrap();
+        assert_eq!(body.chars().count(), 24_000);
+    }
+
+    // §16 temperature: clamped into range, carried in the request body.
+    #[test]
+    fn request_body_carries_clamped_temperature() {
+        let body = build_request("m", "sys", &[], "hi", 512, 0.35);
+        assert_eq!(body["temperature"], 0.35);
+        let hot = build_request("m", "sys", &[], "hi", 512, 9.0);
+        assert_eq!(hot["temperature"], 2.0);
+        let bad = build_request("m", "sys", &[], "hi", 512, f32::NAN);
+        assert_eq!(bad["temperature"], 0.7);
+        assert_eq!(clamp_temperature(f32::NAN), DEFAULT_TEMPERATURE);
+        assert_eq!(clamp_temperature(-1.0), 0.0);
+    }
+
+    // §26 the truncated note is called out in the system prompt.
+    #[test]
+    fn truncated_note_adds_notice_and_flag() {
+        let long = "x".repeat(30_000);
+        assert!(note_truncated(&long));
+        assert!(!note_truncated("short"));
+        let p = build_system_prompt(&[], Some(&long));
+        assert!(p.contains("已截断"));
+        let p2 = build_system_prompt(&[], Some("short"));
+        assert!(!p2.contains("已截断"));
+    }
+
+    // §24 combined skill bodies are capped and the cut is reported.
+    #[test]
+    fn skill_bodies_are_capped_and_notice_appended() {
+        let big = "y".repeat(15_000);
+        let skills = vec![skill("One", &big, true), skill("Two", &big, true)];
+        let p = build_system_prompt(&skills, None);
+        assert!(p.contains("# Skill: One"));
+        assert!(!p.contains("# Skill: Two"), "second skill must not push the prompt past the cap");
+        assert!(p.contains("已截断"));
+        let ok = build_system_prompt(&[skill("Small", "tiny", true)], None);
+        assert!(!ok.contains("已截断"));
     }
 
     #[test]
@@ -318,7 +588,7 @@ mod tests {
         let skills = vec![skill("Writer", "WRITE-SHORT", true)];
         let note = "NOTE-BODY-42";
         let sys = build_system_prompt(&skills, Some(note));
-        let body = build_request("mock-model", &sys, &[], "hello", 4096);
+        let body = build_request("mock-model", &sys, &[], "hello", 4096, 0.7);
         assert_eq!(body["model"], "mock-model");
         assert_eq!(body["stream"], true);
         let msgs = body["messages"].as_array().unwrap();
@@ -330,16 +600,55 @@ mod tests {
         assert_eq!(msgs[1]["content"], "hello");
     }
 
+    // §22 streaming requests ask for the usage object.
+    #[test]
+    fn request_body_requests_stream_usage() {
+        let body = build_request("m", "sys", &[], "hi", 512, 0.7);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+    }
+
     #[test]
     fn request_body_replays_history_in_order() {
         let hist = vec![AiMessage::user("u1"), AiMessage::assistant("a1"), AiMessage::error("err")];
-        let body = build_request("m", "sys", &hist, "u2", 4096);
+        let body = build_request("m", "sys", &hist, "u2", 4096, 0.7);
         let msgs = body["messages"].as_array().unwrap();
         let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, vec!["system", "user", "assistant", "user"]);
         assert_eq!(msgs[1]["content"], "u1");
         assert_eq!(msgs[2]["content"], "a1");
         assert_eq!(msgs[3]["content"], "u2");
+    }
+
+    // §21 history is trimmed to the last 12 messages.
+    #[test]
+    fn history_is_trimmed_to_last_12_messages() {
+        let hist: Vec<AiMessage> = (0..30).map(|i| AiMessage::user(format!("m{i}"))).collect();
+        let trimmed = trim_history(&hist);
+        assert_eq!(trimmed.len(), HISTORY_MAX_MESSAGES);
+        assert_eq!(trimmed.first().unwrap().content, "m18");
+        assert_eq!(trimmed.last().unwrap().content, "m29");
+        let body = build_request("m", "sys", &hist, "now", 4096, 0.7);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1 + HISTORY_MAX_MESSAGES + 1);
+    }
+
+    // §21 history is also trimmed to 24k characters, oldest dropped first.
+    #[test]
+    fn history_is_trimmed_to_24k_chars() {
+        let chunk = "z".repeat(6_000);
+        let hist: Vec<AiMessage> = (0..8).map(|_| AiMessage::user(chunk.clone())).collect();
+        let trimmed = trim_history(&hist);
+        let total: usize = trimmed.iter().map(|m| m.content.chars().count()).sum();
+        assert_eq!(trimmed.len(), 4, "4 x 6000 chars fit, the 5th would exceed 24k");
+        assert_eq!(total, HISTORY_CHAR_LIMIT);
+        // A single oversized message is truncated so the cap still holds.
+        let huge = vec![AiMessage::user("h".repeat(40_000))];
+        let trimmed = trim_history(&huge);
+        assert_eq!(trimmed.len(), 1);
+        assert_eq!(trimmed[0].content.chars().count(), HISTORY_CHAR_LIMIT);
+        // Nothing fits -> empty history, request still has the system + new prompt.
+        assert!(trim_history(&[]).is_empty());
+        assert!(trim_history(&[AiMessage::error("boom")]).is_empty());
     }
 
     #[test]
@@ -357,11 +666,79 @@ mod tests {
             match parse_sse_line(l) {
                 SseEvent::Delta(d) => out.push_str(&d),
                 SseEvent::Done => done = true,
-                SseEvent::Ignore => {}
+                _ => {}
             }
         }
         assert_eq!(out, "Hello Rune!");
         assert!(done);
+    }
+
+    // §17 reasoning_content is its own event, never folded into the answer text.
+    #[test]
+    fn sse_parser_keeps_reasoning_content_separate() {
+        let line = r#"data: {"choices":[{"delta":{"content":null,"reasoning_content":"先想一下"}}]}"#;
+        assert_eq!(parse_sse_line(line), SseEvent::Reasoning("先想一下".into()));
+        let alt = r#"data: {"choices":[{"delta":{"reasoning":"思考"}}]}"#;
+        assert_eq!(parse_sse_line(alt), SseEvent::Reasoning("思考".into()));
+        let msg = r#"data: {"choices":[{"message":{"content":"答","reasoning_content":"想"}}]}"#;
+        assert_eq!(parse_sse_line(msg), SseEvent::Delta("答".into()));
+        let reasoning_only = r#"data: {"choices":[{"message":{"reasoning_content":"想"}}]}"#;
+        assert_eq!(parse_sse_line(reasoning_only), SseEvent::Reasoning("想".into()));
+        let empty = r#"data: {"choices":[{"delta":{"content":null,"reasoning_content":null}}]}"#;
+        assert_eq!(parse_sse_line(empty), SseEvent::Ignore);
+    }
+
+    // §18 finish_reason is surfaced.
+    #[test]
+    fn sse_parser_reports_finish_reason() {
+        let line = r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#;
+        assert_eq!(parse_sse_line(line), SseEvent::Finish("length".into()));
+        let stop = r#"data: {"choices":[{"delta":{"content":""},"finish_reason":"stop"}]}"#;
+        assert_eq!(parse_sse_line(stop), SseEvent::Finish("stop".into()));
+        let streaming = r#"data: {"choices":[{"delta":{"content":"x"},"finish_reason":null}]}"#;
+        assert_eq!(parse_sse_line(streaming), SseEvent::Delta("x".into()));
+    }
+
+    // §18 empty content + finish_reason=length becomes a clear error.
+    #[test]
+    fn empty_content_with_length_finish_is_an_explicit_error() {
+        let err = stream_outcome(0, Some("length"), 512).unwrap_err();
+        assert!(err.contains("max_tokens 用尽"), "{err}");
+        assert!(err.contains("512"));
+        let notice = stream_outcome(120, Some("length"), 512).unwrap().unwrap();
+        assert!(notice.contains("max_tokens 用尽"));
+        assert!(stream_outcome(120, Some("stop"), 512).unwrap().is_none());
+        assert!(stream_outcome(0, Some("stop"), 512).unwrap().is_none());
+        assert!(stream_outcome(5, None, 512).unwrap().is_none());
+    }
+
+    // §22 usage objects are parsed out of the SSE stream.
+    #[test]
+    fn usage_is_extracted_from_sse_line() {
+        let line = r#"data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":34,"total_tokens":46}}"#;
+        assert_eq!(
+            extract_usage(line),
+            Some(TokenUsage { prompt_tokens: 12, completion_tokens: 34, total_tokens: 46 })
+        );
+        let derived = r#"data: {"usage":{"prompt_tokens":7,"completion_tokens":3}}"#;
+        let u = extract_usage(derived).unwrap();
+        assert_eq!(u.total_tokens, 10);
+        assert_eq!(extract_usage("data: [DONE]"), None);
+        assert_eq!(extract_usage(": keep-alive"), None);
+        assert_eq!(extract_usage(r#"data: {"choices":[]}"#), None);
+    }
+
+    // §22 stats line shows tokens and elapsed time.
+    #[test]
+    fn stats_line_formats_tokens_and_duration() {
+        let usage = TokenUsage { prompt_tokens: 80, completion_tokens: 43, total_tokens: 123 };
+        let line = stats_line(Some(usage), Some(3_400));
+        assert_eq!(line, "tokens 123（提示 80 / 回复 43） · 耗时 3.4s");
+        assert_eq!(stats_line(None, Some(820)), "耗时 820ms");
+        assert_eq!(stats_line(Some(usage), None), "tokens 123（提示 80 / 回复 43）");
+        assert_eq!(stats_line(None, None), "");
+        assert_eq!(format_duration(0), "0ms");
+        assert_eq!(format_duration(1_500), "1.5s");
     }
 
     #[test]
@@ -371,12 +748,49 @@ mod tests {
         assert_eq!(parse_sse_line("event: ping"), SseEvent::Ignore);
     }
 
+    // §17 error objects inside the stream surface as errors.
+    #[test]
+    fn sse_parser_surfaces_error_object() {
+        let line = r#"data: {"error":{"message":"rate limited"}}"#;
+        assert_eq!(parse_sse_line(line), SseEvent::Error("rate limited".into()));
+    }
+
     #[test]
     fn empty_api_key_sets_error_and_does_not_panic() {
         let task = spawn_chat("http://127.0.0.1:1/v1".into(), String::new(), serde_json::json!({}));
         let t = task.lock().unwrap();
         assert!(t.done);
         assert!(t.error.as_deref().unwrap().contains("API Key"));
+    }
+
+    // §19 a stalled server must not hang past the configured read timeout.
+    #[test]
+    fn stalled_server_hits_the_read_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(10));
+            }
+        });
+        let agent = agent_with_timeouts(Duration::from_millis(400), Duration::from_millis(400), Duration::from_millis(400));
+        let task = Arc::new(Mutex::new(AiTask::default()));
+        let body = serde_json::json!({ "model": "m", "max_tokens": 16 });
+        let started = Instant::now();
+        let res = chat_stream_with_agent(&agent, &format!("http://{addr}/v1"), "sk-x", &body, &task);
+        assert!(res.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5), "request must stop at the read timeout");
+        let t = task.lock().unwrap();
+        assert!(t.done);
+        assert!(t.error.as_deref().unwrap().contains("AI 请求失败"));
+    }
+
+    // §19 production timeouts match the documented values.
+    #[test]
+    fn production_timeouts_are_10s_connect_and_90s_read() {
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(READ_TIMEOUT, Duration::from_secs(90));
+        let _agent = ai_agent();
     }
 
     #[test]

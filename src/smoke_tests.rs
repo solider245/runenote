@@ -47,6 +47,7 @@ fn real_ai_gateway_smoke() {
         &[],
         "Reply with exactly: pong",
         4096,
+        crate::ai::DEFAULT_TEMPERATURE,
     );
     let task = crate::ai::spawn_chat(url, key, body);
     let deadline = Instant::now() + Duration::from_secs(180);

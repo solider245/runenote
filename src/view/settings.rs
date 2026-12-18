@@ -165,7 +165,7 @@ fn general_section(s: &AppState, k: &Kit) -> El {
 }
 
 fn ai_section(s: &AppState, k: &Kit) -> El {
-    col().w_full().gap(10.0)
+    let mut page = col().w_full().gap(10.0)
         .child(heading(k, "AI（OpenAI 兼容）"))
         .child(field_wrap(k, "Base URL", TextInput::new(&s.edits.ai_base_url)
             .width(None)
@@ -186,12 +186,53 @@ fn ai_section(s: &AppState, k: &Kit) -> El {
             .on_edit(|s: &mut AppState| &mut s.edits.ai_model)
             .on_change(|s: &mut AppState, _| apply_settings(s))
             .build(k).key("settings-ai-model"), None))
+        .child(
+            row().w_full().gap(8.0).items_center()
+                .child(Button::new("从 /models 选择").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| {
+                        apply_settings(s);
+                        s.toggle_ai_models();
+                    }).build(k).key("settings-ai-models-toggle"))
+                .child(text(format!("共 {} 个可选模型", s.ai.models.len()))
+                    .font(k.ty.small).color(k.c.text_faint).key("settings-ai-models-count")),
+        );
+    // Dropdown filled from `GET /models` (the same call the connection test uses).
+    if s.ai.models_open {
+        let mut list = col().key("settings-ai-models").w_full().gap(2.0).px(6.0).py(6.0).radius(6.0)
+            .fill(k.c.layer_02);
+        if s.ai.models.is_empty() {
+            list = list.child(text("正在获取 /models …").font(k.ty.small).color(k.c.text_muted));
+        }
+        for (i, model) in s.ai.models.iter().enumerate() {
+            let picked = model.clone();
+            list = list.child(
+                row()
+                    .key(format!("settings-ai-model-{i}"))
+                    .role("button")
+                    .w_full()
+                    .py(3.0)
+                    .px(5.0)
+                    .radius(4.0)
+                    .hover(k.c.hover)
+                    .on_press(move |s: &mut AppState| s.select_ai_model(&picked))
+                    .child(text(model.clone()).font(k.ty.small).color(k.c.text_base).truncate()),
+            );
+        }
+        page = page.child(list);
+    }
+    page
         .child(field_wrap(k, "Max tokens", TextInput::new(&s.edits.ai_max_tokens)
             .width(None)
             .placeholder("4096")
             .on_edit(|s: &mut AppState| &mut s.edits.ai_max_tokens)
             .on_change(|s: &mut AppState, _| apply_settings(s))
             .build(k).key("settings-ai-max-tokens"), Some("单次回复上限；推理模型建议 4096 以上，填 0/非数字会回落 4096")))
+        .child(field_wrap(k, "Temperature", TextInput::new(&s.edits.ai_temperature)
+            .width(None)
+            .placeholder("0.7")
+            .on_edit(|s: &mut AppState| &mut s.edits.ai_temperature)
+            .on_change(|s: &mut AppState, _| apply_settings(s))
+            .build(k).key("settings-ai-temperature"), Some("采样温度 0–2：越小越稳定、越大越发散；留空或越界回落到 0.7")))
         .child(
             row().w_full().gap(8.0).items_center()
                 .child(Button::new("测试连接").variant(ButtonVariant::Outline).control_size(ControlSize::Small)
@@ -204,7 +245,7 @@ fn ai_section(s: &AppState, k: &Kit) -> El {
                     None => text("调用 GET /models 验证连接").font(k.ty.small).color(k.c.text_faint).key("ai-test-result"),
                 }),
         )
-        .child(hint(k, "AI 只返回文本，不会写入任何文件。当前笔记正文超过 24000 字符时会被截断后附加到系统提示词。"))
+        .child(hint(k, "AI 只返回文本，不会写入任何文件。当前笔记正文超过 24000 字符时会被截断后附加到系统提示词，聊天历史只保留最近 12 条且总长不超过 24000 字符。"))
 }
 
 fn sync_section(s: &AppState, k: &Kit) -> El {
@@ -507,6 +548,13 @@ pub fn apply_settings(s: &mut AppState) {
         .ok()
         .filter(|v| *v > 0)
         .unwrap_or(4096);
+    s.config.ai.temperature = crate::ai::clamp_temperature(
+        e.ai_temperature
+            .text
+            .trim()
+            .parse::<f32>()
+            .unwrap_or(crate::ai::DEFAULT_TEMPERATURE),
+    );
     s.config.sync.endpoint = e.sync_endpoint.text.trim().to_string();
     s.config.sync.region = e.sync_region.text.trim().to_string();
     s.config.sync.bucket = e.sync_bucket.text.trim().to_string();
