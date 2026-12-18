@@ -165,6 +165,7 @@ fn scene_mcp(s: &mut AppState) {
     if let Some(first) = s.mcp.first_mut() {
         first.enabled = true;
         first.status = McpStatus::Connected(vec!["read_file".into(), "write_file".into()]);
+        first.last_ms = Some(124);
     }
 }
 
@@ -277,19 +278,9 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    // 4. MCP connection test result.
-    if let Some(slot) = s.mcp_task.clone() {
-        let taken = slot.lock().ok().and_then(|mut g| g.take());
-        if let Some((name, res)) = taken {
-            if let Some(srv) = s.mcp.iter_mut().find(|x| x.name == name) {
-                srv.status = match res {
-                    Ok(tools) => McpStatus::Connected(tools),
-                    Err(e) => McpStatus::Error(e),
-                };
-            }
-            s.mcp_task = None;
-            changed = true;
-        }
+    // 4. MCP connection test results (one task per server, see 「全部测试」).
+    if s.drain_mcp_tasks() {
+        changed = true;
     }
 
     // 5. AI streaming task.

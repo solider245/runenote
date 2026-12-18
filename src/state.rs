@@ -273,6 +273,26 @@ pub fn sync_state_path(dir: &Path) -> PathBuf {
     dir.join("sync-state.json")
 }
 
+/// Reveal `target` in the OS file manager (`open` / `explorer` / `xdg-open`). The spawn is
+/// fire-and-forget; only a failure to launch the launcher itself is reported.
+pub fn open_in_file_manager(target: &Path) -> Result<(), String> {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法启动文件管理器（{program}）: {e}"))
+}
+
 pub fn load_config(dir: &Path) -> Config {
     fs::read_to_string(config_path(dir))
         .ok()
@@ -645,25 +665,30 @@ pub struct BodyCacheEntry {
 
 pub struct McpForm {
     pub open: bool,
+    /// Name of the server being edited; `None` while creating a new one.
+    pub editing: Option<String>,
     pub name: TextEdit,
     pub command: TextEdit,
     pub args: TextEdit,
     pub env: TextEdit,
+    pub cwd: TextEdit,
 }
 
 impl Default for McpForm {
     fn default() -> Self {
         Self {
             open: false,
+            editing: None,
             name: TextEdit::new(""),
             command: TextEdit::new("python3"),
             args: TextEdit::new("tests/mock_mcp.py"),
             env: TextEdit::new(""),
+            cwd: TextEdit::new(""),
         }
     }
 }
 
-pub type McpTask = Arc<Mutex<Option<(String, Result<Vec<String>, String>)>>>;
+pub type McpTask = Arc<Mutex<Option<crate::mcp::McpTestOutcome>>>;
 pub type NotifySlot = Arc<Mutex<Option<Result<(), String>>>>;
 
 pub struct ReadyUpdate {
@@ -725,14 +750,23 @@ pub struct AppState {
     pub ai_test_result: Option<String>,
     pub mcp: Vec<McpServer>,
     pub mcp_form: McpForm,
-    pub mcp_task: Option<McpTask>,
+    /// In-flight connection tests (one per server, so 「全部测试」 can run them in parallel).
+    pub mcp_tasks: Vec<McpTask>,
+    pub mcp_import_open: bool,
+    pub mcp_import_text: TextEdit,
     pub skills: Vec<Skill>,
     pub skills_selected: Option<String>,
     pub skill_name: TextEdit,
     pub skill_desc: TextEdit,
     pub skill_body: TextEdit,
+    /// Editable slug (file name) of the selected skill; changing it renames the file.
+    pub skill_slug: TextEdit,
     pub skill_enabled: bool,
     pub skill_delete_confirm: bool,
+    pub skills_import_open: bool,
+    pub skills_import_dir: TextEdit,
+    pub skill_preview_open: bool,
+    pub skill_preview_text: String,
     pub theme: ThemePref,
     pub sync: SyncState,
     pub manifest: SyncManifest,
@@ -794,14 +828,21 @@ impl AppState {
             ai_test_result: None,
             mcp: Vec::new(),
             mcp_form: McpForm::default(),
-            mcp_task: None,
+            mcp_tasks: Vec::new(),
+            mcp_import_open: false,
+            mcp_import_text: TextEdit::new(""),
             skills: Vec::new(),
             skills_selected: None,
             skill_name: TextEdit::new(""),
             skill_desc: TextEdit::new(""),
             skill_body: TextEdit::new(""),
+            skill_slug: TextEdit::new(""),
             skill_enabled: false,
             skill_delete_confirm: false,
+            skills_import_open: false,
+            skills_import_dir: TextEdit::new(""),
+            skill_preview_open: false,
+            skill_preview_text: String::new(),
             sync: SyncState::default(),
             manifest: SyncManifest::default(),
             notify_result: None,
@@ -1491,10 +1532,66 @@ impl AppState {
             now = sk.enabled;
             let _ = skills::save_skill(&dir, sk);
         }
+        skills::sort_skills(&mut self.skills);
         if self.skills_selected.as_deref() == Some(slug) {
             self.skill_enabled = now;
         }
         self.set_toast(if now { "已启用 skill" } else { "已停用 skill" });
+    }
+
+    /// Turn every skill on or off in one go (the list is re-sorted so enabled ones stay on top).
+    pub fn set_all_skills_enabled(&mut self, enabled: bool) {
+        let dir = skills_dir(&self.app_dir);
+        let total = self.skills.len();
+        for sk in self.skills.iter_mut() {
+            sk.enabled = enabled;
+            let _ = skills::save_skill(&dir, sk);
+        }
+        skills::sort_skills(&mut self.skills);
+        if let Some(selected) = self.skills_selected.as_deref() {
+            let now = self.skills.iter().find(|s| s.slug == selected).map(|s| s.enabled);
+            if let Some(now) = now {
+                self.skill_enabled = now;
+            }
+        }
+        self.set_toast(if enabled {
+            format!("已启用全部 skill（{total} 个）")
+        } else {
+            format!("已停用全部 skill（{total} 个）")
+        });
+    }
+
+    pub fn open_skills_import(&mut self) {
+        self.skills_import_dir = TextEdit::new("");
+        self.skills_import_open = true;
+    }
+
+    /// Import every `SKILL.md` found (recursively) under the pasted directory.
+    pub fn apply_skills_import(&mut self) {
+        let raw = self.skills_import_dir.text.trim().to_string();
+        if raw.is_empty() {
+            self.set_toast("请填写要导入的目录路径");
+            return;
+        }
+        let dir = skills_dir(&self.app_dir);
+        match skills::import_dir(Path::new(&raw), &dir) {
+            Ok(report) => {
+                self.skills = skills::scan_skills(&dir);
+                if let Some(slug) = self.skills_selected.clone() {
+                    if self.skills.iter().any(|s| s.slug == slug) {
+                        self.select_skill(&slug);
+                    }
+                }
+                self.skills_import_open = false;
+                self.set_toast(report.message());
+            }
+            Err(e) => self.set_toast(format!("导入 skill 失败: {e}")),
+        }
+    }
+
+    pub fn open_skill_preview(&mut self) {
+        self.skill_preview_text = crate::ai::build_system_prompt(&self.skills, None);
+        self.skill_preview_open = true;
     }
 
     pub fn open_note_menu(&mut self, rel: &str) {
@@ -1518,17 +1615,37 @@ impl AppState {
             self.skill_name = TextEdit::new(&s.name);
             self.skill_desc = TextEdit::new(&s.description);
             self.skill_body = TextEdit::new(&s.body);
+            self.skill_slug = TextEdit::new(&s.slug);
             self.skill_enabled = s.enabled;
             self.skill_delete_confirm = false;
         }
     }
 
+    /// Save the editor fields. When the slug field changed, the skill file is renamed
+    /// (write the new file first, then delete the old one).
     pub fn save_selected_skill(&mut self) {
         let Some(slug) = self.skills_selected.clone() else { return };
         let dir = skills_dir(&self.app_dir);
+        let mut target_slug = slug.clone();
+        let wanted_slug = self.skill_slug.text.trim().to_string();
+        if !wanted_slug.is_empty() && wanted_slug != slug {
+            match skills::rename_skill(&dir, &slug, &wanted_slug) {
+                Ok(new_slug) => {
+                    if let Some(s) = self.skills.iter_mut().find(|s| s.slug == slug) {
+                        s.slug = new_slug.clone();
+                    }
+                    self.skills_selected = Some(new_slug.clone());
+                    target_slug = new_slug;
+                }
+                Err(e) => {
+                    self.set_toast(format!("改 slug 失败: {e}"));
+                    return;
+                }
+            }
+        }
         let mut saved_name = None;
         let mut err = None;
-        if let Some(s) = self.skills.iter_mut().find(|s| s.slug == slug) {
+        if let Some(s) = self.skills.iter_mut().find(|s| s.slug == target_slug) {
             s.name = self.skill_name.text.trim().to_string();
             s.description = self.skill_desc.text.trim().to_string();
             s.body = self.skill_body.text.clone();
@@ -1538,6 +1655,8 @@ impl AppState {
                 Err(e) => err = Some(e.to_string()),
             }
         }
+        self.skill_slug = TextEdit::new(&target_slug);
+        skills::sort_skills(&mut self.skills);
         if let Some(e) = err {
             self.set_toast(format!("保存 skill 失败: {e}"));
         } else if let Some(n) = saved_name {
@@ -1578,18 +1697,22 @@ impl AppState {
     pub fn open_mcp_form(&mut self, edit: Option<&McpServer>) {
         match edit {
             Some(server) => {
+                self.mcp_form.editing = Some(server.name.clone());
                 self.mcp_form.name = TextEdit::new(&server.name);
                 self.mcp_form.command = TextEdit::new(&server.command);
                 self.mcp_form.args = TextEdit::new(server.args.join(" "));
                 self.mcp_form.env = TextEdit::new(
                     server.env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"),
                 );
+                self.mcp_form.cwd = TextEdit::new(server.cwd.clone().unwrap_or_default());
             }
             None => {
+                self.mcp_form.editing = None;
                 self.mcp_form.name = TextEdit::new("");
                 self.mcp_form.command = TextEdit::new("python3");
                 self.mcp_form.args = TextEdit::new("tests/mock_mcp.py");
                 self.mcp_form.env = TextEdit::new("");
+                self.mcp_form.cwd = TextEdit::new("");
             }
         }
         self.mcp_form.open = true;
@@ -1605,6 +1728,9 @@ impl AppState {
         }
     }
 
+    /// Save the edit dialog. Creating never overwrites an existing entry: a taken name gets a
+    /// `-2`, `-3` … suffix. Editing keeps the original name as identity, and refuses to steal
+    /// another server's name.
     pub fn add_or_update_mcp_from_form(&mut self) {
         let name = self.mcp_form.name.text.trim().to_string();
         let command = self.mcp_form.command.text.trim().to_string();
@@ -1614,18 +1740,41 @@ impl AppState {
         }
         let args = mcp::parse_args_field(&self.mcp_form.args.text);
         let env = mcp::parse_env_field(&self.mcp_form.env.text);
-        if let Some(existing) = self.mcp.iter_mut().find(|s| s.name == name) {
-            existing.command = command;
-            existing.args = args;
-            existing.env = env;
-            existing.status = McpStatus::Untested;
-        } else {
-            self.mcp.push(McpServer::new(name.clone(), command, args, env));
-        }
+        let cwd = Some(self.mcp_form.cwd.text.trim().to_string()).filter(|c| !c.is_empty());
+        let saved = match self.mcp_form.editing.clone() {
+            Some(original) => {
+                let target = if name == original {
+                    original.clone()
+                } else if self.mcp.iter().any(|s| s.name == name) {
+                    self.set_toast(format!("名称已存在: {name}"));
+                    return;
+                } else {
+                    name.clone()
+                };
+                if let Some(existing) = self.mcp.iter_mut().find(|s| s.name == original) {
+                    existing.name = target.clone();
+                    existing.command = command;
+                    existing.args = args;
+                    existing.env = env;
+                    existing.cwd = cwd;
+                    existing.status = McpStatus::Untested;
+                    existing.last_ms = None;
+                }
+                target
+            }
+            None => {
+                let unique = mcp::unique_server_name(&self.mcp, &name);
+                let server = McpServer::new(unique.clone(), command, args, env)
+                    .with_cwd(cwd.clone().unwrap_or_default());
+                self.mcp.push(server);
+                unique
+            }
+        };
         self.mcp.sort_by(|a, b| a.name.cmp(&b.name));
         self.persist_mcp();
         self.mcp_form.open = false;
-        self.set_toast(format!("已保存 MCP server: {name}"));
+        self.mcp_form.editing = None;
+        self.set_toast(format!("已保存 MCP server: {saved}"));
     }
 
     pub fn delete_mcp(&mut self, name: &str) {
@@ -1634,21 +1783,97 @@ impl AppState {
         self.set_toast(format!("已删除 MCP server: {name}"));
     }
 
-    pub fn test_mcp(&mut self, name: &str) {
-        let Some(server) = self.mcp.iter().find(|s| s.name == name).cloned() else { return };
-        if let Some(s) = self.mcp.iter_mut().find(|s| s.name == name) {
-            s.status = McpStatus::Untested;
+    pub fn open_mcp_import(&mut self) {
+        self.mcp_import_text = TextEdit::new("");
+        self.mcp_import_open = true;
+    }
+
+    /// Parse the pasted JSON and merge it into mcp.json (same-name servers are updated in place).
+    pub fn apply_mcp_import(&mut self) {
+        let text = self.mcp_import_text.text.clone();
+        match mcp::parse_import_json(&text) {
+            Ok(incoming) => {
+                let (added, updated) = mcp::merge_servers(&mut self.mcp, incoming);
+                self.persist_mcp();
+                self.mcp_import_open = false;
+                self.set_toast(format!("已导入 MCP server：新增 {added} 个，更新 {updated} 个"));
+            }
+            Err(e) => self.set_toast(format!("导入失败: {e}")),
+        }
+    }
+
+    /// Start one connection test. Ignored while the same server is already being tested.
+    fn start_mcp_test(&mut self, index: usize) {
+        let Some(server) = self.mcp.get(index).cloned() else { return };
+        if server.status.is_testing() {
+            return;
+        }
+        if let Some(s) = self.mcp.get_mut(index) {
+            s.status = McpStatus::Testing;
         }
         let slot: McpTask = Arc::new(Mutex::new(None));
         let slot2 = Arc::clone(&slot);
-        let n = name.to_string();
+        let name = server.name.clone();
         std::thread::spawn(move || {
-            let res = mcp::test_connection(&server);
+            let outcome = mcp::run_test(&name, &server);
             if let Ok(mut s) = slot2.lock() {
-                *s = Some((n, res));
+                *s = Some(outcome);
             }
         });
-        self.mcp_task = Some(slot);
+        self.mcp_tasks.push(slot);
+    }
+
+    pub fn test_mcp(&mut self, name: &str) {
+        let Some(index) = self.mcp.iter().position(|s| s.name == name) else { return };
+        if self.mcp[index].status.is_testing() {
+            self.set_toast(format!("{name} 正在测试中…"));
+            return;
+        }
+        self.start_mcp_test(index);
+    }
+
+    /// Test every server that is not already being tested, in parallel.
+    pub fn test_all_mcp(&mut self) {
+        let targets: Vec<usize> = self
+            .mcp
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.status.is_testing())
+            .map(|(i, _)| i)
+            .collect();
+        if targets.is_empty() {
+            self.set_toast("没有可测试的 MCP server");
+            return;
+        }
+        let n = targets.len();
+        for index in targets {
+            self.start_mcp_test(index);
+        }
+        self.set_toast(format!("正在测试 {n} 个 MCP server…"));
+    }
+
+    /// Apply finished connection tests. Returns `true` when any server changed.
+    pub fn drain_mcp_tasks(&mut self) -> bool {
+        let mut changed = false;
+        let mut pending: Vec<McpTask> = Vec::new();
+        for slot in std::mem::take(&mut self.mcp_tasks) {
+            let taken = slot.lock().ok().and_then(|mut g| g.take());
+            match taken {
+                Some(outcome) => {
+                    if let Some(srv) = self.mcp.iter_mut().find(|x| x.name == outcome.name) {
+                        srv.status = match outcome.result {
+                            Ok(tools) => McpStatus::Connected(tools),
+                            Err(e) => McpStatus::Error(e),
+                        };
+                        srv.last_ms = Some(outcome.elapsed_ms);
+                        changed = true;
+                    }
+                }
+                None => pending.push(slot),
+            }
+        }
+        self.mcp_tasks = pending;
+        changed
     }
 
     pub fn start_update_check(&mut self, manual: bool) {

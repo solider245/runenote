@@ -592,6 +592,322 @@ fn skills_crud_toggle_and_persist_across_reload() {
     let _ = fs::remove_dir_all(&root);
 }
 
+// §7 #8 v0.2.0 (L3): name trim + de-duplication, cwd persisted, edit refuses to steal a name.
+#[test]
+fn mcp_form_trims_dedupes_names_and_persists_cwd() {
+    let root = tmp_dir("mcp-form");
+    let app_dir = root.join("app");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut s = app_state(&app_dir, &vault, &Config::default());
+
+    s.open_mcp_form(None);
+    s.mcp_form.name = TextEdit::new("  mock  ");
+    s.mcp_form.command = TextEdit::new("  python3  ");
+    s.mcp_form.args = TextEdit::new("tests/mock_mcp.py");
+    s.mcp_form.cwd = TextEdit::new("  /tmp/runenote-cwd  ");
+    s.add_or_update_mcp_from_form();
+    assert_eq!(s.mcp.len(), 1);
+    assert_eq!(s.mcp[0].name, "mock", "name must be trimmed");
+    assert_eq!(s.mcp[0].command, "python3");
+    assert_eq!(s.mcp[0].cwd.as_deref(), Some("/tmp/runenote-cwd"));
+
+    // Creating a second server with a taken name never overwrites the first one.
+    s.open_mcp_form(None);
+    s.mcp_form.name = TextEdit::new("mock");
+    s.mcp_form.command = TextEdit::new("node");
+    s.add_or_update_mcp_from_form();
+    assert_eq!(s.mcp.len(), 2);
+    assert_eq!(s.mcp.iter().map(|x| x.name.clone()).collect::<Vec<_>>(), vec!["mock", "mock-2"]);
+    assert_eq!(s.mcp[0].command, "python3");
+
+    // Editing keeps identity; renaming onto another server's name is rejected.
+    let second = s.mcp.iter().find(|x| x.name == "mock-2").cloned().unwrap();
+    s.open_mcp_form(Some(&second));
+    s.mcp_form.name = TextEdit::new("mock");
+    s.mcp_form.command = TextEdit::new("node18");
+    s.add_or_update_mcp_from_form();
+    assert!(s.mcp_form.open, "conflicting rename keeps the dialog open");
+    assert_eq!(s.mcp.iter().find(|x| x.name == "mock").unwrap().command, "python3");
+    assert_eq!(s.mcp.iter().find(|x| x.name == "mock-2").unwrap().command, "node");
+    // A free rename goes through.
+    s.mcp_form.name = TextEdit::new("renamed");
+    s.add_or_update_mcp_from_form();
+    assert!(s.mcp.iter().any(|x| x.name == "renamed" && x.command == "node18"));
+    assert!(!s.mcp.iter().any(|x| x.name == "mock-2"));
+
+    // cwd survives a reload from disk.
+    let raw = fs::read_to_string(crate::state::mcp_path(&app_dir)).unwrap();
+    assert!(raw.contains("\"cwd\": \"/tmp/runenote-cwd\""), "{raw}");
+    let reloaded = AppState::setup(app_dir.clone(), Some(vault.clone()));
+    assert_eq!(reloaded.mcp.iter().find(|x| x.name == "mock").unwrap().cwd.as_deref(), Some("/tmp/runenote-cwd"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+// §7 #8 v0.2.0 (L3): pasted JSON import merges into mcp.json.
+#[test]
+fn mcp_paste_import_merges_and_persists() {
+    let root = tmp_dir("mcp-import");
+    let app_dir = root.join("app");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut s = app_state(&app_dir, &vault, &Config::default());
+    s.mcp = vec![crate::mcp::McpServer {
+        extra: std::collections::BTreeMap::from([("type".to_string(), serde_json::json!("http"))]),
+        ..crate::mcp::McpServer::new("existing", "python3", vec!["old.py".into()], Default::default())
+    }];
+    s.persist_mcp();
+
+    s.open_mcp_import();
+    s.mcp_import_text = TextEdit::new(
+        r#"{"mcpServers":{"existing":{"command":"python3","args":["new.py"]},"fresh":{"command":"node","args":["srv.js"],"cwd":"/tmp"}}}"#,
+    );
+    s.apply_mcp_import();
+    assert!(!s.mcp_import_open);
+    assert_eq!(s.mcp.len(), 2);
+    let existing = s.mcp.iter().find(|x| x.name == "existing").unwrap();
+    assert_eq!(existing.args, vec!["new.py"]);
+    assert_eq!(existing.extra.get("type").and_then(|v| v.as_str()), Some("http"));
+    assert_eq!(s.mcp.iter().find(|x| x.name == "fresh").unwrap().cwd.as_deref(), Some("/tmp"));
+
+    let reloaded = AppState::setup(app_dir.clone(), Some(vault.clone()));
+    assert_eq!(reloaded.mcp.len(), 2);
+    assert!(reloaded.mcp.iter().any(|x| x.name == "fresh" && x.cwd.as_deref() == Some("/tmp")));
+
+    // Garbage input leaves mcp.json untouched and reports the failure.
+    s.open_mcp_import();
+    s.mcp_import_text = TextEdit::new("not json at all");
+    s.apply_mcp_import();
+    assert!(s.mcp_import_open, "failed import keeps the dialog open");
+    assert_eq!(s.mcp.len(), 2);
+    assert!(s.toast.as_deref().unwrap_or_default().contains("导入失败"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+// §7 #7 v0.2.0 (L3): 测试中 status blocks re-clicks, 全部测试 fans out, latency is recorded.
+#[test]
+fn mcp_connection_tests_report_testing_state_and_latency() {
+    let root = tmp_dir("mcp-test");
+    let app_dir = root.join("app");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut s = app_state(&app_dir, &vault, &Config::default());
+    let script = repo_root().join("tests/mock_mcp.py").to_string_lossy().to_string();
+    s.mcp = vec![
+        crate::mcp::McpServer::new("one", "python3", vec![script.clone()], Default::default()),
+        crate::mcp::McpServer::new("two", "python3", vec![script], Default::default()),
+        crate::mcp::McpServer::new("broken", "definitely-not-a-real-binary-xyz", vec![], Default::default()),
+    ];
+
+    let wait_for = |s: &mut AppState, names: &[&str]| {
+        for _ in 0..300 {
+            s.drain_mcp_tasks();
+            if names.iter().all(|n| s.mcp.iter().any(|x| x.name == *n && !x.status.is_testing() && x.status != crate::mcp::McpStatus::Untested)) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    };
+
+    // Single test marks the row 「测试中」 and ignores a second click while in flight.
+    s.test_mcp("one");
+    assert_eq!(s.mcp[0].status, crate::mcp::McpStatus::Testing);
+    assert_eq!(s.mcp[0].status.label(), "测试中…");
+    let tasks_after_first = s.mcp_tasks.len();
+    s.test_mcp("one");
+    assert_eq!(s.mcp_tasks.len(), tasks_after_first, "a second click must not spawn a second test");
+    assert!(wait_for(&mut s, &["one"]), "timed out waiting for the test result");
+    assert!(matches!(s.mcp[0].status, crate::mcp::McpStatus::Connected(_)));
+    assert!(s.mcp[0].last_ms.is_some(), "latency must be recorded");
+    assert!(s.mcp_tasks.is_empty());
+
+    // 全部测试 starts everything that is not already testing, successes and failures alike.
+    s.test_all_mcp();
+    assert!(s.mcp.iter().all(|x| x.status.is_testing()), "{:?}", s.mcp.iter().map(|x| x.status.clone()).collect::<Vec<_>>());
+    assert!(wait_for(&mut s, &["one", "two", "broken"]), "timed out waiting for the batch");
+    assert!(matches!(s.mcp.iter().find(|x| x.name == "two").unwrap().status, crate::mcp::McpStatus::Connected(_)));
+    let broken = s.mcp.iter().find(|x| x.name == "broken").unwrap();
+    assert!(matches!(broken.status, crate::mcp::McpStatus::Error(_)));
+    assert!(broken.last_ms.is_some());
+
+    // Nothing left to test: the batch call warns instead of spawning.
+    let empty = AppState::setup(root.join("app2"), Some(vault.clone()));
+    let mut empty = empty;
+    empty.test_all_mcp();
+    assert!(empty.mcp_tasks.is_empty());
+    assert!(empty.toast.as_deref().unwrap_or_default().contains("没有可测试"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+// §7 #8 v0.2.0 (L3): 全部启用/全部停用, enabled-first ordering, rename slug, dir import, preview.
+#[test]
+fn skills_batch_toggle_rename_import_and_preview() {
+    let root = tmp_dir("skills-l3");
+    let app_dir = root.join("app");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut s = app_state(&app_dir, &vault, &Config::default());
+    for name in ["Alpha", "Beta"] {
+        s.new_skill();
+        s.skill_name = TextEdit::new(name);
+        s.skill_body = TextEdit::new(format!("{name} body\n"));
+        s.save_selected_skill();
+    }
+    assert_eq!(s.skills.len(), 2);
+
+    // 全部启用 flips every skill and persists it.
+    s.set_all_skills_enabled(true);
+    assert!(s.skills.iter().all(|x| x.enabled));
+    let dir = crate::state::skills_dir(&app_dir);
+    for sk in &s.skills {
+        let disk = fs::read_to_string(crate::skills::skill_path(&dir, &sk.slug)).unwrap();
+        assert!(disk.contains("enabled: true"), "{disk}");
+    }
+    // Enabled skills sort before disabled ones.
+    let beta_slug = s.skills.iter().find(|x| x.name == "Beta").unwrap().slug.clone();
+    s.toggle_skill_by_slug(&beta_slug);
+    assert_eq!(s.skills.last().unwrap().slug, beta_slug, "disabled skill must sink to the end");
+
+    s.set_all_skills_enabled(false);
+    assert!(s.skills.iter().all(|x| !x.enabled));
+    assert!(!s.skill_enabled, "the editor toggle follows the selected skill");
+
+    // Editing the slug renames the file (new file written, old one deleted).
+    let alpha = s.skills.iter().find(|x| x.name == "Alpha").unwrap().slug.clone();
+    s.select_skill(&alpha);
+    s.skill_slug = TextEdit::new("alpha-renamed");
+    s.skill_enabled = true;
+    s.save_selected_skill();
+    assert!(!crate::skills::skill_path(&dir, &alpha).exists());
+    assert!(dir.join("alpha-renamed.md").is_file());
+    assert_eq!(s.skills_selected.as_deref(), Some("alpha-renamed"));
+    assert!(s.skills.iter().any(|x| x.slug == "alpha-renamed" && x.enabled));
+
+    // Batch import from a directory tree.
+    let src = root.join("imported");
+    fs::create_dir_all(src.join("nested/中文技能")).unwrap();
+    let long_body = format!("IMPORTED BODY\n{}\n", "x".repeat(600));
+    fs::write(
+        src.join("nested/中文技能/SKILL.md"),
+        format!("---\nname: 中文技能\ndescription: imported\nenabled: true\n---\n\n{long_body}"),
+    )
+    .unwrap();
+    s.open_skills_import();
+    s.skills_import_dir = TextEdit::new(src.to_string_lossy().to_string());
+    s.apply_skills_import();
+    assert!(!s.skills_import_open);
+    let imported = s.skills.iter().find(|x| x.name == "中文技能").expect("imported skill");
+    assert!(imported.slug.starts_with("skill-"), "Chinese dir names get a hashed slug: {}", imported.slug);
+    assert!(imported.body.contains("IMPORTED BODY"));
+    assert_eq!(s.skills.len(), 3);
+
+    // The system prompt preview includes the enabled skills and reports its length.
+    s.open_skill_preview();
+    assert!(s.skill_preview_open);
+    assert!(s.skill_preview_text.contains("# Skill: Alpha"));
+    assert!(s.skill_preview_text.contains("IMPORTED BODY"));
+    assert!(s.skill_preview_text.chars().count() > 500, "preview must be longer than the excerpt");
+    assert_eq!(crate::skills::preview_excerpt(&s.skill_preview_text, 500).chars().count(), 501);
+
+    // Stats: 2 of 3 enabled, characters counted.
+    let stats = crate::skills::stats(&s.skills);
+    assert_eq!(stats.total, 3);
+    assert_eq!(stats.enabled, 2);
+    assert!(stats.enabled_chars < stats.total_chars);
+    let _ = fs::remove_dir_all(&root);
+}
+
+// §7 #8 v0.2.0 (L3): the new MCP/Skill controls and dialogs build through the real view.
+#[test]
+fn mcp_and_skills_views_render_new_controls_and_dialogs() {
+    let root = tmp_dir("l3-view");
+    let app_dir = root.join("app");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+    let cfg = Config::default();
+    let mut rt = runtime_for(&app_dir, &vault, &cfg);
+    rt.frame(0.0);
+
+    // MCP view: header actions + collapsed tool chips.
+    let many_tools: Vec<String> = (1..=12).map(|i| format!("tool_{i}")).collect();
+    rt.update(|s, _| {
+        s.view = crate::state::View::Mcp;
+        let mut server = crate::mcp::McpServer::new("mock", "python3", vec!["tests/mock_mcp.py".into()], Default::default());
+        server.status = crate::mcp::McpStatus::Connected(many_tools.clone());
+        server.last_ms = Some(88);
+        s.mcp = vec![server];
+    });
+    rt.frame(0.0);
+    for key in ["mcp-test-all", "mcp-import", "mcp-open-dir", "mcp-test-mock", "mcp-tools-more-mock", "mcp-latency-mock"] {
+        assert!(rt.find(key).is_some(), "missing element: {key}");
+    }
+    // Expanding the chips keeps the toggle (now labelled 折叠).
+    rt.update(|s, _| {
+        if let Some(srv) = s.mcp.iter_mut().find(|x| x.name == "mock") {
+            srv.tools_expanded = true;
+        }
+    });
+    rt.frame(0.0);
+    assert!(rt.find("mcp-tools-more-mock").is_some());
+    // A server under test shows the disabled 「测试中…」 button.
+    rt.update(|s, _| {
+        s.mcp[0].status = crate::mcp::McpStatus::Testing;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("mcp-test-mock").is_some());
+    // Import dialog opens and closes without panicking.
+    rt.update(|s, _| s.open_mcp_import());
+    rt.frame(0.0);
+    assert!(rt.find("mcp-import-text").is_some());
+    assert!(rt.find("mcp-import-apply").is_some());
+    rt.update(|s, _| s.mcp_import_open = false);
+    rt.frame(0.0);
+
+    // Skills view: batch actions, stats, slug field, path buttons.
+    rt.update(|s, _| {
+        s.view = crate::state::View::Skills;
+        s.new_skill();
+        s.skill_name = TextEdit::new("Writer");
+        s.skill_enabled = true;
+        s.save_selected_skill();
+    });
+    rt.frame(0.0);
+    for key in [
+        "skill-stats-count",
+        "skill-stats-chars",
+        "skill-preview-open",
+        "skill-import-open",
+        "skill-enable-all",
+        "skill-disable-all",
+        "skill-slug",
+        "skill-copy-path",
+        "skill-open-dir",
+        "skill-file-path",
+    ] {
+        assert!(rt.find(key).is_some(), "missing element: {key}");
+    }
+    // Preview dialog renders the composed prompt.
+    rt.update(|s, _| s.open_skill_preview());
+    rt.frame(0.0);
+    assert!(rt.find("skill-preview-text").is_some());
+    assert!(rt.find("skill-preview-stats").is_some());
+    rt.update(|s, _| s.skill_preview_open = false);
+    rt.frame(0.0);
+    // Import dialog renders too.
+    rt.update(|s, _| s.open_skills_import());
+    rt.frame(0.0);
+    assert!(rt.find("skill-import-dir").is_some());
+    rt.update(|s, _| s.skills_import_open = false);
+    rt.frame(0.0);
+    let _ = fs::remove_dir_all(&root);
+}
+
 // §7 #9 + #15 palette, quick switch, daily note through the headless Runtime.
 #[test]
 fn headless_palette_quick_switch_and_daily_note() {
