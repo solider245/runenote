@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Full acceptance harness for RuneNote: build, tests, mocks, 11 screenshots, secret scan.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+mkdir -p out logs
+
+PIDS=()
+cleanup() {
+  for pid in "${PIDS[@]:-}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+}
+trap cleanup EXIT
+
+# 0. Ensure fixture git vault exists (.git is not tracked in the main repo).
+bash scripts/init-vault-git.sh
+
+# 1. Start Python stdlib mock servers.
+python3 tests/mock_sse.py 3435 >/dev/null 2>&1 & PIDS+=($!)
+python3 tests/mock_s3.py 9001 >/dev/null 2>&1 & PIDS+=($!)
+python3 tests/mock_tg.py 9002 >/dev/null 2>&1 & PIDS+=($!)
+sleep 0.5
+
+# 2. Build + check + tests (test output is kept as evidence).
+echo "== cargo check ==" | tee logs/acceptance.log
+cargo check --bin runenote 2>&1 | tee -a logs/acceptance.log | tail -3
+echo "== cargo test ==" | tee -a logs/acceptance.log
+set +e
+cargo test --bin runenote -- --nocapture > logs/cargo-test.log 2>&1
+TEST_STATUS=$?
+set -e
+grep -E "^\[sync\]|^\[git\]|test result:" logs/cargo-test.log | tee -a logs/acceptance.log
+if [ "$TEST_STATUS" -ne 0 ]; then
+  echo "cargo test FAILED (see logs/cargo-test.log)" >&2
+  tail -40 logs/cargo-test.log >&2
+  exit 1
+fi
+
+# 3. Build binary and render the 11 headless screenshots.
+cargo build --bin runenote 2>&1 | tail -1 | tee -a logs/acceptance.log
+curl -s -X POST http://127.0.0.1:9001/__mock/reset >/dev/null || true
+curl -s -X POST http://127.0.0.1:9002/__mock/reset >/dev/null || true
+rm -f out/tmp-*.png
+
+render() {
+  local scene="$1" file="$2"
+  RUNENOTE_APP_DIR=fixtures ./target/debug/runenote \
+    --vault fixtures/vault --scene "$scene" --snap "out/$file" \
+    >"logs/render-${scene}.log" 2>&1
+  echo "rendered out/$file (scene=$scene)" | tee -a logs/acceptance.log
+}
+
+render home 01-home.png
+render preview 02-preview.png
+render palette 03-palette.png
+render settings 04-settings.png
+render ai 05-ai.png
+render mcp 06-mcp.png
+render skills 07-skills.png
+render light 08-light.png
+render sync-settings 09-sync-settings.png
+render search 10-search.png
+render daily 11-daily.png
+
+# 4. Verify screenshots are PNGs >= 60KB.
+echo "== screenshot checks ==" | tee -a logs/acceptance.log
+for f in out/01-home.png out/02-preview.png out/03-palette.png out/04-settings.png \
+         out/05-ai.png out/06-mcp.png out/07-skills.png out/08-light.png \
+         out/09-sync-settings.png out/10-search.png out/11-daily.png; do
+  if [ ! -f "$f" ]; then echo "missing $f" >&2; exit 1; fi
+  size=$(wc -c < "$f" | tr -d ' ')
+  if [ "$size" -lt 61440 ]; then echo "$f too small ($size bytes)" >&2; exit 1; fi
+  file "$f" | grep -q "PNG image data" || { echo "$f is not a PNG" >&2; exit 1; }
+  echo "$f  $size bytes  $(file -b "$f")" | tee -a logs/acceptance.log
+done
+
+# 5. Secret scan: fixture placeholders & AWS example secret must never appear in out/ or logs.
+echo "== secret scan ==" | tee -a logs/acceptance.log
+if grep -R -a -n -E "fixture-secret-key|fixture-access-key|fixture-bot-token|wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY|sk-test-not-real|secret-key-value|sync-secret-value|tg-token-value" out logs 2>/dev/null; then
+  echo "SECRET LEAK DETECTED" >&2
+  exit 1
+fi
+echo "no plaintext credentials found in out/ or logs/" | tee -a logs/acceptance.log
+
+echo "ALL ACCEPTANCE CHECKS PASSED" | tee -a logs/acceptance.log
