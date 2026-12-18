@@ -1034,6 +1034,7 @@ fn s3_sync_e2e_two_rounds_and_conflict_delete_rules() {
         access_key: "fixture-access-key".into(),
         secret_key: "fixture-secret-key".into(),
         delete_remote: false,
+        ..SyncConfig::default()
     };
     let client = crate::sync::S3Client::from_config(&cfg);
     let mut manifest = crate::sync::SyncManifest::default();
@@ -1549,6 +1550,7 @@ fn l4_sync_config(base: &str, prefix: &str) -> SyncConfig {
         access_key: "fixture-access-key".into(),
         secret_key: "fixture-secret-key".into(),
         delete_remote: false,
+        ..SyncConfig::default()
     }
 }
 

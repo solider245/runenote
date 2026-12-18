@@ -3,7 +3,7 @@
 ## v0.2.0 — 2026-12-19
 
 86 条改进一次收口（清单剩余项，分组与 `docs/PLAN-v0.2.0-max-parallel-2026-12-19.md`
-一致），外加 `runenote serve` 同步中心。基线：`cargo test --bin runenote` ≥150 passed
+一致），外加 `runenote serve` 同步中心。基线：`cargo test --bin runenote` 255 passed
 (v0.1.2: 106)，`cargo check --bin runenote` 0 warnings；版本号 `0.2.0`。
 
 ### 核心：Vault / 编辑器 / 搜索 / 每日笔记 / 性能（L1）
@@ -78,10 +78,10 @@
 
 ### `runenote serve` 同步中心（Track S）
 
-- 同一个 `runenote` 二进制新增 `runenote serve` 子命令：无窗口 HTTP 服务，Bearer token 鉴权。
-- 服务端只做 vault 文件 + 权威 `seq` 变更日志 + `.runenote/history/` 快照；`/events?since=seq` 走 SSE 实时通知；删除墓碑默认保守（关闭）。
-- 客户端：设置里新增「Hub 同步」模式（`sync.mode=hub`），按 `since=seq` 拉取差异、推送本地修改，冲突仍生成 `*.conflict-*` 副本并排除同步，复用现有同步的 `SyncReport` / 取消 / 重试 / 日志能力。
-- 不做网页端、多账号或用户体系。
+- 同一个 `runenote` 二进制新增 `runenote serve --bind 127.0.0.1:8787 --data <dir> --token <token>`（token 也可用 `RUNENOTE_HUB_TOKEN`）：无窗口 HTTP 服务，`/api/*` 与 `/events` 走 Bearer token 鉴权（`/health` 开放）。
+- 服务端只做 vault 文件 + 权威 `seq` 变更日志（`.runenote/state.json`）+ `.runenote/history/<seq>/` 快照；`GET /events?since=seq` 走 SSE 实时通知；`PUT/DELETE /api/note?path=` 原子写/墓碑，默认保守不传播删除。
+- 客户端：设置 → 同步新增 Hub URL / Hub Token / 传播删除（`sync.hub_url` 非空即走 Hub 模式；`RUNENOTE_HUB_TOKEN` 可覆盖），按 `since=seq` 拉取差异、sha 比较推送本地修改，冲突仍生成 `*.conflict-*` 副本并排除同步（`sync.hub_delete` 默认关）。
+- 不做网页端、多账号或用户体系；协议与数据格式见 `docs/serve-hub.md`。
 
 ## v0.1.2 — 2026-12-18
 

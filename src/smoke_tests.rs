@@ -84,6 +84,7 @@ fn real_s3_smoke() {
         access_key: env_required("RUNENOTE_SMOKE_S3_ACCESS_KEY"),
         secret_key: env_required("RUNENOTE_SMOKE_S3_SECRET_KEY"),
         delete_remote: false,
+        ..crate::state::SyncConfig::default()
     };
     let client = crate::sync::S3Client::from_config(&cfg);
 

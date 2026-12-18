@@ -190,12 +190,13 @@ Settings added in v0.2.0 (all editable in the Settings UI; the app writes them i
 
 A headless HTTP server in the same binary (`runenote serve`) for people who don't want to sync their vault to object storage:
 
-- Single Bearer token; the server only keeps vault files, an authoritative `seq` change log and `.runenote/history/` snapshots.
-- The client switches Settings to "Hub sync" (`sync.mode=hub`), pulls diffs with `since=<seq>` and pushes local edits; `/events?since=seq` (SSE) provides live notifications.
-- Conflicts still produce local `*.conflict-*` copies that are excluded from sync; deletion tombstones are conservative (off by default).
+- Run: `runenote serve --bind 127.0.0.1:8787 --data <dir> --token <token>` (token also via `RUNENOTE_HUB_TOKEN`; `/health` is open, everything else needs Bearer auth).
+- The server only keeps vault files, an authoritative `seq` change log and `.runenote/history/<seq>/` snapshots; `GET /events?since=seq` provides SSE notifications.
+- The client fills Hub URL / Hub Token in Settings → Sync (`sync.hub_url` non-empty switches to Hub mode; `RUNENOTE_HUB_TOKEN` overrides), pulls diffs with `since=<seq>` and pushes local edits by sha comparison.
+- Conflicts still produce local `*.conflict-*` copies that are excluded from sync; deletion propagation is conservative (`sync.hub_delete` off by default).
 - Reuses the existing progress / cancel / retry / last-5-lines logging; no web UI, no multi-user or account system.
 
-> Design notes and data format: `docs/PLAN-v0.2.0-max-parallel-2026-12-19.md` §8.
+> Protocol, data format and extension points: `docs/serve-hub.md`.
 
 ## 10. Known limitations / non-goals
 

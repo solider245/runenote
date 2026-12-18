@@ -85,6 +85,13 @@ pub struct SyncConfig {
     /// Propagate a local delete to the bucket (off by default: deleting a note never
     /// removes the remote copy).
     pub delete_remote: bool,
+    /// `runenote serve` base URL (e.g. `http://127.0.0.1:8787`). Non-empty switches sync to
+    /// Hub mode and the S3 fields are ignored.
+    pub hub_url: String,
+    /// Bearer token for the hub (`RUNENOTE_HUB_TOKEN` overrides it when set).
+    pub hub_token: String,
+    /// Propagate deletions to/from the hub. Off by default (conservative: deletions stay local).
+    pub hub_delete: bool,
 }
 
 impl Default for SyncConfig {
@@ -98,6 +105,9 @@ impl Default for SyncConfig {
             access_key: String::new(),
             secret_key: String::new(),
             delete_remote: false,
+            hub_url: String::new(),
+            hub_token: String::new(),
+            hub_delete: false,
         }
     }
 }
@@ -109,11 +119,31 @@ impl SyncConfig {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| self.endpoint.clone())
     }
-    pub fn configured(&self) -> bool {
+    /// Hub sync is selected purely by `hub_url` being non-empty.
+    pub fn hub_mode(&self) -> bool {
+        !self.hub_url.trim().is_empty()
+    }
+    pub fn effective_hub_token(&self) -> String {
+        std::env::var(crate::hub::TOKEN_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| self.hub_token.clone())
+    }
+    pub fn hub_configured(&self) -> bool {
+        self.hub_mode() && !self.effective_hub_token().trim().is_empty()
+    }
+    pub fn s3_configured(&self) -> bool {
         !self.effective_endpoint().trim().is_empty()
             && !self.bucket.trim().is_empty()
             && !self.access_key.trim().is_empty()
             && !self.secret_key.trim().is_empty()
+    }
+    pub fn configured(&self) -> bool {
+        if self.hub_mode() {
+            self.hub_configured()
+        } else {
+            self.s3_configured()
+        }
     }
 }
 
@@ -620,7 +650,7 @@ impl SettingsSection {
         match self {
             SettingsSection::General => "通用",
             SettingsSection::Ai => "AI",
-            SettingsSection::Sync => "同步 (S3)",
+            SettingsSection::Sync => "同步",
             SettingsSection::Notify => "通知 (Telegram)",
             SettingsSection::Git => "Git",
             SettingsSection::About => "关于",
@@ -638,6 +668,8 @@ pub struct SettingsEdits {
     pub sync_prefix: TextEdit,
     pub sync_access_key: TextEdit,
     pub sync_secret_key: TextEdit,
+    pub sync_hub_url: TextEdit,
+    pub sync_hub_token: TextEdit,
     pub tg_token: TextEdit,
     pub tg_chat_id: TextEdit,
     pub ai_max_tokens: TextEdit,
@@ -659,6 +691,8 @@ impl SettingsEdits {
             sync_prefix: TextEdit::new(&cfg.sync.prefix),
             sync_access_key: TextEdit::new(&cfg.sync.access_key),
             sync_secret_key: TextEdit::new(&cfg.sync.secret_key),
+            sync_hub_url: TextEdit::new(&cfg.sync.hub_url),
+            sync_hub_token: TextEdit::new(&cfg.sync.hub_token),
             tg_token: TextEdit::new(&cfg.notify.bot_token),
             tg_chat_id: TextEdit::new(&cfg.notify.chat_id),
             ai_max_tokens: TextEdit::new(&cfg.ai.max_tokens.to_string()),

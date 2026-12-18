@@ -202,12 +202,13 @@ v0.2.0 新增的设置项（都能在设置界面里改，改完由应用写进 
 
 同一个二进制里的无窗口 HTTP 服务（`runenote serve`），给不想把 vault 同步到对象存储的人用：
 
-- 单 token Bearer 鉴权；服务端只做三件事：vault 文件、权威的 `seq` 变更日志、`.runenote/history/` 快照。
-- 客户端在设置里切到「Hub 同步」（`sync.mode=hub`），按 `since=<seq>` 拉差异、推送本地修改；`/events?since=seq`（SSE）做实时通知。
-- 冲突仍然生成 `*.conflict-*` 本地副本并排除同步；删除墓碑默认保守（关闭）。
+- 启动：`runenote serve --bind 127.0.0.1:8787 --data <dir> --token <token>`（token 也可用 `RUNENOTE_HUB_TOKEN`；`/health` 开放，其余 Bearer 鉴权）。
+- 服务端只做三件事：vault 文件、权威 `seq` 变更日志、`.runenote/history/<seq>/` 快照；`GET /events?since=seq` 提供 SSE 实时通知。
+- 客户端在 设置 → 同步 填 Hub URL / Hub Token（`sync.hub_url` 非空即走 Hub，`RUNENOTE_HUB_TOKEN` 可覆盖），按 `since=<seq>` 拉差异、sha 比较推送本地修改。
+- 冲突仍然生成 `*.conflict-*` 本地副本并排除同步；删除传播默认保守（`sync.hub_delete` 默认关）。
 - 复用现有同步的进度 / 取消 / 重试 / 最近 5 条日志；不做网页端、多账号或用户体系。
 
-> 设计取舍与数据格式见 `docs/PLAN-v0.2.0-max-parallel-2026-12-19.md` §8。
+> 协议、数据格式与扩展点见 `docs/serve-hub.md`。
 
 ## 10. 已知限制 / 非目标
 
