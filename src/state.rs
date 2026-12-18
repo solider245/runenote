@@ -262,7 +262,32 @@ pub fn load_config(dir: &Path) -> Config {
 
 /// Write a file readable/writable only by the current user (0600 on Unix). Used for
 /// files that can contain credentials (config.json, mcp.json).
+///
+/// Atomic (#87): the payload lands in a sibling `*.tmp` first and is then renamed over the
+/// target, so a crash, a full disk or a killed process can never truncate an existing config.
 pub fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = temp_sibling(path);
+    write_private_file_direct(&tmp, data)?;
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Sibling temp path used by [`write_private_file`] (same directory, so `rename` is atomic).
+fn temp_sibling(path: &Path) -> PathBuf {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let tmp = format!("{name}.{}.tmp", std::process::id());
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(tmp),
+        _ => PathBuf::from(tmp),
+    }
+}
+
+fn write_private_file_direct(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut opts = fs::OpenOptions::new();
     opts.create(true).write(true).truncate(true);
@@ -278,6 +303,7 @@ pub fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
+    f.flush()?;
     Ok(())
 }
 
@@ -382,6 +408,18 @@ use crate::vault::{self, NoteMeta, Vault};
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RUNE_PINNED_REV: &str = "6751b5f0a1494b9456f996237a08401c044f8633";
 
+/// Set by the `on_ready` hook once the first frame is on screen, so `poll` knows it may run the
+/// deferred vault scan (#71). Headless/test runs never set it and fall back to a short delay.
+static UI_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn mark_ui_ready() {
+    UI_READY.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn ui_ready() -> bool {
+    UI_READY.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Notes,
@@ -407,6 +445,49 @@ pub enum SearchMode {
     Title,
     Body,
 }
+
+/// File-tree ordering (#8): by name (default) or newest-modified first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeSort {
+    Name,
+    Recent,
+}
+
+impl Default for TreeSort {
+    fn default() -> Self {
+        TreeSort::Name
+    }
+}
+
+impl TreeSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            TreeSort::Name => "名称",
+            TreeSort::Recent => "最近修改",
+        }
+    }
+    pub fn toggled(self) -> Self {
+        match self {
+            TreeSort::Name => TreeSort::Recent,
+            TreeSort::Recent => TreeSort::Name,
+        }
+    }
+}
+
+/// Keyboard shortcut cheat sheet shown by the `keys-help` dialog (#83).
+pub const KEYS_HELP: &[(&str, &str)] = &[
+    ("⌘K / ⌘P", "命令面板"),
+    ("⌘O", "快速切换笔记"),
+    ("⌘T", "新建笔记"),
+    ("⌘D", "打开 / 新建今天的每日笔记"),
+    ("⌘S", "保存当前笔记"),
+    ("⌘E", "编辑 / 预览切换"),
+    ("⌘W", "关闭当前标签"),
+    ("⌘\\", "专注模式（隐藏左右栏）"),
+    ("⌘/", "快捷键一览"),
+    ("⌘,", "打开设置"),
+    ("Esc", "关闭弹窗 / 菜单"),
+];
 
 #[derive(Clone, Debug)]
 pub struct Tab {
@@ -678,10 +759,38 @@ pub struct AppState {
     pub note_menu_target: Option<String>,
     /// Parsed note bodies keyed by rel path, invalidated by (mtime, size) or explicit clears.
     pub body_cache: std::collections::HashMap<String, BodyCacheEntry>,
+    /// File-tree ordering (#8).
+    pub tree_sort: TreeSort,
+    /// Vault path whose scan was deferred past the first frame (#71).
+    pub vault_pending: Option<PathBuf>,
+    /// Timestamp of the last successful save, shown in the status bar (#84).
+    pub last_saved_at: Option<String>,
+    /// Focus mode hides the sidebar and right panel (#82).
+    pub focus_mode: bool,
+    /// Shortcut cheat sheet overlay (#83).
+    pub keys_help_open: bool,
+    /// Tab context menu (#80).
+    pub tab_menu_open: bool,
+    pub tab_menu_target: Option<u64>,
+    /// Debounce marker for the external-change check after the window regains focus (#76).
+    pub focus_check_at: Option<f64>,
+    /// Fingerprint of the last vault scan, used to detect external modifications (#76).
+    pub vault_sig: Option<u64>,
 }
 
 impl AppState {
     pub fn setup(app_dir: PathBuf, vault_override: Option<PathBuf>) -> Self {
+        Self::setup_inner(app_dir, vault_override, false)
+    }
+
+    /// Startup path used by the real app (#71): everything except the vault scan is ready, so
+    /// frame one can paint the shell while the (potentially slow) scan runs later via
+    /// [`Self::flush_pending_vault`] — driven by `on_ready` + `poll`.
+    pub fn setup_shell(app_dir: PathBuf, vault_override: Option<PathBuf>) -> Self {
+        Self::setup_inner(app_dir, vault_override, true)
+    }
+
+    fn setup_inner(app_dir: PathBuf, vault_override: Option<PathBuf>, defer_vault: bool) -> Self {
         let config = load_config(&app_dir);
         let edits = SettingsEdits::from_config(&config);
         let left_width = config.left_width.max(120.0);
@@ -741,6 +850,15 @@ impl AppState {
             note_menu_open: false,
             note_menu_target: None,
             body_cache: std::collections::HashMap::new(),
+            tree_sort: TreeSort::Name,
+            vault_pending: None,
+            last_saved_at: None,
+            focus_mode: false,
+            keys_help_open: false,
+            tab_menu_open: false,
+            tab_menu_target: None,
+            focus_check_at: None,
+            vault_sig: None,
         };
         s.mcp = mcp::load_mcp(&mcp_path(&s.app_dir));
         s.skills = skills::scan_skills(&skills_dir(&s.app_dir));
@@ -752,8 +870,21 @@ impl AppState {
         let vault_path = vault_override
             .or_else(|| s.config.vault_path.as_ref().map(PathBuf::from))
             .unwrap_or_else(|| default_vault_path());
-        let _ = s.open_vault(&vault_path);
+        if defer_vault {
+            s.vault_pending = Some(vault_path);
+        } else {
+            let _ = s.open_vault(&vault_path);
+        }
         s
+    }
+
+    /// Run the vault scan that [`Self::setup_shell`] deferred (#71). Returns true when a scan ran.
+    pub fn flush_pending_vault(&mut self) -> bool {
+        let Some(path) = self.vault_pending.take() else { return false };
+        if let Err(e) = self.open_vault(&path) {
+            self.set_toast(format!("打开 vault 失败: {e}"));
+        }
+        true
     }
 
     pub fn persist_config(&self) {
@@ -784,6 +915,7 @@ impl AppState {
         self.git.last_commit = if self.git.is_repo { crate::git::last_commit_short(path) } else { None };
         self.git.auto_commit = self.config.git.auto_commit && self.git.is_repo;
         self.body_cache.clear();
+        self.vault_sig = Some(scan_signature(path));
         self.refresh_search();
         if self.tabs.is_empty() {
             let welcome = {
@@ -811,6 +943,7 @@ impl AppState {
         if self.git.is_repo {
             self.git.last_commit = crate::git::last_commit_short(&root);
         }
+        self.vault_sig = Some(scan_signature(&root));
         self.refresh_backlinks();
     }
 
@@ -989,7 +1122,22 @@ impl AppState {
         let _ = vault::write_note(&root, &name, &content);
         self.refresh_vault();
         self.open_note(&name);
+        // #78: the new note opens with the caret in the editor, ready to type.
+        self.focus_editor_at_end();
         Some(name)
+    }
+
+    /// Put keyboard focus in the editor buffer with the caret at the end of the text.
+    pub fn focus_editor_at_end(&mut self) {
+        if let Some(idx) = self.active_tab {
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                tab.mode = EditorMode::Edit;
+            }
+        }
+        self.editor.focused = true;
+        let end = self.editor.text.len();
+        self.editor.anchor = end;
+        self.editor.focus = end;
     }
 
     pub fn new_folder(&mut self) {
@@ -1073,6 +1221,7 @@ impl AppState {
 
     fn after_save(&mut self, note_name: &str, _rel: &str) {
         self.set_toast("已保存");
+        self.last_saved_at = Some(chrono::Local::now().format("%H:%M:%S").to_string());
         self.refresh_backlinks();
         if self.config.git.auto_commit && self.git.is_repo {
             self.git.pending = Some((note_name.to_string(), f64::NEG_INFINITY));
@@ -1245,8 +1394,137 @@ impl AppState {
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some(msg.into());
+        // Toasts can echo server errors, so credentials never reach the screen (#86).
+        self.toast = Some(crate::log::redact(&msg.into()));
         self.toast_until = None;
+    }
+
+    // --- #8 file tree ordering ------------------------------------------------
+
+    pub fn toggle_tree_sort(&mut self) {
+        self.tree_sort = self.tree_sort.toggled();
+        self.set_toast(format!("文件树排序: {}", self.tree_sort.label()));
+    }
+
+    // --- #79 clipboard helpers ------------------------------------------------
+
+    /// `[[title]]` wikilink text for a note.
+    pub fn copy_wikilink_for(&self, rel: &str) -> String {
+        let title = Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or(rel);
+        format!("[[{title}]]")
+    }
+
+    /// Absolute on-disk path for a note (vault root joined with the relative path).
+    pub fn copy_path_for(&self, rel: &str) -> String {
+        match &self.vault {
+            Some(v) => v.root.join(rel).to_string_lossy().to_string(),
+            None => rel.to_string(),
+        }
+    }
+
+    // --- #80 tab context menu -------------------------------------------------
+
+    pub fn open_tab_menu(&mut self, id: u64) {
+        self.tab_menu_target = Some(id);
+        self.tab_menu_open = true;
+    }
+
+    pub fn close_tab_menu(&mut self) {
+        self.tab_menu_open = false;
+        self.tab_menu_target = None;
+    }
+
+    fn tab_index_for(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    /// Close every tab except `id`.
+    pub fn close_other_tabs(&mut self, id: u64) {
+        let Some(keep) = self.tab_index_for(id) else {
+            self.close_tab_menu();
+            return;
+        };
+        for idx in (0..self.tabs.len()).rev() {
+            if idx != keep {
+                self.close_tab(idx);
+            }
+        }
+        self.close_tab_menu();
+    }
+
+    /// Close every tab to the right of `id`.
+    pub fn close_tabs_right(&mut self, id: u64) {
+        let Some(keep) = self.tab_index_for(id) else {
+            self.close_tab_menu();
+            return;
+        };
+        for idx in (keep + 1..self.tabs.len()).rev() {
+            self.close_tab(idx);
+        }
+        self.close_tab_menu();
+    }
+
+    // --- #81 empty search -----------------------------------------------------
+
+    pub fn clear_search(&mut self) {
+        self.search.query = TextEdit::new("");
+        self.search.body_hits.clear();
+        self.search.pending_at = None;
+    }
+
+    // --- #82 focus mode / #83 shortcut cheat sheet ----------------------------
+
+    pub fn toggle_focus_mode(&mut self) {
+        self.focus_mode = !self.focus_mode;
+        self.set_toast(if self.focus_mode { "专注模式：已隐藏左右栏（⌘\\ 退出）" } else { "专注模式已关闭" });
+    }
+
+    pub fn open_keys_help(&mut self) {
+        self.keys_help_open = true;
+    }
+
+    pub fn close_keys_help(&mut self) {
+        self.keys_help_open = false;
+    }
+
+    // --- #76 external modification detection ----------------------------------
+
+    /// Ask `poll` to re-check the vault on disk after the window regains focus.
+    pub fn request_focus_check(&mut self) {
+        self.focus_check_at = Some(f64::NEG_INFINITY);
+    }
+
+    /// Re-scan when the vault changed underneath us (edited by another program). Dirty tabs are
+    /// left alone so unsaved edits are never thrown away. Returns true when a refresh happened.
+    pub fn check_external_changes(&mut self) -> bool {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            self.vault_sig = None;
+            return false;
+        };
+        let sig = scan_signature(&root);
+        if self.vault_sig.is_none() {
+            self.vault_sig = Some(sig);
+            return false;
+        }
+        if self.vault_sig == Some(sig) {
+            return false;
+        }
+        if self.tabs.iter().any(|t| t.dirty) {
+            // Keep the stale signature so the next focus check retries once edits are saved.
+            return false;
+        }
+        self.refresh_vault();
+        crate::log::log_line(&self.app_dir, "检测到外部修改，已刷新 vault");
+        self.set_toast("检测到外部修改，已刷新 vault");
+        true
+    }
+
+    /// Status-bar text for the last successful save (#84).
+    pub fn last_saved_label(&self) -> String {
+        match &self.last_saved_at {
+            Some(t) => format!("上次保存 {t}"),
+            None => "尚未保存".to_string(),
+        }
     }
 
     pub fn select_skill(&mut self, slug: &str) {
@@ -1664,6 +1942,9 @@ impl AppState {
             }
             "quick-open" => self.quick_open = true,
             "palette" => self.palette_open = true,
+            "focus-mode" => self.toggle_focus_mode(),
+            "keys-help" => self.open_keys_help(),
+            "tree-sort" => self.toggle_tree_sort(),
             _ => {}
         }
     }
@@ -1685,6 +1966,9 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("daily", "打开/新建今天的每日笔记", "⌘D"),
     ("quick-open", "快速切换", "⌘O"),
     ("palette", "命令面板", "⌘K"),
+    ("focus-mode", "专注模式（隐藏左右栏）", "⌘\\"),
+    ("keys-help", "快捷键一览", "⌘/"),
+    ("tree-sort", "切换文件树排序（名称/最近修改）", ""),
 ];
 
 pub fn filtered_commands(query: &str) -> Vec<(&'static str, &'static str, &'static str)> {
@@ -1740,7 +2024,14 @@ pub enum TreeRow {
     Note { rel: String, title: String, depth: usize },
 }
 
+/// File-tree rows in the default (name) order.
 pub fn tree_rows(v: &Vault) -> Vec<TreeRow> {
+    tree_rows_sorted(v, TreeSort::Name)
+}
+
+/// File-tree rows ordered by [`TreeSort`] (#8): directories stay alphabetical, notes are either
+/// alphabetical by title or newest-modified first.
+pub fn tree_rows_sorted(v: &Vault, sort: TreeSort) -> Vec<TreeRow> {
     let mut rows = Vec::new();
     let mut children_dirs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut children_notes: BTreeMap<String, Vec<&NoteMeta>> = BTreeMap::new();
@@ -1761,6 +2052,7 @@ pub fn tree_rows(v: &Vault) -> Vec<TreeRow> {
         v: &Vault,
         dirs: &BTreeMap<String, Vec<String>>,
         notes: &BTreeMap<String, Vec<&NoteMeta>>,
+        sort: TreeSort,
         rows: &mut Vec<TreeRow>,
     ) {
         if let Some(ds) = dirs.get(parent) {
@@ -1770,20 +2062,80 @@ pub fn tree_rows(v: &Vault) -> Vec<TreeRow> {
                 let expanded = v.expanded_dirs.contains(&d);
                 rows.push(TreeRow::Dir { rel: d.clone(), depth, expanded });
                 if expanded {
-                    visit(&d, depth + 1, v, dirs, notes, rows);
+                    visit(&d, depth + 1, v, dirs, notes, sort, rows);
                 }
             }
         }
         if let Some(ns) = notes.get(parent) {
             let mut ns = ns.clone();
-            ns.sort_by(|a, b| a.title.cmp(&b.title));
+            match sort {
+                TreeSort::Name => ns.sort_by(|a, b| a.title.cmp(&b.title)),
+                // Newest first; ties fall back to the title so the order is deterministic.
+                TreeSort::Recent => {
+                    let mut keyed: Vec<(i64, &NoteMeta)> = ns
+                        .iter()
+                        .map(|n| (note_mtime_ns(&v.root, &n.rel), *n))
+                        .collect();
+                    keyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+                    ns = keyed.into_iter().map(|(_, n)| n).collect();
+                }
+            }
             for n in ns {
                 rows.push(TreeRow::Note { rel: n.rel.clone(), title: n.title.clone(), depth });
             }
         }
     }
-    visit("", 0, v, &children_dirs, &children_notes, &mut rows);
+    visit("", 0, v, &children_dirs, &children_notes, sort, &mut rows);
     rows
+}
+
+/// Modification time of a note in nanoseconds since the Unix epoch (0 when unavailable).
+fn note_mtime_ns(root: &Path, rel: &str) -> i64 {
+    fs::metadata(root.join(rel))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+/// Cheap fingerprint of the vault contents (relative path + mtime + size of every `.md`), used to
+/// notice edits made by other programs (#76). Ignores hidden entries like [`vault::scan`].
+pub fn scan_signature(root: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut entries: Vec<(String, u64, u64)> = Vec::new();
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, u64, u64)>) {
+        let Ok(read) = fs::read_dir(dir) else { return };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+            if vault::is_ignored_component(name) {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("md") {
+                let rel = path
+                    .strip_prefix(root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let meta = fs::metadata(&path).ok();
+                let mtime = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                out.push((rel, mtime, len));
+            }
+        }
+    }
+    walk(root, root, &mut entries);
+    entries.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    entries.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[cfg(test)]
@@ -1803,5 +2155,316 @@ mod tree_rows_tests {
             TreeRow::Note { rel, .. } => format!("N:{rel}"),
         }).collect();
         assert!(labels.iter().any(|l| l == "N:文件夹/嵌套.md"), "{labels:?}");
+    }
+}
+
+#[cfg(test)]
+mod ui_robust_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("runenote-ui-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn state_with_vault(name: &str) -> (PathBuf, AppState) {
+        let root = tmp(name);
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let s = AppState::setup(app_dir, Some(vault_dir));
+        (root, s)
+    }
+
+    // #87 atomic config write: no temp file survives, content is complete.
+    #[test]
+    fn config_write_is_atomic_and_leaves_no_temp_files() {
+        let dir = tmp("atomic");
+        let mut cfg = Config::default();
+        cfg.theme = ThemePref::Dark;
+        save_config(&dir, &cfg).unwrap();
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        assert_eq!(load_config(&dir), cfg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // #87 a failed write must never truncate the config that is already on disk.
+    #[cfg(unix)]
+    #[test]
+    fn config_write_failure_keeps_previous_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("atomic-fail");
+        let mut cfg = Config::default();
+        cfg.theme = ThemePref::Dark;
+        save_config(&dir, &cfg).unwrap();
+        let before = fs::read_to_string(config_path(&dir)).unwrap();
+
+        let mut broken = Config::default();
+        broken.theme = ThemePref::Light;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let res = save_config(&dir, &broken);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(res.is_err(), "write into a read-only dir must fail");
+        assert_eq!(fs::read_to_string(config_path(&dir)).unwrap(), before);
+        assert_eq!(load_config(&dir).theme, ThemePref::Dark);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // #8 sorting the tree by "recently modified" puts the newest note first.
+    #[test]
+    fn tree_rows_recent_sort_puts_the_newest_note_first() {
+        let root = tmp("sort");
+        fs::write(root.join("old.md"), "old").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(root.join("new.md"), "new").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(root.join("newest.md"), "newest").unwrap();
+        let (notes, dirs) = vault::scan(&root);
+        let v = Vault { root: root.clone(), notes, dirs, expanded_dirs: BTreeSet::new() };
+
+        let titles = |rows: Vec<TreeRow>| -> Vec<String> {
+            rows.into_iter()
+                .filter_map(|r| match r {
+                    TreeRow::Note { title, .. } => Some(title),
+                    _ => None,
+                })
+                .collect()
+        };
+        let by_name = titles(tree_rows(&v));
+        assert_eq!(by_name, vec!["new", "newest", "old"], "name order is alphabetical");
+        let by_recent = titles(tree_rows_sorted(&v, TreeSort::Recent));
+        assert_eq!(by_recent, vec!["newest", "new", "old"], "recent order is newest first");
+        assert_eq!(TreeSort::Name.toggled(), TreeSort::Recent);
+        assert_eq!(TreeSort::Recent.toggled(), TreeSort::Name);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #8 toggling from state flips the sort and toasts the new mode.
+    #[test]
+    fn toggle_tree_sort_switches_between_name_and_recent() {
+        let (root, mut s) = state_with_vault("toggle-sort");
+        assert_eq!(s.tree_sort, TreeSort::Name);
+        s.toggle_tree_sort();
+        assert_eq!(s.tree_sort, TreeSort::Recent);
+        assert!(s.toast.as_deref().unwrap_or("").contains("最近修改"));
+        s.toggle_tree_sort();
+        assert_eq!(s.tree_sort, TreeSort::Name);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #71 the shell state paints first; the vault scan runs when asked.
+    #[test]
+    fn deferred_vault_scan_runs_on_demand() {
+        let root = tmp("defer");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let mut s = AppState::setup_shell(app_dir, Some(vault_dir));
+        assert!(s.vault.is_none(), "shell state must not scan the vault yet");
+        assert!(s.vault_pending.is_some());
+        assert!(s.tabs.is_empty());
+
+        assert!(s.flush_pending_vault(), "first call performs the scan");
+        let v = s.vault.as_ref().expect("vault loaded");
+        assert_eq!(v.notes.len(), 1);
+        assert!(s.vault_pending.is_none());
+        assert!(!s.flush_pending_vault(), "second call is a no-op");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #76 an external edit changes the vault signature, and the focus check refreshes.
+    #[test]
+    fn check_external_changes_refreshes_the_vault() {
+        let (root, mut s) = state_with_vault("external");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        assert!(!s.check_external_changes(), "nothing changed yet");
+
+        // Another program creates a note behind our back.
+        fs::write(vault_dir.join("外部.md"), "# 外部\n").unwrap();
+        s.request_focus_check();
+        assert_eq!(s.focus_check_at, Some(f64::NEG_INFINITY));
+        assert!(s.check_external_changes(), "new file must trigger a refresh");
+        assert!(s.vault.as_ref().unwrap().notes.iter().any(|n| n.rel == "外部.md"));
+        assert!(s.toast.as_deref().unwrap_or("").contains("外部修改"));
+        assert!(!s.check_external_changes(), "signature is up to date again");
+
+        // A dirty tab blocks the refresh so unsaved edits survive.
+        s.open_note("外部.md");
+        s.editor.text = "unsaved".into();
+        s.flush_editor_to_tab();
+        fs::write(vault_dir.join("外部2.md"), "# 外部2\n").unwrap();
+        assert!(!s.check_external_changes(), "dirty tabs must not be refreshed");
+        assert!(s.vault.as_ref().unwrap().notes.iter().all(|n| n.rel != "外部2.md"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_signature_tracks_file_contents() {
+        let root = tmp("sig");
+        assert_eq!(scan_signature(&root), scan_signature(&root.clone()));
+        fs::write(root.join("a.md"), "one").unwrap();
+        let first = scan_signature(&root);
+        fs::write(root.join("a.md"), "one two three").unwrap();
+        let second = scan_signature(&root);
+        assert_ne!(first, second, "size/mtime change must alter the signature");
+        fs::write(root.join(".hidden.md"), "ignored").unwrap();
+        assert_eq!(scan_signature(&root), second, "hidden entries are ignored");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #78 a brand new note leaves the caret in the editor.
+    #[test]
+    fn new_note_focuses_the_editor() {
+        let (root, mut s) = state_with_vault("new-note-focus");
+        s.editor.focused = false;
+        let rel = s.new_note().expect("note created");
+        assert!(s.editor.focused, "editor must take focus");
+        assert_eq!(s.editor.focus, s.editor.text.len());
+        assert_eq!(s.active_tab().unwrap().note_path, rel);
+        assert_eq!(s.active_tab().unwrap().mode, EditorMode::Edit);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #79 the note menu can copy a wikilink and the absolute path.
+    #[test]
+    fn copy_wikilink_and_path_text() {
+        let (root, s) = state_with_vault("copy");
+        assert_eq!(s.copy_wikilink_for("欢迎.md"), "[[欢迎]]");
+        assert_eq!(s.copy_wikilink_for("文件夹/嵌套.md"), "[[嵌套]]");
+        assert!(s.copy_path_for("欢迎.md").ends_with("欢迎.md"));
+        assert!(s.copy_path_for("欢迎.md").starts_with(&root.to_string_lossy().to_string()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #80 "close others" / "close right" on the tab menu.
+    #[test]
+    fn close_other_tabs_and_close_right_keep_the_expected_tabs() {
+        let (root, mut s) = state_with_vault("tabs");
+        for name in ["a.md", "b.md", "c.md", "d.md"] {
+            fs::write(s.vault.as_ref().unwrap().root.join(name), "# x\n").unwrap();
+        }
+        s.refresh_vault();
+        for name in ["a.md", "b.md", "c.md", "d.md"] {
+            s.open_note(name);
+        }
+        let ids: Vec<u64> = s.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(s.tabs.len(), 4);
+
+        // Close everything to the right of "b".
+        s.open_tab_menu(ids[1]);
+        assert!(s.tab_menu_open);
+        s.close_tabs_right(ids[1]);
+        assert_eq!(s.tabs.iter().map(|t| t.note_path.clone()).collect::<Vec<_>>(), vec!["a.md", "b.md"]);
+        assert!(!s.tab_menu_open, "menu closes after the action");
+
+        // Then close the others, keeping only "b".
+        s.open_tab_menu(ids[1]);
+        s.close_other_tabs(ids[1]);
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.tabs[0].note_path, "b.md");
+        assert_eq!(s.active_tab().unwrap().note_path, "b.md");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #81 clearing the search resets the box and its hits.
+    #[test]
+    fn clear_search_resets_query_and_hits() {
+        let (root, mut s) = state_with_vault("clear-search");
+        fs::write(s.vault.as_ref().unwrap().root.join("n.md"), "紫水晶 body").unwrap();
+        s.refresh_vault();
+        s.search.mode = SearchMode::Body;
+        s.search.query = TextEdit::new("紫水晶");
+        s.refresh_search();
+        assert_eq!(s.search.body_hits.len(), 1);
+
+        s.search.query = TextEdit::new("找不到的词");
+        s.refresh_search();
+        assert!(s.search.body_hits.is_empty());
+
+        s.clear_search();
+        assert!(s.search.query.text.is_empty());
+        assert!(s.search.body_hits.is_empty());
+        assert!(s.search.pending_at.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #82 / #83 focus mode and the shortcut cheat sheet.
+    #[test]
+    fn focus_mode_and_keys_help_toggle_from_state() {
+        let (root, mut s) = state_with_vault("focus");
+        assert!(!s.focus_mode);
+        s.toggle_focus_mode();
+        assert!(s.focus_mode);
+        s.run_command("focus-mode");
+        assert!(!s.focus_mode, "palette command toggles it back");
+        s.run_command("focus-mode");
+        assert!(s.focus_mode);
+
+        assert!(!s.keys_help_open);
+        s.run_command("keys-help");
+        assert!(s.keys_help_open);
+        s.close_keys_help();
+        assert!(!s.keys_help_open);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keys_help_table_lists_the_main_shortcuts() {
+        assert!(KEYS_HELP.len() >= 8);
+        for expected in ["⌘K / ⌘P", "⌘O", "⌘S", "⌘E", "⌘\\", "⌘/", "Esc"] {
+            assert!(
+                KEYS_HELP.iter().any(|(k, _)| *k == expected),
+                "missing shortcut {expected}"
+            );
+        }
+        for (keys, what) in KEYS_HELP {
+            assert!(!keys.is_empty() && !what.is_empty());
+        }
+        // Both new commands are reachable from the palette.
+        let ids: Vec<&str> = COMMANDS.iter().map(|(id, _, _)| *id).collect();
+        assert!(ids.contains(&"focus-mode"));
+        assert!(ids.contains(&"keys-help"));
+        assert!(ids.contains(&"tree-sort"));
+    }
+
+    // #84 the status bar reports the last save time.
+    #[test]
+    fn last_saved_time_is_recorded_after_save() {
+        let (root, mut s) = state_with_vault("saved-at");
+        assert_eq!(s.last_saved_label(), "尚未保存");
+        let rel = s.new_note().unwrap();
+        s.editor.text.push_str("正文\n");
+        s.flush_editor_to_tab();
+        assert!(s.save_active(), "dirty note saves ({rel})");
+        let stamp = s.last_saved_at.clone().expect("save time recorded");
+        assert_eq!(stamp.len(), 8, "HH:MM:SS, got {stamp}");
+        assert!(stamp.chars().nth(2) == Some(':'));
+        assert!(s.last_saved_label().starts_with("上次保存 "));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #86 toasts are redacted before they reach the screen.
+    #[test]
+    fn toast_redacts_credentials() {
+        let (root, mut s) = state_with_vault("toast-redact");
+        s.set_toast("请求失败: api_key=sk-live-abcdef1234567890");
+        let toast = s.toast.clone().unwrap();
+        assert!(!toast.contains("abcdef1234567890"), "{toast}");
+        assert!(toast.contains("api_key=***"), "{toast}");
+        s.set_toast("同步完成");
+        assert_eq!(s.toast.as_deref(), Some("同步完成"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

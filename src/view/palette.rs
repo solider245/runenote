@@ -9,6 +9,39 @@ use crate::state::{AppState, filtered_commands};
 pub fn build_overlays(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     palette_dialog(s, k, layer);
     quick_dialog(s, k, layer);
+    keys_help_dialog(s, k, layer);
+}
+
+/// Shortcut cheat sheet (#83), opened with ⌘/ or the `keys-help` palette entry.
+fn keys_help_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    let c = &k.c;
+    let mut list = col().key("keys-help-list").w_full().gap(4.0);
+    for (keys, what) in crate::state::KEYS_HELP {
+        list = list.child(
+            row()
+                .w_full()
+                .h(26.0)
+                .px(6.0)
+                .center_y()
+                .gap(10.0)
+                .child(text(*keys).font(k.ty.mono).color(c.text_base))
+                .child(text(*what).font(k.ty.ui).color(c.text_muted)),
+        );
+    }
+    let body = col()
+        .w_full()
+        .gap(6.0)
+        .child(text("键盘快捷键").font(k.ty.small).color(c.text_muted))
+        .child(list);
+    Dialog::new("keys-help", "快捷键一览")
+        .open(s.keys_help_open)
+        .width(460.0)
+        .height(440.0)
+        .body_padded(true)
+        .body_scrollable(true)
+        .on_close(|s: &mut AppState| s.close_keys_help())
+        .child(body)
+        .build(k, layer);
 }
 
 fn palette_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {

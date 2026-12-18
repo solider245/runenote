@@ -8,6 +8,8 @@ mod acceptance_tests;
 mod smoke_tests;
 mod daily;
 mod git;
+mod instance;
+mod log;
 mod mcp;
 mod notify;
 mod search;
@@ -47,9 +49,42 @@ fn main() {
     if handle_cli_meta(&args) {
         return;
     }
+    // Headless scene renders (`--scene` / `--snap`) stay side-effect free: no lock, no log file.
+    let headless = app::headless_scene_run();
+    let app_dir = state::app_dir();
+    // #88: one RuneNote per app dir. The lock is released on drop (normal exit).
+    let _lock = if headless {
+        None
+    } else {
+        match instance::acquire(&app_dir) {
+            instance::Acquire::Acquired(lock) => Some(lock),
+            instance::Acquire::Busy(pid) => {
+                log::log_line(&app_dir, &format!("已有实例在运行 (pid {pid})，本次启动退出"));
+                eprintln!("RuneNote 已在运行（pid {pid}）。应用目录: {}", app_dir.display());
+                return;
+            }
+        }
+    };
+    // #90: a panic is written to the log (redacted) and flagged for the next launch.
+    if !headless {
+        log::install_panic_hook(app_dir.clone());
+        // #85: one line per launch, written before the window exists so a failed start is visible.
+        log::log_line(
+            &app_dir,
+            &format!("启动 RuneNote {} (pid {})，应用目录 {}", state::APP_VERSION, std::process::id(), app_dir.display()),
+        );
+    }
     rune::prewarm_gpu();
     let spec = app::spec();
     rune::App::new(spec)
+        // #71: the shell is on screen once the first frame is up; the vault scan starts there.
+        .on_ready(|_| state::mark_ui_ready())
+        // #76: coming back to the window re-checks the vault for external modifications.
+        .on_focus(|s: &mut state::AppState, focused: bool, _tx: &mut rune::Tx| {
+            if focused {
+                s.request_focus_check();
+            }
+        })
         .on_close_request(|s: &mut state::AppState, _| {
             s.save_all_tabs();
             rune::CloseResponse::Close
@@ -62,15 +97,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn app_spec_exposes_all_eleven_scenes() {
+    fn app_spec_exposes_all_scenes() {
         let names: Vec<&str> = crate::app::SCENES.iter().map(|(n, _)| *n).collect();
         for expected in [
             "home", "preview", "light", "palette", "settings", "ai", "mcp", "skills",
-            "sync-settings", "search", "daily",
+            "sync-settings", "search", "daily", "keys-help", "focus-mode", "search-empty",
         ] {
             assert!(names.contains(&expected), "missing scene {expected}");
         }
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), 14);
     }
 
     #[test]

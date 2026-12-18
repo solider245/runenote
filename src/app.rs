@@ -24,6 +24,9 @@ pub const SCENES: &[(&str, fn(&mut AppState))] = &[
     ("sync-settings", scene_sync_settings),
     ("search", scene_search),
     ("daily", scene_daily),
+    ("keys-help", scene_keys_help),
+    ("focus-mode", scene_focus_mode),
+    ("search-empty", scene_search_empty),
 ];
 
 pub fn spec() -> AppSpec<AppState> {
@@ -58,17 +61,42 @@ pub fn init() -> AppState {
         }
     }
     let app_dir = crate::state::app_dir();
-    let mut state = AppState::setup(app_dir, vault);
-    // Startup auto-sync once when sync is enabled and configured.
-    if state.config.sync.enabled && state.config.sync.configured() && state.vault.is_some() {
-        state.start_sync();
+    // #71: the GUI builds the shell only and scans from `poll` once the first frame is up.
+    // Headless scene renders scan right away so snapshots stay deterministic.
+    let headless = headless_scene_run();
+    let mut state = if headless {
+        AppState::setup(app_dir.clone(), vault)
+    } else {
+        AppState::setup_shell(app_dir.clone(), vault)
+    };
+    // #90: tell the user about a crash from the previous run, once.
+    if let Some(notice) = crate::log::take_crash_notice(&app_dir) {
+        state.set_toast(notice);
     }
+    // Startup auto-sync once when sync is enabled and configured (the shell path kicks it from
+    // `poll` right after the deferred vault scan).
+    startup_sync_kick(&mut state);
     // Startup update check (fires even before the first frame / while the window is occluded).
     if state.config.update.enabled && !state.config.update.url.trim().is_empty() && !state.update.checking {
         state.update.auto_started = true;
         state.start_update_check(false);
     }
     state
+}
+
+/// Kick the startup auto-sync once the vault is known, when sync is enabled and configured.
+fn startup_sync_kick(s: &mut AppState) {
+    if s.config.sync.enabled && s.config.sync.configured() && s.vault.is_some() {
+        s.start_sync();
+    }
+}
+
+/// True for a headless render (`--scene` / `--snap`): such runs must not leave a log file or a
+/// single-instance lock behind in the app dir.
+pub fn headless_scene_run() -> bool {
+    std::env::args().skip(1).any(|a| {
+        a == "--scene" || a == "--snap" || a.starts_with("--scene=") || a.starts_with("--snap=")
+    })
 }
 
 fn reset_overlays(s: &mut AppState) {
@@ -81,6 +109,10 @@ fn reset_overlays(s: &mut AppState) {
     s.skill_delete_confirm = false;
     s.note_menu_open = false;
     s.note_menu_target = None;
+    s.keys_help_open = false;
+    s.tab_menu_open = false;
+    s.tab_menu_target = None;
+    s.focus_mode = false;
     s.toast = None;
     s.toast_until = None;
 }
@@ -100,6 +132,9 @@ fn open_existing(s: &mut AppState, rel: &str) {
 
 fn scene_home(s: &mut AppState) {
     reset_overlays(s);
+    // Scenes run straight after `init`, which defers the vault scan (#71): do it now so every
+    // scene (and headless snapshot) sees a loaded vault deterministically.
+    s.flush_pending_vault();
     s.view = View::Notes;
     s.theme = ThemePref::Dark;
     s.right_tab = RightTab::Ai;
@@ -203,8 +238,38 @@ fn scene_daily(s: &mut AppState) {
     s.open_daily();
 }
 
-pub fn poll(s: &mut AppState, t: f64, _tx: &mut Tx) -> bool {
+fn scene_keys_help(s: &mut AppState) {
+    scene_home(s);
+    s.keys_help_open = true;
+}
+
+fn scene_focus_mode(s: &mut AppState) {
+    scene_home(s);
+    s.focus_mode = true;
+}
+
+fn scene_search_empty(s: &mut AppState) {
+    scene_home(s);
+    s.view = View::Notes;
+    s.search.mode = SearchMode::Body;
+    s.search.query = TextEdit::new("zzz-没有这个词");
+    s.refresh_search();
+}
+
+pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+
+    // 0. Deferred vault scan (#71). Frame one paints the shell; the scan runs here once the
+    // window is up (`on_ready`) or after a short fallback delay for hosts that skip it.
+    if s.vault_pending.is_some() {
+        if crate::state::ui_ready() || t >= 0.15 {
+            s.flush_pending_vault();
+            startup_sync_kick(s);
+            changed = true;
+        } else {
+            tx.wake_after(std::time::Duration::from_millis(60));
+        }
+    }
 
     // 1. Editor buffer -> active tab draft.
     if let Some(id) = s.editor_tab {
@@ -240,6 +305,21 @@ pub fn poll(s: &mut AppState, t: f64, _tx: &mut Tx) -> bool {
         } else if t - since >= 0.15 {
             s.refresh_search();
             changed = true;
+        }
+    }
+
+    // 2c. External modification check after the window regains focus (#76): armed by `on_focus`,
+    // debounced here so the scan never runs inside the focus event itself.
+    if let Some(since) = s.focus_check_at {
+        if since == f64::NEG_INFINITY {
+            s.focus_check_at = Some(t);
+            changed = true;
+            tx.wake_after(std::time::Duration::from_millis(220));
+        } else if t - since >= 0.2 {
+            s.focus_check_at = None;
+            if s.check_external_changes() {
+                changed = true;
+            }
         }
     }
 
@@ -452,9 +532,25 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         s.settings_open = true;
         return true;
     }
+    // #82: ⌘\ toggles focus mode (hides the sidebar and right panel).
+    if ev.is_command('\\') {
+        s.toggle_focus_mode();
+        return true;
+    }
+    // #83: ⌘/ opens the shortcut cheat sheet.
+    if ev.is_command('/') {
+        s.open_keys_help();
+        return true;
+    }
     if ev.key == Key::Escape {
         let mut hit = false;
-        if s.palette_open {
+        if s.keys_help_open {
+            s.keys_help_open = false;
+            hit = true;
+        } else if s.tab_menu_open {
+            s.close_tab_menu();
+            hit = true;
+        } else if s.palette_open {
             s.palette_open = false;
             hit = true;
         } else if s.quick_open {

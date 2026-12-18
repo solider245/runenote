@@ -4,8 +4,18 @@ use rune::{El, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, TextInput};
 
 use crate::search::filter_notes;
-use crate::state::{AppState, SearchMode, TreeRow};
-use crate::state::tree_rows;
+use crate::state::{AppState, SearchMode, TreeRow, TreeSort};
+use crate::state::{tree_rows, tree_rows_sorted};
+
+/// #81: clear the search box and its results after a miss.
+fn clear_search_button(k: &Kit) -> El {
+    Button::new("清空搜索")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut AppState| s.clear_search())
+        .build(k)
+        .key("search-clear")
+}
 
 pub fn build(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
@@ -54,6 +64,14 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                         .on_press(|s: &mut AppState| s.new_folder())
                         .build(k)
                         .key("sidebar-new-folder"),
+                )
+                .child(
+                    Button::new(s.tree_sort.label())
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.toggle_tree_sort())
+                        .build(k)
+                        .key("sidebar-sort"),
                 )
                 .child(
                     Button::new("⟳")
@@ -109,6 +127,17 @@ pub fn build(s: &AppState, k: &Kit) -> El {
 
 fn tree(s: &AppState, k: &Kit, query: &str) -> El {
     let c = &k.c;
+    // #71: the first frame paints the shell before the vault scan runs.
+    if s.vault.is_none() && s.vault_pending.is_some() {
+        return col().w_full().child(
+            text("正在扫描 vault…")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .key("vault-scanning")
+                .px(6.0)
+                .py(4.0),
+        );
+    }
     let Some(v) = &s.vault else {
         return col().w_full().child(text("未打开 vault").font(k.ty.small).color(c.text_muted));
     };
@@ -117,7 +146,16 @@ fn tree(s: &AppState, k: &Kit, query: &str) -> El {
         let notes = filter_notes(&v.notes, query);
         let mut list = col().key("title-results").w_full().gap(2.0);
         if notes.is_empty() {
-            list = list.child(text("没有匹配的标题").font(k.ty.small).color(c.text_muted).px(6.0).py(4.0));
+            list = list
+                .child(
+                    text("没有匹配的标题")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .px(6.0)
+                        .py(4.0)
+                        .key("search-empty"),
+                )
+                .child(clear_search_button(k));
         }
         for n in notes {
             let rel = n.rel.clone();
@@ -146,7 +184,10 @@ fn tree(s: &AppState, k: &Kit, query: &str) -> El {
         }
         return list;
     }
-    let rows = tree_rows(v);
+    let rows = match s.tree_sort {
+        TreeSort::Name => tree_rows(v),
+        sort => tree_rows_sorted(v, sort),
+    };
     let mut list = col().key("tree").w_full().gap(1.0);
     for row_item in rows {
         match row_item {
@@ -223,14 +264,16 @@ fn body_results(s: &AppState, k: &Kit, query: &str) -> El {
         );
     }
     if s.search.body_hits.is_empty() {
-        return list.child(
-            text(format!("“{query}” 没有正文命中"))
-                .font(k.ty.small)
-                .color(c.text_muted)
-                .px(6.0)
-                .py(6.0)
-                .key("search-empty"),
-        );
+        return list
+            .child(
+                text(format!("“{query}” 没有正文命中"))
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .px(6.0)
+                    .py(6.0)
+                    .key("search-empty"),
+            )
+            .child(clear_search_button(k));
     }
     for (i, hit) in s.search.body_hits.iter().enumerate() {
         let rel = hit.rel.clone();
@@ -264,8 +307,13 @@ fn body_results(s: &AppState, k: &Kit, query: &str) -> El {
     list
 }
 
-/// Right-click note menu dialog (rename / delete / send to Telegram).
+/// Right-click note menu dialog (rename / delete / copy / send to Telegram).
 pub fn build_overlays(s: &AppState, k: &Kit, layer: &mut Vec<rune::El>) {
+    note_menu_dialog(s, k, layer);
+    tab_menu_dialog(s, k, layer);
+}
+
+fn note_menu_dialog(s: &AppState, k: &Kit, layer: &mut Vec<rune::El>) {
     use rune_kit::{Button, ButtonVariant, ControlSize, Dialog};
     if !s.note_menu_open {
         return;
@@ -276,6 +324,8 @@ pub fn build_overlays(s: &AppState, k: &Kit, layer: &mut Vec<rune::El>) {
     let rel_rename = rel.clone();
     let rel_delete = rel.clone();
     let rel_tg = rel.clone();
+    let rel_link = rel.clone();
+    let rel_path = rel.clone();
     let body = col()
         .key("note-menu")
         .w_full()
@@ -292,6 +342,32 @@ pub fn build_overlays(s: &AppState, k: &Kit, layer: &mut Vec<rune::El>) {
                 })
                 .build(k)
                 .key("note-menu-rename"),
+        )
+        .child(
+            Button::new("复制 wikilink")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                    let link = s.copy_wikilink_for(&rel_link);
+                    tx.copy(link.clone());
+                    s.close_note_menu();
+                    s.set_toast(format!("已复制 {link}"));
+                })
+                .build(k)
+                .key("note-menu-wikilink"),
+        )
+        .child(
+            Button::new("复制路径")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                    let path = s.copy_path_for(&rel_path);
+                    tx.copy(path.clone());
+                    s.close_note_menu();
+                    s.set_toast("已复制路径");
+                })
+                .build(k)
+                .key("note-menu-copy-path"),
         )
         .child(
             Button::new("删除（移入 .trash）")
@@ -327,9 +403,60 @@ pub fn build_overlays(s: &AppState, k: &Kit, layer: &mut Vec<rune::El>) {
     Dialog::new("note-menu", format!("笔记操作 · {title}"))
         .open(s.note_menu_open)
         .width(340.0)
-        .height(280.0)
+        .height(380.0)
         .body_padded(true)
         .on_close(|s: &mut AppState| s.close_note_menu())
+        .child(body)
+        .build(k, layer);
+}
+
+/// Right-click tab menu (#80): close the other tabs, or every tab to the right.
+fn tab_menu_dialog(s: &AppState, k: &Kit, layer: &mut Vec<rune::El>) {
+    use rune_kit::{Button, ButtonVariant, ControlSize, Dialog};
+    if !s.tab_menu_open {
+        return;
+    }
+    let Some(id) = s.tab_menu_target else { return };
+    let Some(idx) = s.tabs.iter().position(|t| t.id == id) else { return };
+    let c = &k.c;
+    let title = s.tabs[idx].title.clone();
+    let others = s.tabs.len().saturating_sub(1);
+    let right = s.tabs.len().saturating_sub(idx + 1);
+    let body = col()
+        .key("tab-menu")
+        .w_full()
+        .gap(8.0)
+        .child(text(format!("标签: {title}")).font(k.ty.small).color(c.text_muted).wrap().wrap_anywhere())
+        .child(
+            Button::new(format!("关闭其他 ({others})"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| s.close_other_tabs(id))
+                .build(k)
+                .key("tab-menu-close-others"),
+        )
+        .child(
+            Button::new(format!("关闭右侧 ({right})"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| s.close_tabs_right(id))
+                .build(k)
+                .key("tab-menu-close-right"),
+        )
+        .child(
+            Button::new("取消")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.close_tab_menu())
+                .build(k)
+                .key("tab-menu-cancel"),
+        );
+    Dialog::new("tab-menu", format!("标签操作 · {title}"))
+        .open(s.tab_menu_open)
+        .width(320.0)
+        .height(240.0)
+        .body_padded(true)
+        .on_close(|s: &mut AppState| s.close_tab_menu())
         .child(body)
         .build(k, layer);
 }

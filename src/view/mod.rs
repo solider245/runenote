@@ -41,21 +41,30 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .fill(c.bg_base)
         .child(tab_bar(s, &k))
-        .child(
-            row()
-                .key("main")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(ribbon(s, &k))
-                .child(sidebar::build(s, &k))
-                .child(el().w(1.0).h_full().fill(c.border_base))
-                .child(editor::build(s, &k))
-                .child(el().w(1.0).h_full().fill(c.border_base))
-                .child(right_panel::build(s, &k)),
-        )
+        .child(main_row(s, &k))
         .child(status_bar(s, &k));
     rune_kit::root(body, layer)
+}
+
+/// Sidebar + editor + right panel. Focus mode (#82) keeps only the editor.
+fn main_row(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let mut main = row()
+        .key("main")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(ribbon(s, k));
+    if !s.focus_mode {
+        main = main.child(sidebar::build(s, k)).child(el().w(1.0).h_full().fill(c.border_base));
+    }
+    main = main.child(editor::build(s, k));
+    if !s.focus_mode {
+        main = main
+            .child(el().w(1.0).h_full().fill(c.border_base))
+            .child(right_panel::build(s, k));
+    }
+    main
 }
 
 fn tab_bar(s: &AppState, k: &Kit) -> El {
@@ -83,6 +92,10 @@ fn tab_bar(s: &AppState, k: &Kit) -> El {
                 .fill(if active { c.bg_base } else { c.bg_deep })
                 .hover(c.hover)
                 .on_press(move |s: &mut AppState| s.switch_tab(i))
+                .on_secondary_press({
+                    let id = tab.id;
+                    move |s: &mut AppState, _p, _tx| s.open_tab_menu(id)
+                })
                 .child(
                     text(title)
                         .font(if active { k.ty.ui_medium } else { k.ty.ui })
@@ -287,6 +300,28 @@ fn status_bar(s: &AppState, k: &Kit) -> El {
         .child(text(git).font(k.ty.small).color(c.text_muted).key("status-git"))
         .child(text(ai).font(k.ty.small).color(c.text_muted).key("status-ai"))
         .child(
+            text(s.last_saved_label())
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .key("status-saved"),
+        )
+        .child(
+            row()
+                .key("status-focus")
+                .role("button")
+                .h(20.0)
+                .px(6.0)
+                .radius(4.0)
+                .center_y()
+                .hover(c.hover)
+                .on_press(|s: &mut AppState| s.toggle_focus_mode())
+                .child(
+                    text(if s.focus_mode { "专注: 开" } else { "专注: 关" })
+                        .font(k.ty.small)
+                        .color(if s.focus_mode { c.text_accent } else { c.text_muted }),
+                ),
+        )
+        .child(
             row()
                 .key("status-theme")
                 .role("button")
@@ -337,4 +372,143 @@ fn update_chip(s: &AppState, k: &Kit) -> El {
             .key("status-update");
     }
     el()
+}
+
+#[cfg(test)]
+mod tests {
+    //! Rendered-tree checks for the ui-robust lane (#71 #79 #80 #81 #82 #83).
+
+    use std::fs;
+    use std::path::PathBuf;
+
+    use rune::{Env, Runtime};
+
+    use crate::state::{AppState, Config, SearchMode};
+
+    fn runtime(name: &str) -> (PathBuf, Runtime<AppState>) {
+        let root = std::env::temp_dir().join(format!("runenote-view-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("a.md"), "# A\n\n紫水晶\n").unwrap();
+        fs::write(vault.join("b.md"), "# B\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        crate::state::save_config(&app_dir, &Config::default()).unwrap();
+        let state = AppState::setup(app_dir, Some(vault));
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.on_key = Some(crate::app::on_key);
+        rt.frame(0.0);
+        (root, rt)
+    }
+
+    #[test]
+    fn focus_mode_hides_both_sidebars() {
+        let (root, mut rt) = runtime("focus-mode");
+        assert!(rt.find("sidebar").is_some());
+        assert!(rt.find("right-panel").is_some());
+
+        // ⌘\ is the shortcut wired in `app::on_key`.
+        rt.key(rune::KeyEvent { key: rune::Key::Command('\\'), mods: rune::Mods::CMD });
+        rt.frame(0.0);
+        assert!(rt.state.focus_mode);
+        assert!(rt.find("editor").is_some(), "the editor stays");
+        assert!(rt.find("sidebar").is_none(), "focus mode hides the sidebar");
+        assert!(rt.find("right-panel").is_none(), "focus mode hides the right panel");
+        assert!(rt.find("status-focus").is_some());
+
+        rt.key(rune::KeyEvent { key: rune::Key::Command('\\'), mods: rune::Mods::CMD });
+        rt.frame(0.0);
+        assert!(rt.find("sidebar").is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cmd_slash_opens_the_shortcut_cheat_sheet() {
+        let (root, mut rt) = runtime("cmd-slash");
+        rt.key(rune::KeyEvent { key: rune::Key::Command('/'), mods: rune::Mods::CMD });
+        rt.frame(0.0);
+        assert!(rt.state.keys_help_open);
+        assert!(rt.find("keys-help-dialog").is_some());
+        // Esc closes it again.
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::NONE });
+        rt.frame(0.0);
+        assert!(!rt.state.keys_help_open);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keys_help_dialog_renders_every_shortcut() {
+        let (root, mut rt) = runtime("keys-help");
+        rt.update(|s, _| s.open_keys_help());
+        rt.frame(0.0);
+        assert!(rt.find("keys-help-dialog").is_some());
+        assert!(rt.find("keys-help-list").is_some());
+        rt.update(|s, _| s.close_keys_help());
+        rt.frame(0.0);
+        assert!(rt.find("keys-help-dialog").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_search_offers_a_clear_button() {
+        let (root, mut rt) = runtime("search-empty");
+        rt.update(|s, _| {
+            s.search.mode = SearchMode::Body;
+            s.search.query = rune::TextEdit::new("紫水晶");
+            s.refresh_search();
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.search.body_hits.len(), 1);
+        assert!(rt.find("search-clear").is_none(), "no clear button while there are hits");
+
+        rt.update(|s, _| {
+            s.search.query = rune::TextEdit::new("绝对没有这个词");
+            s.refresh_search();
+        });
+        rt.frame(0.0);
+        assert!(rt.state.search.body_hits.is_empty());
+        assert!(rt.find("search-empty").is_some());
+        assert!(rt.find("search-clear").is_some(), "empty result offers 清空搜索");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn note_menu_offers_copy_actions_and_tab_menu_close_actions() {
+        let (root, mut rt) = runtime("menus");
+        rt.update(|s, _| s.open_note_menu("a.md"));
+        rt.frame(0.0);
+        assert!(rt.find("note-menu-wikilink").is_some());
+        assert!(rt.find("note-menu-copy-path").is_some());
+
+        let id = rt.state.tabs[0].id;
+        rt.update(|s, _| {
+            s.close_note_menu();
+            s.open_tab_menu(id);
+        });
+        rt.frame(0.0);
+        assert!(rt.find("tab-menu-close-others").is_some());
+        assert!(rt.find("tab-menu-close-right").is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shell_state_renders_a_scanning_placeholder() {
+        let root = std::env::temp_dir().join(format!("runenote-view-shell-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("a.md"), "# A\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        crate::state::save_config(&app_dir, &Config::default()).unwrap();
+        // #71: `init` builds this shape; the first frame must paint without the scan.
+        let state = AppState::setup_shell(app_dir, Some(vault));
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("sidebar").is_some(), "the shell is painted");
+        assert!(rt.find("vault-scanning").is_some(), "placeholder while the scan is pending");
+        let _ = fs::remove_dir_all(&root);
+    }
 }
