@@ -1,4 +1,10 @@
-target/
+/target
 .DS_Store
 *.swp
 __pycache__/
+fixtures/vault-git/.git/
+fixtures/vault/daily/*.md
+!fixtures/vault/daily/.gitkeep
+fixtures/sync-state.json
+
+logs/
