@@ -18,7 +18,7 @@ RuneNote 首先是 **[Rune](https://github.com/anomalyco/rune) 的演示应用**
 - Rune（`anomalyco/rune`）：Rust 原生跨平台 UI 框架，`MIT`，2026-10-22 建仓；截至 2026-12-18 约 **11,888 ★ / 539 fork**；本项目钉在 `rev 6751b5f`（见 `Cargo.toml` / `rust-toolchain.toml`）。
 - RuneNote 用它实现了一个完整可用的桌面应用：三栏布局、标签页、Markdown 编辑/预览、命令面板、设置弹窗、主题切换、SSE 流式对话、JSON-RPC stdio 进程管理、系统文件对话框、headless 截图场景（debug）。
 - 形态上的卖点：**纯 Rust 单可执行文件**，没有 Electron / WebView / Node 运行时；三个平台是同一份代码；release 体积 52–68 MB。
-- 定位：**demo / 示例仓**。单 crate（`src/`，v0.1 基线 9,355 行 / 25 个源文件，v0.2 继续在其上增长），**≥150 个测试**（另有 3 个 `#[ignore]` 真网烟测），用来展示 Rune 能做什么、以及可以怎么快速 fork 改造成自己的应用。
+- 定位：**demo / 示例仓**。单 crate（`src/`，v0.1 基线 9,355 行 / 25 个源文件，v0.2 继续在其上增长），**282 个测试**（另有 3 个 `#[ignore]` 真网烟测），用来展示 Rune 能做什么、以及可以怎么快速 fork 改造成自己的应用。
 
 ## 2. 竞品分析与优劣（带数字）
 
@@ -40,7 +40,7 @@ RuneNote 首先是 **[Rune](https://github.com/anomalyco/rune) 的演示应用**
 | 内置 AI 面板 | ✅ OpenAI 兼容 SSE | ➖ 插件 | ➖ 插件 | ➖ 插件 | ✅ | ✅（云） |
 | MCP | ✅ 管理 + 连通测试 | ➖ | ➖ | ➖ | ➖ | ➖ |
 | Skills / 提示词管理 | ✅ | ➖ | ➖ | ➖ | ➖ | ➖ |
-| 插件生态 | ❌（无插件系统） | **11,844 插件 / 1,112 主题** | 有插件市场 | 有插件市场 | 有插件市场 | 有插件市场 |
+| 插件生态 | ⚠️ 本地插件框架（v1，无市场） | **11,844 插件 / 1,112 主题** | 有插件市场 | 有插件市场 | 有插件市场 | 有插件市场 |
 | 移动端 | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 自动更新 | ✅ 便携文件 + 版本指针 | ✅ | ✅ | ✅ | ✅ | ✅ |
 
@@ -54,7 +54,7 @@ RuneNote 首先是 **[Rune](https://github.com/anomalyco/rune) 的演示应用**
 
 **RuneNote 的劣势**
 
-- **demo 级**：无插件系统、无移动端、无图谱/Canvas、无多人协作、无块级引用/数据库。
+- **demo 级**：插件生态刚起步（v1 只有本地插件，无市场/自定义 UI）、无移动端、无图谱/Canvas、无多人协作、无块级引用/数据库。
 - **功能深度有限**：MCP 只管理和测试、不执行工具；AI 只读当前笔记、不写文件；同步不做删除传播、冲突靠 `.conflict-*` 副本。
 - **没有签名/公证/安装器**：macOS Gatekeeper、Windows SmartScreen 会提示；需手动 chmod/右键打开。
 - **性能未大规模验证**：已补正文缓存与搜索防抖，但没在超大 vault 上做基准测试。
@@ -105,6 +105,7 @@ Claude Code / Codex / opencode 会自动读取 `AGENTS.md`；也可以直接粘�
 - **AI 面板**：OpenAI 兼容 `/chat/completions`，SSE 流式；可附加当前笔记；启用的 Skill 会拼进系统提示词；`temperature` / `max_tokens` 可配；`reasoning_content` 单独展示；显示 tokens 与耗时；历史自动裁剪（最近 12 条或 24k 字符）；失败重试保留上一条 prompt；`/models` 下拉选模型；AI 不写文件。
 - **MCP 管理器**：管理 `mcp.json`（增删改、支持 `cwd`、粘贴 JSON 批量导入、名称去空格去重），「测试连接」拉起 stdio server 做 `initialize` + `tools/list`，「全部测试」批量测并显示耗时，失败时显示 stderr 尾 5 行。
 - **Skills**：`skills/*.md` 或 `skills/<slug>/SKILL.md`，支持 `>`/`|` 多行 description；可批量导入目录、改 slug、全部启用/停用、预览拼出来的 system prompt，并显示启用数与总字符数（超 20k 截断提示）。
+- **插件与模板**：`runenote template` 内置 9 种 `kind` 模板（`report` / `ledger` / `daily` / `decision` / `checklist` / `handoff` / `runbook` / `lesson` / `glossary`，按 vault → 插件 → 内置发现）；插件目录 + `plugin.json` + 子进程 JSON stdio（`recipe` / `publish` / `command`，权限声明、默认 30s 超时、dry-run、`plugin-data` 配置）；设置页有插件区，CLI 有 `runenote plugins …` / `runenote publish …`。
 - **同步 / 通知 / Git**：S3 兼容双向同步（SigV4 自实现，4 并发、可取消、失败重试一次、显示进度与最近 5 条日志；删除同步默认关；冲突存 `.conflict-*` 且不同步）；Telegram 通知（>3900 字自动拆条、快捷键发当前笔记、「测试发送」调 `getMe` 显示 bot 名、60s 内事件合并）；vault 可一键 `git init` 并自动提交（commit 模板与防抖可配，状态栏短 SHA 可复制）。
 - **稳健性**：首帧先画界面壳、vault 扫描放 `on_ready`；回前台检测外部修改并刷新；`config.json` 原子写；单实例锁；`app_dir/runenote.log`（1MB 滚动，日志与 toast 会脱敏 `api_key` / token）；panic 写日志并在下次启动提示。
 - **自动更新**：启动时后台检查、sha256 校验、状态栏「重启更新」，About 里可切换/回滚已有版本。
@@ -123,7 +124,7 @@ Claude Code / Codex / opencode 会自动读取 `AGENTS.md`；也可以直接粘�
 
 - 首次启动会在 `~/Documents/RuneVault` 建 vault 和 `欢迎.md` / `使用说明.md`。也可以 `--vault <目录>` 指定现有 Obsidian vault。
 - 便携版：把 exe 和 [scripts/portable/](scripts/portable/) 的启动脚本放同一目录，设置 `RUNENOTE_APP_DIR` 让配置跟着文件夹走；「重启更新」会写 `bin/current` 供启动器下次选择版本。
-- 应用数据目录（`config.json` / `mcp.json` / `skills/` / `bin/` / `runenote.log`）：Linux `~/.config/runenote/` · macOS `~/Library/Application Support/RuneNote/` · Windows `%APPDATA%\RuneNote\`；可用 `RUNENOTE_APP_DIR` 覆盖。运行日志在 `runenote.log`（1MB 滚动，`api_key` / token 会打码）。
+- 应用数据目录（`config.json` / `mcp.json` / `skills/` / `plugins/` / `plugin-data/` / `plugins.json` / `bin/` / `runenote.log`）：Linux `~/.config/runenote/` · macOS `~/Library/Application Support/RuneNote/` · Windows `%APPDATA%\RuneNote\`；可用 `RUNENOTE_APP_DIR` 覆盖。运行日志在 `runenote.log`（1MB 滚动，`api_key` / token 会打码）。
 - 同一个可执行文件还有 CLI 形态：`runenote --version` / `--help` / `--vault <目录>`，以及可选的 `runenote serve` 同步中心（无窗口 HTTP 服务，见 §9）。
 
 ## 6. 五分钟上手
@@ -143,6 +144,8 @@ Claude Code / Codex / opencode 会自动读取 `AGENTS.md`；也可以直接粘�
 | `config.json` | 所有应用设置（UI 里可改大部分） |
 | `mcp.json` | MCP 服务器列表（`mcpServers`，未知字段会原样保留） |
 | `skills/*.md`、`skills/<slug>/SKILL.md` | Skills；frontmatter `name` / `description` / `enabled`，正文是提示词 |
+| `plugins/<id>/plugin.json` | 插件清单：类型（`recipe` / `publish` / `command`）、权限、命令、配置项 |
+| `plugins.json`、`plugin-data/<id>/config.json` | 插件启停状态（`enabled` / `bindings`）；每个插件的配置覆盖 |
 | vault 目录 | 普通 Markdown 文件，任意编辑器直接改 |
 
 `config.json` 常用字段（其余见设置界面）：
@@ -176,6 +179,28 @@ v0.2.0 新增的设置项（都能在设置界面里改，改完由应用写进 
 - Telegram：事件合并窗口（60s，#64）与各类通知开关。
 - Git：commit 模板（#66）与自动提交防抖（#69）。
 - `config.json` 本身改为原子写（#87），损坏时不会把整份设置丢掉。
+
+### 7.1 插件与 AI-first 配方
+
+插件不改 vault 的格式：笔记仍是纯 Markdown；插件与插件配置在 app_dir，模板可放 `vault/templates/` 或插件目录（见 §5）。模板是带 frontmatter 的 Markdown，`kind`（9 种内置：`report` / `ledger` / `daily` / `decision` / `checklist` / `handoff` / `runbook` / `lesson` / `glossary`，未知或缺失按 `note`）决定骨架；同名模板按 `vault/templates/` > 插件 `templates/` > 内置 的顺序覆盖。插件就是 `app_dir/plugins/<id>/` 下的一个目录，`plugin.json` 声明类型（`recipe` / `publish` / `command`）、权限（`vault.read` / `vault.write` / `net` / `process`）、超时和配置项；`publish` / `command` 通过子进程 JSON stdio 运行（stdin 输入、stdout 最后一行是结果、stderr 是日志），用户配置存 `plugin-data/<id>/config.json`，启停状态存 `plugins.json`。AI 可以生成/安装插件并跑 `validate` / `test`，是否启用与权限由用户在设置 → 插件里确认（或 `runenote plugins enable`）。
+
+```bash
+# 从模板新建（--vault 放在子命令后面；也可用 RUNENOTE_VAULT 或默认 vault）
+runenote template new report --title "竞品分析" --vault <vault>
+
+# 安装参考插件后验证（app_dir 见 §5，例如 ~/.config/runenote；非默认目录先 export RUNENOTE_APP_DIR=...）
+mkdir -p <app_dir>/plugins
+cp -r examples/plugins/competitor-analysis <app_dir>/plugins/
+runenote plugins validate competitor-analysis
+runenote plugins test competitor-analysis --dry-run
+
+# 发布类插件：先启用，再 dry-run
+cp -r examples/plugins/edgeever-publish <app_dir>/plugins/
+runenote plugins enable edgeever-publish
+runenote publish edgeever-publish <vault 内笔记路径> --dry-run
+```
+
+`edgeever-publish` 是 Python 脚本（仅标准库，需要 `python3`）：dry-run 不联网也不需要 token；真实发布时 token 只从 `EDGEEVER_TOKEN` 或 `~/.config/alma/secrets/edgeever.env` 读取。更多内容见 `docs/recipes/`（竞品分析、变更台账、故障复盘）、`examples/plugins/`（参考插件）和 `docs/PLUGIN-FRAMEWORK-PLAN-2026-12-19.md`（协议与路线图）。v1 只做 `recipe` / `publish` / `command`：不做 WASM/dylib、自定义 UI 面板、后台 hook 或插件市场；设置页的配置表单目前只读，改配置请编辑 `plugin-data/<id>/config.json`。
 
 ## 8. 自动更新怎么工作
 
@@ -213,7 +238,8 @@ v0.2.0 新增的设置项（都能在设置界面里改，改完由应用写进 
 ## 10. 已知限制 / 非目标
 
 - 未签名/未公证、无安装器、无 `.app` 壳、无自动应用商店分发。
-- 没有移动端、图谱、Canvas、插件系统、多人协作、多 vault 窗口、图片/PDF 嵌入。
+- 没有移动端、图谱、Canvas、多人协作、多 vault 窗口、图片/PDF 嵌入。
+- 插件 v1 只支持 `recipe` / `publish` / `command` 子进程：不做 WASM/dylib、自定义 UI 面板、后台 hook 或插件市场；权限只是声明与展示，不是 OS 沙箱；设置页配置表单目前只读（改 `plugin-data/<id>/config.json`）。
 - MCP 只管理/测试连接，尚不执行工具；AI 不修改文件；AI 不做选区级操作。
 - 同步不是双向真源：删除传播默认关闭（可在设置里打开）；冲突生成 `.conflict-*` 副本（本地保留，不同步）。
 - 无 i18n（界面中文）；大 vault 性能未做基准测试（v0.2 补了正文缓存、搜索上限与防抖，仍无基准）；设置里没有侧栏拖拽（宽度改 `config.json`）。
@@ -223,15 +249,15 @@ v0.2.0 新增的设置项（都能在设置界面里改，改完由应用写进 
 
 ```bash
 cargo check --bin runenote
-cargo test --bin runenote       # ≥150 passed（+3 个 #[ignore] 真网烟测）
+cargo test --bin runenote       # 282 passed（+3 个 #[ignore] 真网烟测）
 cargo clippy --bin runenote     # 只记录 warning 数（0.2.x 基线 47），CI 不卡
-./scripts/run-acceptance.sh     # mock 服务器 + 测试 + 11 张必跑截图（+3 张 v0.2 场景）+ 密钥扫描
+./scripts/run-acceptance.sh     # mock 服务器 + 测试 + 15 个场景截图 + 密钥扫描
 ./scripts/gen_third_party_licenses.sh   # 由 cargo metadata 重生成 THIRD_PARTY_LICENSES.md
 cargo run -- --vault fixtures/vault
 ```
 
 - 工具链：`rust-toolchain.toml` 钉 `1.99.1`；Rune / Rune Kit 钉在 `Cargo.toml` 的同一个 rev。
-- 目录：`src/state.rs`（状态/配置/命令）、`src/app.rs`（场景与 poll 循环）、`src/vault.rs`（Markdown/文件）、`src/view/*`（界面）、`src/ai.rs`、`src/mcp.rs`、`src/skills.rs`、`src/sync.rs`、`src/update.rs`（便携更新）。
+- 目录：`src/state.rs`（状态/配置/命令）、`src/app.rs`（场景与 poll 循环）、`src/vault.rs`（Markdown/文件）、`src/view/*`（界面）、`src/ai.rs`、`src/mcp.rs`、`src/skills.rs`、`src/plugins.rs`（插件宿主）、`src/templates.rs`（模板/kind）、`src/sync.rs`、`src/update.rs`（便携更新）。
 - CI（`.github/workflows/ci.yml`）：`cargo check` + `cargo test` + `THIRD_PARTY_LICENSES.md` 校验；`clippy` job 只记录 warning 数（`continue-on-error`）；`windows` job 在 windows-latest 上 x64 build/check。
 - 格式：`rustfmt.toml` + `.editorconfig`；`cargo fmt --check` 暂不作为门禁（v0.1 代码早于该配置）。
 - 依赖清单：`THIRD_PARTY_LICENSES.md`（169 个第三方 crate，`--check` 可在 CI 里做漂移检查）。
