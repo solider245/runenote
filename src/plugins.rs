@@ -35,6 +35,20 @@ const MAX_PLUGIN_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const ALLOWED_TYPES: [&str; 3] = ["recipe", "publish", "command"];
 const ALLOWED_PERMISSIONS: [&str; 4] = ["vault.read", "vault.write", "net", "process"];
 
+/// Cap for `app_dir/plugin-audit.log`; past it the file rotates to `.1` (one
+/// generation, like `runenote.log`). Audit lines are tiny, so this holds
+/// thousands of runs.
+pub const MAX_PLUGIN_AUDIT_BYTES: u64 = 256 * 1024;
+
+/// Whether enabling a plugin should ask the user first. Anything beyond
+/// `vault.read` can change the vault or the machine, and an unknown future
+/// permission is treated as sensitive rather than silently allowed.
+pub fn requires_permission_confirmation(permissions: &[String]) -> bool {
+    permissions
+        .iter()
+        .any(|permission| permission.as_str() != "vault.read")
+}
+
 /// One entry of the manifest `config` list. `default` is only a default: the
 /// value a plugin actually receives comes from `plugin-data/<id>/config.json`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -411,6 +425,75 @@ pub fn save_plugin_config(
     crate::state::write_private_file(&path, body.as_bytes()).map_err(|e| e.to_string())
 }
 
+/// `plugins config get <id> [key]`: the effective config (manifest defaults
+/// overlaid with saved values), or one key of it.
+pub fn plugin_config_get(
+    app_dir: &Path,
+    id: &str,
+    key: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let (_, manifest) = resolve_plugin(app_dir, id)?;
+    let effective = effective_plugin_config(app_dir, &manifest)?;
+    match key {
+        Some(key) => {
+            // Declared keys are known even before a value exists; null means
+            // "no default and nothing saved yet".
+            if !manifest.config.iter().any(|field| field.key == key) {
+                return Err(format!(
+                    "未知配置 key: {key}（插件 {} 未声明）",
+                    manifest.id
+                ));
+            }
+            let value = effective
+                .get(key)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            Ok(serde_json::json!({
+                "ok": true,
+                "id": manifest.id,
+                "key": key,
+                "value": value,
+            }))
+        }
+        None => Ok(serde_json::json!({
+            "ok": true,
+            "id": manifest.id,
+            "config": effective,
+        })),
+    }
+}
+
+/// `plugins config set <id> <key> <value>`: parse `value` with the field's
+/// declared type rules and persist it through [`save_plugin_config`].
+pub fn plugin_config_set(
+    app_dir: &Path,
+    id: &str,
+    key: &str,
+    raw: &str,
+) -> Result<serde_json::Value, String> {
+    let (_, manifest) = resolve_plugin(app_dir, id)?;
+    let field = manifest
+        .config
+        .iter()
+        .find(|field| field.key == key)
+        .ok_or_else(|| format!("未知配置 key: {key}（插件 {} 未声明）", manifest.id))?;
+    let kind = if field.kind.trim().is_empty() {
+        "string"
+    } else {
+        field.kind.as_str()
+    };
+    let value = parse_config_input(kind, raw).map_err(|e| format!("配置 {key}: {e}"))?;
+    let mut values = serde_json::Map::new();
+    values.insert(key.to_string(), value.clone());
+    save_plugin_config(app_dir, &manifest, &values)?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "id": manifest.id,
+        "key": key,
+        "value": value,
+    }))
+}
+
 /// Parse a user-typed config value for a given field kind.
 ///
 /// - `string`（默认/未知）→ JSON 字符串，原文保留；
@@ -459,7 +542,103 @@ pub fn parse_config_input(kind: &str, raw: &str) -> Result<serde_json::Value, St
 /// Spawn `manifest.command` (never through a shell, cwd = plugin dir), write
 /// `input` as JSON on stdin, and return the last non-empty stdout line parsed as
 /// JSON. `config` is filled from the manifest defaults + per-plugin config file.
+///
+/// Every invocation also appends one redacted line to
+/// [`plugin_audit_path`] (success, failure or timeout).
 pub fn run_plugin(
+    app_dir: &Path,
+    vault: &Path,
+    plugin_dir: &Path,
+    manifest: &PluginManifest,
+    input: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let result = run_plugin_inner(app_dir, vault, plugin_dir, manifest, input);
+    audit_run(app_dir, manifest, input, &result);
+    result
+}
+
+/// `app_dir/plugin-audit.log`: one line per plugin execution.
+pub fn plugin_audit_path(app_dir: &Path) -> PathBuf {
+    app_dir.join("plugin-audit.log")
+}
+
+/// One audit line: time, plugin id, action, dry_run, ok and a short redacted
+/// error summary. Never the payload, environment or full plugin output.
+fn format_audit_line(
+    id: &str,
+    action: &str,
+    dry_run: bool,
+    result: &Result<serde_json::Value, String>,
+) -> String {
+    let ok = result.is_ok();
+    let mut line = format!(
+        "{} plugin={} action={} dry_run={} ok={}",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        audit_field(id, 64),
+        audit_field(action, 64),
+        dry_run,
+        ok
+    );
+    if let Err(error) = result {
+        let summary = audit_field(error, 200);
+        if !summary.is_empty() {
+            line.push_str(&format!(" error=\"{summary}\""));
+        }
+    }
+    line.push('\n');
+    line
+}
+
+/// Redact and flatten a free-form value so it cannot break the one-line format
+/// or carry credentials/content into the audit log.
+fn audit_field(value: &str, max_chars: usize) -> String {
+    let redacted = crate::log::redact(value);
+    let flattened: String = redacted
+        .chars()
+        .map(|c| if c.is_control() || c == '"' { ' ' } else { c })
+        .collect();
+    let trimmed = flattened.trim();
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    if trimmed.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn append_audit_limited(app_dir: &Path, line: &str, limit: u64) {
+    let path = plugin_audit_path(app_dir);
+    if fs::metadata(&path).map(|m| m.len() >= limit).unwrap_or(false) {
+        let rotated = app_dir.join("plugin-audit.log.1");
+        let _ = fs::remove_file(&rotated);
+        let _ = fs::rename(&path, &rotated);
+    }
+    if fs::create_dir_all(app_dir).is_err() {
+        return;
+    }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn audit_run(
+    app_dir: &Path,
+    manifest: &PluginManifest,
+    input: &serde_json::Value,
+    result: &Result<serde_json::Value, String>,
+) {
+    let action = input
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("-");
+    let dry_run = input
+        .get("dry_run")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let line = format_audit_line(&manifest.id, action, dry_run, result);
+    append_audit_limited(app_dir, &line, MAX_PLUGIN_AUDIT_BYTES);
+}
+
+fn run_plugin_inner(
     app_dir: &Path,
     vault: &Path,
     plugin_dir: &Path,
@@ -850,7 +1029,7 @@ fn test_recipe(dir: &Path, manifest: &PluginManifest) -> Result<serde_json::Valu
 fn plugins_help() -> String {
     format!(
         "RuneNote 插件命令\n\n\
-USAGE:\n  runenote plugins list [--json]\n  runenote plugins validate <dir|id> [--json]\n  runenote plugins test <id> [--dry-run] [--json]\n  runenote plugins enable <id>\n  runenote plugins disable <id>\n  runenote plugins run <id> [--json] [-- <插件参数...>]\n  runenote publish <id> <note-path> [--dry-run] [--json]\n\n\
+USAGE:\n  runenote plugins list [--json]\n  runenote plugins validate <dir|id> [--json]\n  runenote plugins test <id> [--dry-run] [--json]\n  runenote plugins enable <id>\n  runenote plugins disable <id>\n  runenote plugins run <id> [--json] [-- <插件参数...>]\n  runenote plugins config get <id> [key] [--json]\n  runenote plugins config set <id> <key> <value> [--json]\n  runenote publish <id> <note-path> [--dry-run] [--json]\n\n\
 OPTIONS:\n  --vault <path>   指定 vault（也可用 RUNENOTE_VAULT，默认 {}）\n  --json           输出 JSON\n  --dry-run        只预览，不真正发布\n",
         crate::state::default_vault_path().display()
     )
@@ -987,6 +1166,7 @@ fn cmd_plugins(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
         "enable" => cmd_toggle(rest, app_dir, true),
         "disable" => cmd_toggle(rest, app_dir, false),
         "run" => cmd_run(rest, app_dir, vault),
+        "config" => cmd_config(rest, app_dir),
         "help" | "-h" | "--help" => {
             print!("{}", plugins_help());
             0
@@ -1165,6 +1345,97 @@ fn cmd_toggle(args: &[String], app_dir: &Path, enabled: bool) -> i32 {
             Err(error) => error_exit(json, &error),
         },
         Err(error) => error_exit(json, &error),
+    }
+}
+
+fn cmd_config(args: &[String], app_dir: &Path) -> i32 {
+    let json = has_flag(args, "--json");
+    // Only `--json` is a flag here: a value like `-5` must stay a positional.
+    let positional: Vec<&str> = args
+        .iter()
+        .filter(|arg| arg.as_str() != "--json")
+        .map(String::as_str)
+        .collect();
+    let Some(op) = positional.first().copied() else {
+        return usage_error(
+            json,
+            "用法: runenote plugins config get <id> [key] | set <id> <key> <value> [--json]",
+        );
+    };
+    match op {
+        "get" => {
+            let Some(id) = positional.get(1).copied() else {
+                return usage_error(json, "用法: runenote plugins config get <id> [key] [--json]");
+            };
+            if positional.len() > 3 {
+                return usage_error(json, "用法: runenote plugins config get <id> [key] [--json]");
+            }
+            match plugin_config_get(app_dir, id, positional.get(2).copied()) {
+                Ok(value) => {
+                    print_config_result(&value, json);
+                    0
+                }
+                Err(error) => error_exit(json, &error),
+            }
+        }
+        "set" => {
+            let (Some(id), Some(key), Some(raw)) = (
+                positional.get(1).copied(),
+                positional.get(2).copied(),
+                positional.get(3).copied(),
+            ) else {
+                return usage_error(
+                    json,
+                    "用法: runenote plugins config set <id> <key> <value> [--json]",
+                );
+            };
+            if positional.len() > 4 {
+                return usage_error(
+                    json,
+                    "用法: runenote plugins config set <id> <key> <value> [--json]",
+                );
+            }
+            match plugin_config_set(app_dir, id, key, raw) {
+                Ok(value) => {
+                    print_config_result(&value, json);
+                    0
+                }
+                Err(error) => error_exit(json, &error),
+            }
+        }
+        other => usage_error(
+            json,
+            &format!("未知 config 子命令: {other}（get / set）"),
+        ),
+    }
+}
+
+fn print_config_result(value: &serde_json::Value, json: bool) {
+    if json {
+        print_json(value);
+        return;
+    }
+    if let Some(config) = value.get("config").and_then(serde_json::Value::as_object) {
+        if config.is_empty() {
+            println!("{} 没有配置项", value["id"].as_str().unwrap_or("plugin"));
+        }
+        for (key, v) in config {
+            println!("{key} = {}", config_display_value(v));
+        }
+        return;
+    }
+    let key = value
+        .get("key")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("value");
+    let v = value.get("value").cloned().unwrap_or(serde_json::Value::Null);
+    println!("{key} = {}", config_display_value(&v));
+}
+
+fn config_display_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -1930,5 +2201,214 @@ print(json.dumps({"ok": True, "message": "from the last line"}))
         assert_eq!(v["b"], serde_json::Value::Null);
         let err = parse_config_input("json", "{ not json").unwrap_err();
         assert!(err.contains("不是有效 JSON"), "{err}");
+    }
+
+    // --- permission confirmation -------------------------------------------------
+
+    fn perms(list: &[&str]) -> Vec<String> {
+        list.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn permission_confirmation_only_for_sensitive_permissions() {
+        assert!(!requires_permission_confirmation(&perms(&[])));
+        assert!(!requires_permission_confirmation(&perms(&["vault.read"])));
+        for sensitive in ["vault.write", "net", "process", "future.permission"] {
+            assert!(
+                requires_permission_confirmation(&perms(&[sensitive])),
+                "{sensitive} must ask before enabling"
+            );
+            assert!(
+                requires_permission_confirmation(&perms(&["vault.read", sensitive])),
+                "{sensitive} must ask even next to vault.read"
+            );
+        }
+    }
+
+    // --- audit log ---------------------------------------------------------------
+
+    #[test]
+    fn audit_line_records_metadata_and_redacts_error() {
+        let result: Result<serde_json::Value, String> = Err(
+            "boom token=SUPERSECRET Authorization: Bearer eyJhbGciOiJIUzI1NiJ9\nsecond line"
+                .to_string(),
+        );
+        let line = format_audit_line("demo", "publish", true, &result);
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(line.contains("plugin=demo"), "{line}");
+        assert!(line.contains("action=publish"), "{line}");
+        assert!(line.contains("dry_run=true"), "{line}");
+        assert!(line.contains("ok=false"), "{line}");
+        assert!(!line.contains("SUPERSECRET"), "{line}");
+        assert!(!line.contains("eyJhbGciOiJIUzI1NiJ9"), "{line}");
+        assert!(line.ends_with('\n'));
+    }
+
+    #[test]
+    fn audit_line_truncates_long_error() {
+        let long = "x".repeat(500);
+        let result: Result<serde_json::Value, String> = Err(long);
+        let line = format_audit_line("demo", "run", false, &result);
+        assert!(line.contains("ok=false"), "{line}");
+        assert!(line.chars().count() < 400, "{}", line.chars().count());
+        assert!(line.contains('…'), "{line}");
+    }
+
+    #[test]
+    fn audit_log_appends_and_rotates_at_limit() {
+        let app = tmp("audit-rotate");
+        for i in 0..10 {
+            append_audit_limited(&app, &format!("line {i} {}\n", "y".repeat(30)), 100);
+        }
+        let current = fs::metadata(plugin_audit_path(&app)).unwrap().len();
+        assert!(current < 100, "audit should have rotated: {current}");
+        let rotated = fs::metadata(app.join("plugin-audit.log.1")).unwrap().len();
+        assert!(rotated >= 100, "rotated audit should hold old lines: {rotated}");
+        let text = fs::read_to_string(plugin_audit_path(&app)).unwrap();
+        assert!(text.contains("line 9"), "{text}");
+    }
+
+    #[test]
+    fn run_plugin_writes_redacted_audit_lines() {
+        if !has_python3() {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let app = tmp("audit-run");
+        mock_plugin(&app, "audit-echo", ECHO_SCRIPT, "");
+        let dir = plugin_dir(&app, "audit-echo");
+        let manifest = validate_plugin_dir(&dir).unwrap();
+        run_plugin(
+            &app,
+            &app,
+            &dir,
+            &manifest,
+            &serde_json::json!({
+                "action": "publish",
+                "dry_run": true,
+                "note": {"content": "NOTE CONTENT MUST NOT BE AUDITED"},
+            }),
+        )
+        .unwrap();
+        let text = fs::read_to_string(plugin_audit_path(&app)).unwrap();
+        assert!(text.contains("plugin=audit-echo"), "{text}");
+        assert!(text.contains("action=publish"), "{text}");
+        assert!(text.contains("dry_run=true"), "{text}");
+        assert!(text.contains("ok=true"), "{text}");
+        assert!(!text.contains("NOTE CONTENT MUST NOT BE AUDITED"), "{text}");
+
+        mock_plugin(
+            &app,
+            "audit-fail",
+            r#"
+import json, sys
+json.load(sys.stdin)
+print(json.dumps({"ok": False, "error": "token=SUPERSECRET failed"}))
+"#,
+            "",
+        );
+        let dir = plugin_dir(&app, "audit-fail");
+        let manifest = validate_plugin_dir(&dir).unwrap();
+        let error = run_plugin(
+            &app,
+            &app,
+            &dir,
+            &manifest,
+            &serde_json::json!({"action": "run"}),
+        )
+        .unwrap_err();
+        assert!(error.contains("SUPERSECRET"), "{error}");
+        let text = fs::read_to_string(plugin_audit_path(&app)).unwrap();
+        assert!(text.contains("plugin=audit-fail"), "{text}");
+        assert!(text.contains("ok=false"), "{text}");
+        assert!(!text.contains("SUPERSECRET"), "{text}");
+    }
+
+    // --- plugins config CLI helpers ----------------------------------------------
+
+    fn write_config_plugin(app: &Path) {
+        let dir = plugin_dir(app, "cfg-cli");
+        write(
+            &dir.join("plugin.json"),
+            r#"{"id":"cfg-cli","name":"Cfg","version":"0.1.0","api":1,"types":["recipe"],
+                "config":[{"key":"notebook","type":"string","default":"03"},
+                          {"key":"retries","type":"integer","default":3},
+                          {"key":"empty","type":"string"}]}"#,
+        );
+    }
+
+    #[test]
+    fn config_get_returns_defaults_and_single_key() {
+        let app = tmp("config-get");
+        write_config_plugin(&app);
+        let value = plugin_config_get(&app, "cfg-cli", None).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["id"], "cfg-cli");
+        assert_eq!(value["config"]["notebook"], "03");
+        assert_eq!(value["config"]["retries"], 3);
+
+        let value = plugin_config_get(&app, "cfg-cli", Some("retries")).unwrap();
+        assert_eq!(value["key"], "retries");
+        assert_eq!(value["value"], 3);
+
+        // Declared without a default and never saved: known key, null value.
+        let value = plugin_config_get(&app, "cfg-cli", Some("empty")).unwrap();
+        assert_eq!(value["value"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn config_get_unknown_key_and_plugin_error() {
+        let app = tmp("config-get-err");
+        write_config_plugin(&app);
+        let err = plugin_config_get(&app, "cfg-cli", Some("nope")).unwrap_err();
+        assert!(err.contains("未知配置 key"), "{err}");
+        let err = plugin_config_get(&app, "missing", None).unwrap_err();
+        assert!(err.contains("找不到插件"), "{err}");
+    }
+
+    #[test]
+    fn config_set_round_trips_typed_values() {
+        let app = tmp("config-set");
+        write_config_plugin(&app);
+        let value = plugin_config_set(&app, "cfg-cli", "retries", "7").unwrap();
+        assert_eq!(value["value"], 7);
+        let saved = plugin_config_get(&app, "cfg-cli", Some("retries")).unwrap();
+        assert_eq!(saved["value"], 7);
+
+        plugin_config_set(&app, "cfg-cli", "notebook", "07").unwrap();
+        let saved = plugin_config_get(&app, "cfg-cli", Some("notebook")).unwrap();
+        assert_eq!(saved["value"], "07");
+    }
+
+    #[test]
+    fn config_set_rejects_unknown_key_and_bad_value() {
+        let app = tmp("config-set-err");
+        write_config_plugin(&app);
+        let err = plugin_config_set(&app, "cfg-cli", "nope", "1").unwrap_err();
+        assert!(err.contains("未知配置 key"), "{err}");
+        let err = plugin_config_set(&app, "cfg-cli", "retries", "not-a-number").unwrap_err();
+        assert!(err.contains("不是有效数字"), "{err}");
+        assert!(
+            !plugin_config_path(&app, "cfg-cli").is_file(),
+            "a rejected set must not write the config file"
+        );
+    }
+
+    #[test]
+    fn cmd_config_returns_nonzero_for_unknown_key_and_bad_value() {
+        let app = tmp("config-cli-exit");
+        write_config_plugin(&app);
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert_eq!(cmd_config(&args(&["get", "cfg-cli", "--json"]), &app), 0);
+        assert_eq!(cmd_config(&args(&["get", "cfg-cli", "nope", "--json"]), &app), 1);
+        assert_eq!(
+            cmd_config(&args(&["set", "cfg-cli", "retries", "nope", "--json"]), &app),
+            1
+        );
+        assert_eq!(
+            cmd_config(&args(&["set", "cfg-cli", "retries", "5", "--json"]), &app),
+            0
+        );
+        assert_eq!(cmd_config(&args(&["bogus"]), &app), 2);
     }
 }
