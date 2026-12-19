@@ -600,4 +600,84 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
     }
+
+    fn element_text(rt: &Runtime<AppState>, key: &str) -> String {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.text)
+            .unwrap_or_default()
+    }
+
+    // L1 ⌘F: the find bar shows current/total, Enter/Shift+Enter cycle with wrap-around,
+    // Esc closes it and switching notes clears the state.
+    #[test]
+    fn find_bar_counts_cycles_and_clears_on_note_switch() {
+        let (root, mut rt) = runtime("find-bar");
+        rt.update(|s, _| {
+            s.tabs[0].draft = "甲甲甲\n".into();
+            s.load_editor_for_active();
+        });
+        rt.frame(0.0);
+
+        rt.key(rune::KeyEvent { key: rune::Key::Command('f'), mods: rune::Mods::CMD });
+        rt.frame(0.0);
+        assert!(rt.state.find.open);
+        assert!(rt.find("find-bar").is_some());
+        assert!(rt.find("find-input").is_some());
+        assert_eq!(element_text(&rt, "find-count"), "0/0");
+
+        // Typing into the query model (the field is focused) recomputes matches in poll.
+        rt.update(|s, _| {
+            s.find.query.text = "甲".into();
+            s.find.query.anchor = s.find.query.text.len();
+            s.find.query.focus = s.find.query.text.len();
+        });
+        rt.frame(0.0);
+        assert_eq!(element_text(&rt, "find-count"), "1/3");
+        assert_eq!(rt.state.editor.range(), (0, 3), "第一个命中被选中");
+
+        let enter = || rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::NONE };
+        rt.key(enter());
+        rt.frame(0.0);
+        assert_eq!(element_text(&rt, "find-count"), "2/3");
+        assert_eq!(rt.state.editor.range(), (3, 6));
+
+        // Enter wraps from the last match back to the first.
+        rt.key(enter());
+        rt.frame(0.0);
+        rt.key(enter());
+        rt.frame(0.0);
+        assert_eq!(element_text(&rt, "find-count"), "1/3");
+
+        // Shift+Enter goes backwards, wrapping from the first to the last.
+        rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::SHIFT });
+        rt.frame(0.0);
+        assert_eq!(element_text(&rt, "find-count"), "3/3");
+
+        // No match shows 0/0 instead of crashing.
+        rt.update(|s, _| {
+            s.find.query.text = "zzz".into();
+            s.find.query.anchor = 3;
+            s.find.query.focus = 3;
+        });
+        rt.frame(0.0);
+        assert_eq!(element_text(&rt, "find-count"), "0/0");
+
+        // Esc closes the bar and hands focus back to the editor.
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::NONE });
+        rt.frame(0.0);
+        assert!(!rt.state.find.open);
+        assert!(rt.find("find-bar").is_none());
+
+        // Reopening and switching notes clears the find state (no bleed into another note).
+        rt.key(rune::KeyEvent { key: rune::Key::Command('f'), mods: rune::Mods::CMD });
+        rt.frame(0.0);
+        assert!(rt.state.find.open);
+        rt.update(|s, _| s.open_note("b.md"));
+        rt.frame(0.0);
+        assert!(!rt.state.find.open, "切换笔记后查找状态被清空");
+        assert!(rt.find("find-bar").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

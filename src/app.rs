@@ -320,6 +320,11 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    // 1b. Find bar: refresh matches when the query or the note text changed.
+    if s.find_poll(tx) {
+        changed = true;
+    }
+
     // 2. Autosave: 2s debounce, dirty only (when enabled in settings).
     if let Some(last) = s.last_edit_time.filter(|_| s.config.autosave) {
         if t - last >= 2.0 {
@@ -558,7 +563,7 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('k') || ev.is_command('p') {
         s.palette_open = true;
         s.palette_query = TextEdit::new("");
@@ -625,6 +630,15 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         s.open_keys_help();
         return true;
     }
+    // ⌘F: in-note find bar; Return steps forward and Shift+Return back while its input
+    // has focus (a modal or the editor keeps its own Return).
+    if ev.is_command('f') && s.open_find() {
+        return true;
+    }
+    if s.find.open && s.find.query.focused && ev.key == Key::Enter {
+        s.find_step(!ev.mods.shift, tx);
+        return true;
+    }
     if ev.key == Key::Escape {
         let mut hit = false;
         if s.keys_help_open {
@@ -657,6 +671,9 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             hit = true;
         } else if s.skill_delete_confirm {
             s.skill_delete_confirm = false;
+            hit = true;
+        } else if s.find.open {
+            s.close_find();
             hit = true;
         }
         return hit;

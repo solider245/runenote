@@ -131,6 +131,9 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                         .key("mode-toggle"),
                 );
             pane = pane.child(header);
+            if s.find.open {
+                pane = pane.child(find_bar(s, k));
+            }
             match tab.mode {
                 EditorMode::Edit => {
                     let ek = editor_kit(k, s);
@@ -212,6 +215,70 @@ pub fn build(s: &AppState, k: &Kit) -> El {
         }
     }
     pane
+}
+
+/// In-note find bar (`⌘F`): query, `current/total`, previous/next and close.
+/// `AppState::find_apply_current` selects the current match (TextArea keeps its own
+/// selection); this view only draws the controls and the counter.
+fn find_bar(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    row()
+        .key("find-bar")
+        .w_full()
+        .h(40.0)
+        .shrink_by(0.0)
+        .items_center()
+        .gap(8.0)
+        .px(12.0)
+        .fill(c.layer_02)
+        // Preview-phase keys: Return steps forward and Shift+Return back even while the
+        // find input owns the keyboard (the field would otherwise submit both the same way).
+        .on_key_preview(|s: &mut AppState, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if ev.key == rune::Key::Escape {
+                s.close_find();
+                return true;
+            }
+            if ev.key == rune::Key::Enter {
+                s.find_step(!ev.mods.shift, tx);
+                return true;
+            }
+            false
+        })
+        .child(
+            TextInput::new(&s.find.query)
+                .placeholder("在当前笔记中查找")
+                .width(Some(240.0))
+                .on_edit(|s: &mut AppState| &mut s.find.query)
+                .on_submit(|s: &mut AppState, tx: &mut rune::Tx| s.find_step(true, tx))
+                .build(k)
+                .key("find-input"),
+        )
+        .child(text(s.find.counter_label()).font(k.ty.small).color(c.text_muted).key("find-count"))
+        .child(
+            Button::new("上一个")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.find_step(false, tx))
+                .build(k)
+                .key("find-prev"),
+        )
+        .child(
+            Button::new("下一个")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.find_step(true, tx))
+                .build(k)
+                .key("find-next"),
+        )
+        .child(spacer())
+        .child(
+            Button::new("关闭")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.close_find())
+                .build(k)
+                .key("find-close"),
+        )
 }
 
 pub fn build_overlays(s: &AppState, k: &Kit, layer: &mut Vec<El>) {

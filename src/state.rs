@@ -664,6 +664,7 @@ impl TreeSort {
 pub const KEYS_HELP: &[(&str, &str)] = &[
     ("⌘K / ⌘P", "命令面板"),
     ("⌘O", "快速切换笔记"),
+    ("⌘F", "笔记内查找"),
     ("⌘T", "新建笔记"),
     ("⌘⇧V", "从剪贴板新建"),
     ("⌘D", "打开 / 新建今天的每日笔记"),
@@ -948,6 +949,119 @@ impl SearchState {
     }
 }
 
+/// In-note find bar (`⌘F`): the query, the match ranges in the active note and the index of
+/// the match currently selected in the editor. Reset whenever the active note changes.
+pub struct FindState {
+    pub open: bool,
+    pub query: TextEdit,
+    /// `(start, end)` byte ranges into the active tab's draft, in document order.
+    pub matches: Vec<(usize, usize)>,
+    /// Index into `matches` of the current match.
+    pub index: usize,
+    /// Tab whose draft `matches` were computed against; a different tab invalidates them.
+    pub tab_id: Option<u64>,
+    /// Query text and draft length behind `matches`, so poll only recomputes on change.
+    last_query: String,
+    last_source_len: usize,
+}
+
+impl Default for FindState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            query: TextEdit::new(""),
+            matches: Vec::new(),
+            index: 0,
+            tab_id: None,
+            last_query: String::new(),
+            last_source_len: 0,
+        }
+    }
+}
+
+impl FindState {
+    /// Close the bar and drop every match (switching notes, closing a tab, Esc).
+    pub fn reset(&mut self) {
+        self.open = false;
+        self.query = TextEdit::new("");
+        self.matches.clear();
+        self.index = 0;
+        self.tab_id = None;
+        self.last_query.clear();
+        self.last_source_len = 0;
+    }
+
+    /// The current match's byte range, if any.
+    pub fn current(&self) -> Option<(usize, usize)> {
+        self.matches.get(self.index).copied()
+    }
+
+    /// `current/total` for the find bar; `0/0` when nothing matches (empty query included).
+    pub fn counter_label(&self) -> String {
+        if self.matches.is_empty() {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", self.index + 1, self.matches.len())
+        }
+    }
+}
+
+/// Case-fold one character pair for find matching. One-to-one folds (`A`/`a`, `Ä`/`ä`) match;
+/// multi-character expansions (`İ` → `i̇`) fall back to exact equality.
+fn find_char_eq(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+/// End byte offset of a match of `needle` starting exactly at `start`, if any.
+fn find_at(haystack: &str, start: usize, needle: &str) -> Option<usize> {
+    let mut pos = start;
+    for nc in needle.chars() {
+        let hc = haystack.get(pos..)?.chars().next()?;
+        if !find_char_eq(hc, nc) {
+            return None;
+        }
+        pos += hc.len_utf8();
+    }
+    Some(pos)
+}
+
+/// Every non-overlapping match of `needle` in `haystack` as `(start, end)` byte ranges,
+/// compared case-insensitively per character (offsets always fall on UTF-8 boundaries of
+/// `haystack`). An empty `needle` matches nothing.
+pub fn find_matches(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < haystack.len() {
+        match find_at(haystack, start, needle) {
+            Some(end) => {
+                out.push((start, end));
+                start = end;
+            }
+            None => {
+                let Some(ch) = haystack[start..].chars().next() else { break };
+                start += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+/// Step a match index by one with wrap-around; `0` when there is nothing to step.
+pub fn find_step_index(index: usize, total: usize, forward: bool) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let index = index.min(total - 1);
+    if forward {
+        (index + 1) % total
+    } else {
+        (index + total - 1) % total
+    }
+}
+
 #[derive(Default)]
 pub struct BodyCacheEntry {
     pub mtime_ns: u128,
@@ -1080,6 +1194,8 @@ pub struct AppState {
     pub notify_batch: crate::notify::NotifyBatcher,
     pub git: GitState,
     pub search: SearchState,
+    /// In-note find bar (`⌘F`), cleared when the active note changes.
+    pub find: FindState,
     pub update: UpdateState,
     pub toast: Option<String>,
     pub toast_until: Option<f64>,
@@ -1196,6 +1312,7 @@ impl AppState {
             notify_batch: crate::notify::NotifyBatcher::default(),
             git: GitState::default(),
             search: SearchState::default(),
+            find: FindState::default(),
             update: UpdateState::default(),
             toast: None,
             toast_until: None,
@@ -1391,6 +1508,9 @@ impl AppState {
     }
 
     pub fn load_editor_for_active(&mut self) {
+        // The find bar belongs to one note: switching tabs/notes or closing one clears it.
+        let find_was_open = self.find.open;
+        self.find.reset();
         self.preview_full = false;
         let Some(idx) = self.active_tab else {
             self.editor = TextEdit::new("");
@@ -1405,6 +1525,10 @@ impl AppState {
         self.editor = edit;
         self.editor_tab = Some(tab.id);
         self.last_edit_time = None;
+        if find_was_open {
+            // The find input is gone; hand the keyboard back to the editor.
+            self.editor.focused = true;
+        }
         self.refresh_backlinks();
     }
 
@@ -1778,6 +1902,107 @@ impl AppState {
             }
             self.load_editor_for_active();
         }
+    }
+
+    /// `⌘F`: open the in-note find bar. A preview tab switches back to edit so the current
+    /// match can be selected; pressing `⌘F` again refocuses and selects the query.
+    /// Returns false when there is no note to search (or another view is showing).
+    pub fn open_find(&mut self) -> bool {
+        if self.view != View::Notes {
+            return false;
+        }
+        let Some(idx) = self.active_tab else { return false };
+        if self.find.open {
+            self.find.query.focused = true;
+            let len = self.find.query.text.len();
+            self.find.query.set_selection(0, len);
+            self.editor.focused = false;
+            return true;
+        }
+        self.flush_editor_to_tab();
+        if self.tabs[idx].mode != EditorMode::Edit {
+            self.tabs[idx].mode = EditorMode::Edit;
+            self.load_editor_for_active();
+        }
+        self.find.open = true;
+        self.find.tab_id = Some(self.tabs[idx].id);
+        self.find.query = TextEdit::new("");
+        self.find.query.focused = true;
+        self.find.last_query.clear();
+        self.find.last_source_len = self.tabs[idx].draft.len();
+        self.find.matches.clear();
+        self.find.index = 0;
+        self.editor.focused = false;
+        true
+    }
+
+    /// Close the find bar (Esc / 关闭) and hand keyboard focus back to the editor.
+    pub fn close_find(&mut self) {
+        self.find.reset();
+        self.editor.focused = true;
+    }
+
+    /// Move to the next/previous match (wrapping around) and select it in the editor.
+    pub fn find_step(&mut self, forward: bool, tx: &mut rune::Tx) {
+        if !self.find.open || self.find.matches.is_empty() {
+            return;
+        }
+        self.find.index = find_step_index(self.find.index, self.find.matches.len(), forward);
+        self.find_apply_current(tx);
+    }
+
+    /// Select the current match in the editor and scroll the editor viewport near its line.
+    /// `TextArea` has no scroll-to-offset API, so the scroll is a line-height approximation
+    /// (wrapped lines can be off); the selection itself is exact.
+    pub fn find_apply_current(&mut self, tx: &mut rune::Tx) {
+        let Some((start, end)) = self.find.current() else { return };
+        let line = {
+            let Some(tab) = self.active_tab() else { return };
+            if tab.mode != EditorMode::Edit || self.editor_tab != Some(tab.id) {
+                return;
+            }
+            let mut cut = start.min(tab.draft.len());
+            while cut > 0 && !tab.draft.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            tab.draft[..cut].bytes().filter(|&b| b == b'\n').count()
+        };
+        self.editor.set_selection(start, end);
+        let line_height = if self.config.editor_line_height.is_finite() && self.config.editor_line_height > 0.0 {
+            self.config.editor_line_height
+        } else {
+            17.5
+        };
+        // Keep two lines of context above the match instead of pinning it to the top edge.
+        let y = ((line as f32) - 2.0).max(0.0) * line_height;
+        tx.scroll_to_instant("editor-scroll", 0.0, y);
+    }
+
+    /// Poll hook for the find bar: recompute matches when the query or the note text changed.
+    /// Returns true when something was recomputed.
+    pub fn find_poll(&mut self, tx: &mut rune::Tx) -> bool {
+        if !self.find.open {
+            return false;
+        }
+        let Some(tab) = self.active_tab() else { return false };
+        let (id, len) = (tab.id, tab.draft.len());
+        let query_changed = self.find.last_query != self.find.query.text;
+        let source_changed = self.find.last_source_len != len;
+        if self.find.tab_id == Some(id) && !query_changed && !source_changed {
+            return false;
+        }
+        let source = tab.draft.clone();
+        self.find.tab_id = Some(id);
+        self.find.last_query = self.find.query.text.clone();
+        self.find.last_source_len = len;
+        self.find.matches = find_matches(&source, &self.find.query.text);
+        if query_changed {
+            self.find.index = 0;
+            self.find_apply_current(tx);
+        } else {
+            self.find.index = self.find.index.min(self.find.matches.len().saturating_sub(1));
+        }
+        true
     }
 
     pub fn begin_rename_active(&mut self) {
@@ -4331,5 +4556,68 @@ mod ui_robust_tests {
             "最多保留 5 条，最新在前，空串与重复查询不新增条目"
         );
         assert_eq!(st.recent_searches.len(), SEARCH_RECENT_LEN);
+    }
+
+    // --- L1 ⌘F 笔记内查找 ------------------------------------------------------
+
+    #[test]
+    fn find_matches_is_case_insensitive() {
+        let text = "Hello hello HELLO";
+        let m = find_matches(text, "hello");
+        assert_eq!(m.len(), 3);
+        assert_eq!(&text[m[1].0..m[1].1], "hello");
+        // Unicode one-to-one folds work too (Ä/ä), still on byte boundaries.
+        let text = "Ärger ärger";
+        let m = find_matches(text, "ärger");
+        assert_eq!(m.len(), 2);
+        assert_eq!(&text[m[0].0..m[0].1], "Ärger");
+    }
+
+    #[test]
+    fn find_matches_empty_query_matches_nothing() {
+        assert!(find_matches("abc", "").is_empty());
+        assert!(find_matches("", "a").is_empty());
+        assert!(find_matches("", "").is_empty());
+    }
+
+    #[test]
+    fn find_matches_none_when_absent() {
+        assert!(find_matches("你好世界", "不存在").is_empty());
+        assert!(find_matches("short", "longer than the haystack").is_empty());
+    }
+
+    #[test]
+    fn find_step_index_wraps_both_directions() {
+        assert_eq!(find_step_index(0, 3, true), 1);
+        assert_eq!(find_step_index(2, 3, true), 0, "最后一个的下一个回到第一个");
+        assert_eq!(find_step_index(0, 3, false), 2, "第一个的上一个绕到最后一个");
+        assert_eq!(find_step_index(1, 3, false), 0);
+        // Nothing to step: always 0, no division by zero.
+        assert_eq!(find_step_index(0, 0, true), 0);
+        assert_eq!(find_step_index(5, 0, false), 0);
+    }
+
+    #[test]
+    fn find_matches_non_ascii_offsets_are_char_boundaries() {
+        let text = "笔记：中文，中文。";
+        let m = find_matches(text, "中文");
+        assert_eq!(m.len(), 2);
+        for (a, b) in m {
+            assert!(text.is_char_boundary(a) && text.is_char_boundary(b));
+            assert_eq!(&text[a..b], "中文");
+        }
+    }
+
+    #[test]
+    fn find_matches_are_non_overlapping_and_counted() {
+        assert_eq!(find_matches("aaa", "aa"), vec![(0, 2)]);
+        let mut st = FindState::default();
+        assert_eq!(st.counter_label(), "0/0");
+        assert_eq!(st.current(), None);
+        st.matches = find_matches("甲甲甲", "甲");
+        assert_eq!(st.counter_label(), "1/3");
+        st.index = 2;
+        assert_eq!(st.counter_label(), "3/3");
+        assert_eq!(st.current(), Some((6, 9)));
     }
 }
