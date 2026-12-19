@@ -18,7 +18,7 @@ RuneNote 首先是 **[Rune](https://github.com/anomalyco/rune) 的演示应用**
 - Rune（`anomalyco/rune`）：Rust 原生跨平台 UI 框架，`MIT`，2026-10-22 建仓；截至 2026-12-18 约 **11,888 ★ / 539 fork**；本项目钉在 `rev 6751b5f`（见 `Cargo.toml` / `rust-toolchain.toml`）。
 - RuneNote 用它实现了一个完整可用的桌面应用：三栏布局、标签页、Markdown 编辑/预览、命令面板、设置弹窗、主题切换、SSE 流式对话、JSON-RPC stdio 进程管理、系统文件对话框、headless 截图场景（debug）。
 - 形态上的卖点：**纯 Rust 单可执行文件**，没有 Electron / WebView / Node 运行时；三个平台是同一份代码；release 体积 52–68 MB。
-- 定位：**demo / 示例仓**。单 crate（`src/`，v0.1 基线 9,355 行 / 25 个源文件，v0.2 继续在其上增长），**310 个测试**（另有 3 个 `#[ignore]` 真网烟测），用来展示 Rune 能做什么、以及可以怎么快速 fork 改造成自己的应用。
+- 定位：**demo / 示例仓**。单 crate（`src/`，v0.1 基线 9,355 行 / 25 个源文件，v0.2 继续在其上增长），**330 个测试**（另有 3 个 `#[ignore]` 真网烟测），用来展示 Rune 能做什么、以及可以怎么快速 fork 改造成自己的应用。
 
 ## 2. 竞品分析与优劣（带数字）
 
@@ -200,7 +200,7 @@ runenote plugins enable edgeever-publish
 runenote publish edgeever-publish <vault 内笔记路径> --dry-run
 ```
 
-`edgeever-publish` 是 Python 脚本（仅标准库，需要 `python3`）：dry-run 不联网也不需要 token；真实发布时 token 只从 `EDGEEVER_TOKEN` 或 `~/.config/alma/secrets/edgeever.env` 读取。更多内容见 `docs/recipes/`（竞品分析、变更台账、故障复盘）、`examples/plugins/`（参考插件）和 `docs/PLUGIN-FRAMEWORK-PLAN-2026-12-19.md`（协议与路线图）。v1 只做 `recipe` / `publish` / `command`：不做 WASM/dylib、自定义 UI 面板、后台 hook 或插件市场；设置页的配置表单目前只读，改配置请编辑 `plugin-data/<id>/config.json`。
+`edgeever-publish` 是 Python 脚本（仅标准库，需要 `python3`）：dry-run 不联网也不需要 token；真实发布时 token 只从 `EDGEEVER_TOKEN` 或 `~/.config/alma/secrets/edgeever.env` 读取。更多内容见 `docs/recipes/`（竞品分析、变更台账、故障复盘）、`examples/plugins/`（参考插件）和 `docs/PLUGIN-FRAMEWORK-PLAN-2026-12-19.md`（协议与路线图）。v1 只做 `recipe` / `publish` / `command`：不做 WASM/dylib、自定义 UI 面板、后台 hook 或插件市场；设置页插件卡片的配置输入框可直接编辑并保存到 `plugin-data/<id>/config.json`。
 
 ## 8. 自动更新怎么工作
 
@@ -239,7 +239,7 @@ runenote publish edgeever-publish <vault 内笔记路径> --dry-run
 
 - 未签名/未公证、无安装器、无 `.app` 壳、无自动应用商店分发。
 - 没有移动端、图谱、Canvas、多人协作、多 vault 窗口、图片/PDF 嵌入。
-- 插件 v1 只支持 `recipe` / `publish` / `command` 子进程：不做 WASM/dylib、自定义 UI 面板、后台 hook 或插件市场；权限只是声明与展示，不是 OS 沙箱；设置页配置表单目前只读（改 `plugin-data/<id>/config.json`）。
+- 插件 v1 只支持 `recipe` / `publish` / `command` 子进程：不做 WASM/dylib、自定义 UI 面板、后台 hook 或插件市场；权限只是声明与展示，不是 OS 沙箱；设置页可编辑插件配置并保存到 `plugin-data/<id>/config.json`。
 - MCP 只管理/测试连接，尚不执行工具；AI 不修改文件；AI 不做选区级操作。
 - 同步不是双向真源：删除传播默认关闭（可在设置里打开）；冲突生成 `.conflict-*` 副本（本地保留，不同步）。
 - 无 i18n（界面中文）；大 vault 性能未做基准测试（v0.2 补了正文缓存、搜索上限与防抖，仍无基准）；设置里没有侧栏拖拽（宽度改 `config.json`）。
@@ -249,7 +249,7 @@ runenote publish edgeever-publish <vault 内笔记路径> --dry-run
 
 ```bash
 cargo check --bin runenote
-cargo test --bin runenote       # 310 passed（+3 个 #[ignore] 真网烟测）
+cargo test --bin runenote       # 330 passed（+3 个 #[ignore] 真网烟测）
 cargo clippy --bin runenote     # 只记录 warning 数（0.2.x 基线 47），CI 不卡
 ./scripts/run-acceptance.sh     # mock 服务器 + 测试 + 15 个场景截图 + 密钥扫描
 ./scripts/gen_third_party_licenses.sh   # 由 cargo metadata 重生成 THIRD_PARTY_LICENSES.md

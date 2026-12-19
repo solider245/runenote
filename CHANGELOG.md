@@ -2,7 +2,7 @@
 
 ## 未发布 — 插件框架 P1/P2 + P3 体验（2026-12-19）
 
-未发布，版本号待定。基线：`cargo test` 310 passed / 3 ignored；
+未发布，版本号待定。基线：`cargo test` 330 passed / 3 ignored；
 `scripts/run-acceptance.sh` 全绿（15 场景）。
 
 ### 应用图标
@@ -27,12 +27,15 @@
 ### CLI 与界面
 
 - **插件 CLI**：`runenote plugins list|validate|test|enable|disable|run` 与 `runenote publish <id> <note-path>`；`list` / `validate` / `test` / `run` / `publish` 支持 `--json`，`--vault` 可全局或子命令后给。
-- **设置页**：新增「插件」分区，列出 id / 版本 / 类型 / 权限 / 只读配置，可启停、刷新并显示清单错误。
+- **设置页**：新增「插件」分区，列出 id / 版本 / 类型 / 权限 / 可编辑配置，可启停、刷新并显示清单错误。
 - **headless**：新增 `plugins` 场景；acceptance 现为 15 个场景。
 
 ### P3 使用体验
 
 - **`runenote init [--vault <path>] [--json]`**：幂等创建 vault、`templates/`、欢迎/使用说明与默认 config（不覆盖已有内容，不写密钥）。
+- **插件配置可编辑**：设置页插件卡片按 `plugin.json` 的 `config` 字段生成输入框，「保存配置」持久化到 `plugin-data/<id>/config.json`（string/number/boolean/json 类型解析，保留未知 key，原子 0600 写，损坏文件不覆盖，解析失败不写入）。
+- **MCP / Skills 自动重载**：窗口回前台时按 `mcp.json` 与 `skills/` 树签名检测外部改动并重新加载（含选中 skill 被删后的安全清空），不用重启。
+- **AI 错误可操作化**：401/403、429、404、5xx 与超时/连接失败给出中文下一步提示，同时保留 HTTP code 与截断后的原始详情；测试连接错误同样适用。
 - **全局 `--vault`**：`runenote --vault <V> init|template|plugins|publish …` 与子命令后置写法都可用，不再误入 GUI。
 - **CLI `--json` 统一**：模板 / 插件 / init 的参数错误在 `--json` 下输出 `{"ok":false,"error":"…"}` 并非 0 退出；`plugins enable/disable` 支持 `--json`。
 - **剪贴板新建 `⌘⇧V`**：命令面板 / 快捷键读取剪贴板纯文本，按 `# ` 标题或首行派生文件名（重名自动 `-2`/`-3` 不覆盖），写入 vault 根目录并打开。
@@ -49,7 +52,7 @@
 
 ### 验证
 
-- `cargo test`：310 passed / 3 ignored。
+- `cargo test`：330 passed / 3 ignored。
 - `scripts/run-acceptance.sh`：全绿（15 场景）。
 
 ## v0.2.1 — 2026-12-19
