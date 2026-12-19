@@ -1,9 +1,18 @@
 # Changelog
 
-## 未发布 — 插件框架 P1/P2 + P3 体验（2026-12-19）
+## v0.3.0 — 2026-12-19
 
-未发布，版本号待定。基线：`cargo test` 430 passed / 3 ignored；
+基线：`cargo test` 475 passed / 3 ignored；
 `scripts/run-acceptance.sh` 全绿（15 场景）。
+
+### v0.3.0 收尾批（2026-12-19）
+
+- **同步**：`sync.ignore` 覆盖 Hub 模式（本地不推送、远端不拉取、删除/tombstone 不传播，manifest 清陈旧条目；S3 行为不变）。
+- **窗口**：记住并恢复窗口大小/位置（`window.x/y/w/h`，旧 config 兼容，多显示器/拔屏 work-area 钳制；`on_placement` 防抖写回）。
+- **UI 可发现性**：状态栏云/Git/主题 chip hover 完整状态；Esc 统一逐层关闭浮层（不误关编辑器）；空 vault 首屏「新建第一篇笔记」CTA；长标签标题省略 + hover 全名。
+- **性能**：预览按 `(rel, mtime, width, theme, …)` 缓存并在编辑/删除/刷新/切 vault/主题字号变化失效；文件树默认前 500 行 +「显示更多」；增量分帧扫描 +「扫描中… 已 N 个文件」进度；扫描日志 `scan N notes in M ms`。
+- **健壮性**：原子写临时名随机化（兼容旧清理规则）；崩溃提示带日志完整路径 + 命令面板「打开应用数据目录」；正常重载/刷新不再写日志噪声。
+- **发布**：`release.yml` 支持 `workflow_dispatch` 的 `publish=false`（仅构建三端 + 打包 dist artifact，不创建 GitHub Release；tag push 行为不变）；`docs/RELEASE-CHECKLIST.md` 增加 RC 预发布/真机验收流程。
 
 ### 应用图标
 

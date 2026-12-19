@@ -1965,6 +1965,15 @@ pub struct AppState {
     pub settings_reset_arm: bool,
 }
 
+/// #78: truncate a tab title to at most `max_chars` visible characters, keeping whole
+/// characters (no UTF-8 splitting). Returns the original when it already fits.
+pub fn truncate_title(title: &str, max_chars: usize) -> String {
+    if title.chars().count() <= max_chars {
+        return title.to_string();
+    }
+    title.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…"
+}
+
 impl AppState {
     pub fn setup(app_dir: PathBuf, vault_override: Option<PathBuf>) -> Self {
         Self::setup_inner(app_dir, vault_override, false)
@@ -3676,7 +3685,10 @@ impl AppState {
         if self.sync.running {
             return "同步中…".to_string();
         }
-        if !self.sync.last_summary.is_empty() {
+        if !self.sync.last_summary.is_empty()
+            || !self.sync.status_short.trim().is_empty()
+            || !self.sync.last_sync_display.trim().is_empty()
+        {
             return format!("云: {} （{}）", self.sync.status_short, self.sync.last_sync_display);
         }
         "云: 未同步".to_string()
@@ -3696,15 +3708,6 @@ impl AppState {
             out.push_str("；未配置 git user.name / user.email，自动提交会被拒绝");
         }
         out
-    }
-
-    /// #78: truncate a tab title to at most `max_chars` visible characters, keeping whole
-    /// characters (no UTF-8 splitting). Returns the original when it already fits.
-    pub fn truncate_title(title: &str, max_chars: usize) -> String {
-        if title.chars().count() <= max_chars {
-            return title.to_string();
-        }
-        title.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…"
     }
 
     pub fn select_skill(&mut self, slug: &str) {
@@ -5525,7 +5528,12 @@ mod ui_robust_tests {
         assert!(s.check_external_changes(), "changed vault should refresh");
 
         let log = fs::read_to_string(crate::log::log_path(&app_dir)).unwrap_or_default();
-        assert!(log.is_empty(), "normal reload/refresh must not log: {log}");
+        // #61 scan timing is an intended diagnostic line; no other normal reload/refresh noise.
+        let noise: Vec<&str> = log
+            .lines()
+            .filter(|line| !line.contains(" scan ") || !line.contains(" notes in "))
+            .collect();
+        assert!(noise.is_empty(), "normal reload/refresh must not log: {noise:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -6142,7 +6150,8 @@ mod ui_robust_tests {
 
     #[test]
     fn truncate_title_cuts_long_titles_at_char_boundary() {
-        let long = "这是一个非常非常长的笔记标题，肯定超过二十六个字符";
+        let long = "这是一个非常非常长的笔记标题，肯定超过二十六个字符.md";
+        assert!(long.chars().count() > 26);
         let out = crate::state::truncate_title(&long, 26);
         assert!(out.chars().count() == 26, "truncated to max_chars incl. ellipsis: {out}");
         assert!(out.ends_with('…'), "ends with ellipsis: {out}");
@@ -6158,7 +6167,7 @@ mod ui_robust_tests {
     // #73: 状态栏云 chip hover 显示完整状态。
     #[test]
     fn sync_status_full_reports_configured_and_idle() {
-        let mut s = AppState::default_setup_empty();
+        let mut s = default_setup_empty();
         s.sync.status_short = "云: ↑2 ↓1".into();
         s.sync.last_sync_display = "2026-12-19 10:00:00".into();
         let full = s.sync_status_full();
@@ -6168,7 +6177,7 @@ mod ui_robust_tests {
 
     #[test]
     fn sync_status_full_reports_running() {
-        let mut s = AppState::default_setup_empty();
+        let mut s = default_setup_empty();
         s.sync.running = true;
         s.sync.status_short = "云: ↑2 ↓1".into();
         assert_eq!(s.sync_status_full(), "同步中…");
@@ -6176,20 +6185,20 @@ mod ui_robust_tests {
 
     #[test]
     fn sync_status_full_reports_never_synced() {
-        let s = AppState::default_setup_empty();
+        let s = default_setup_empty();
         assert_eq!(s.sync_status_full(), "云: 未同步");
     }
 
     // #73: Git chip hover 显示完整状态。
     #[test]
     fn git_status_full_reports_non_repo() {
-        let s = AppState::default_setup_empty();
+        let s = default_setup_empty();
         assert_eq!(s.git_status_full(), "当前 vault 不是 Git 仓库");
     }
 
     #[test]
     fn git_status_full_reports_head_and_auto_commit() {
-        let mut s = AppState::default_setup_empty();
+        let mut s = default_setup_empty();
         s.git.is_repo = true;
         s.git.last_commit = Some("a1b2c3d".into());
         s.git.auto_commit = true;
@@ -6210,14 +6219,17 @@ mod ui_robust_tests {
 }
 
 /// Minimal `AppState` for pure-function tests: empty vault dir, no real files needed.
+#[cfg(test)]
 fn default_setup_empty() -> AppState {
-    let dir = std::env::temp_dir().join(format!("runenote-empty-{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("runenote-empty-{}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     crate::state::save_config(&dir, &Config::default()).unwrap();
     let root = dir.join("vault");
     fs::create_dir_all(&root).unwrap();
-    let mut s = AppState::setup(dir, Some(root));
+    let s = AppState::setup(dir, Some(root));
     // `setup` opens the vault; the empty vault still yields a valid state.
     s
 }

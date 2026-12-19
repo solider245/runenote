@@ -84,8 +84,9 @@ fn tab_bar(s: &AppState, k: &Kit) -> El {
         for (i, tab) in s.tabs.iter().enumerate() {
             let active = s.active_tab == Some(i);
             let title = if tab.dirty { format!("● {}", tab.title) } else { tab.title.clone() };
+            let truncated = title.chars().count() > 26;
             let label = crate::state::truncate_title(&title, 26);
-            let tab_el = row()
+            let mut tab_el = row()
                 .key(format!("tab-{i}"))
                 .h(28.0)
                 .px(10.0)
@@ -98,10 +99,14 @@ fn tab_bar(s: &AppState, k: &Kit) -> El {
                 .on_secondary_press({
                     let id = tab.id;
                     move |s: &mut AppState, _p, _tx| s.open_tab_menu(id)
-                })
-                .help(label.clone())
+                });
+            if truncated {
+                tab_el = tab_el.help(title.clone());
+            }
+            let tab_el = tab_el
                 .child(
                     text(label)
+                        .key(format!("tab-label-{i}"))
                         .font(if active { k.ty.ui_medium } else { k.ty.ui })
                         .color(if active { c.text_base } else { c.text_muted })
                         .truncate(),
@@ -294,6 +299,7 @@ fn status_bar(s: &AppState, k: &Kit) -> El {
                 .radius(4.0)
                 .center_y()
                 .hover(c.hover)
+                .help(s.sync_status_full())
                 .on_press(|s: &mut AppState| {
                     if !s.sync.running {
                         s.start_sync();
@@ -310,6 +316,7 @@ fn status_bar(s: &AppState, k: &Kit) -> El {
                 .radius(4.0)
                 .center_y()
                 .hover(c.hover)
+                .help(s.git_status_full())
                 .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.copy_short_sha(tx))
                 .child(text(git).font(k.ty.small).color(c.text_muted)),
         )
@@ -345,6 +352,7 @@ fn status_bar(s: &AppState, k: &Kit) -> El {
                 .radius(4.0)
                 .center_y()
                 .hover(c.hover)
+                .help(format!("主题: {}（点击切换）", s.theme.label()))
                 .on_press(|s: &mut AppState| {
                     s.theme = match s.theme {
                         crate::state::ThemePref::Dark => crate::state::ThemePref::Light,
@@ -743,31 +751,48 @@ mod tests {
     #[test]
     fn esc_closes_all_overlays_and_not_the_editor_input() {
         let (root, mut rt) = runtime("esc-all");
+        let esc = || rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::NONE };
+
+        // Each overlay closes with Esc on its own; a single press unwinds one layer.
         rt.update(|s, _| {
-            s.git.history_open = true;
+            s.view = crate::state::View::Mcp;
             s.mcp_import_open = true;
-            s.skill_preview_open = true;
-            s.skills_import_open = true;
         });
         rt.frame(0.0);
-        assert!(rt.find("git-history").is_some());
-        assert!(rt.find("mcp-import").is_some());
-        assert!(rt.find("skill-preview").is_some());
-        assert!(rt.find("skills-import").is_some());
-
-        let esc = || rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::NONE };
+        assert!(rt.find("mcp-import-apply").is_some(), "MCP import dialog rendered");
         rt.key(esc());
         rt.frame(0.0);
-        assert!(!rt.state.git.history_open);
-        assert!(!rt.state.mcp_import_open);
-        assert!(!rt.state.skill_preview_open);
-        assert!(!rt.state.skills_import_open);
-        assert!(rt.find("git-history").is_none());
-        assert!(rt.find("mcp-import").is_none());
-        assert!(rt.find("skill-preview").is_none());
-        assert!(rt.find("skills-import").is_none());
+        assert!(!rt.state.mcp_import_open, "Esc closes the MCP import dialog");
+        assert!(rt.find("mcp-import-apply").is_none(), "MCP import dialog removed");
+
+        for (open, close_check) in [
+            (0u8, "git history"),
+            (1, "skill preview"),
+            (2, "skills import"),
+        ] {
+            rt.update(|s, _| match open {
+                0 => s.git.history_open = true,
+                1 => s.skill_preview_open = true,
+                _ => s.skills_import_open = true,
+            });
+            rt.frame(0.0);
+            match open {
+                0 => assert!(rt.state.git.history_open),
+                1 => assert!(rt.state.skill_preview_open),
+                _ => assert!(rt.state.skills_import_open),
+            }
+            rt.key(esc());
+            rt.frame(0.0);
+            match open {
+                0 => assert!(!rt.state.git.history_open, "Esc closes {close_check}"),
+                1 => assert!(!rt.state.skill_preview_open, "Esc closes {close_check}"),
+                _ => assert!(!rt.state.skills_import_open, "Esc closes {close_check}"),
+            }
+        }
 
         // The editor input itself is not closed by Esc while nothing is open.
+        rt.update(|s, _| s.view = crate::state::View::Notes);
+        rt.frame(0.0);
         assert!(rt.find("editor").is_some());
         let _ = fs::remove_dir_all(&root);
     }
@@ -776,7 +801,7 @@ mod tests {
     #[test]
     fn long_tab_title_is_truncated_with_full_name_in_help() {
         let long = "这是一个非常非常长的笔记标题，肯定超过二十六个字符.md";
-        let (root, mut rt) = runtime("tab-truncate");
+        let (_root, mut rt) = runtime("tab-truncate");
         rt.update(|s, _| {
             s.tabs[0].title = long.to_string();
             s.tabs[0].note_path = long.to_string();
@@ -791,7 +816,7 @@ mod tests {
         assert_eq!(help, expected, "tab carries full-name help tooltip");
         let visible = rt.elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some("tab-0"))
+            .find(|e| e.key.as_deref() == Some("tab-label-0"))
             .and_then(|e| e.text.clone())
             .unwrap_or_default();
         assert!(visible.ends_with('…'), "visible title is truncated: {visible}");
@@ -806,7 +831,7 @@ mod tests {
         rt.frame(0.0);
         let visible = rt.elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some("tab-0"))
+            .find(|e| e.key.as_deref() == Some("tab-label-0"))
             .and_then(|e| e.text.clone())
             .unwrap_or_default();
         assert_eq!(visible, "笔记.md");
