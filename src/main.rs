@@ -184,6 +184,8 @@ fn main() {
                 s.request_focus_check();
                 // Plugin dirs edited outside the app show up as soon as we are back.
                 s.reload_plugins();
+                // MCP servers / skills edited on disk are picked up without a restart (#32).
+                s.reload_mcp_skills_if_changed();
             }
         })
         .on_close_request(|s: &mut state::AppState, _| {
