@@ -5,8 +5,9 @@
 # <app_dir>/bin/current 所指的当前版本二进制；二进制或图标缺失时提示）。
 #
 # 可选 --autostart 写入 ~/.config/systemd/user/runenote-sync.service 与
-# .timer，定期执行 `<当前二进制> sync`（即 `runenote sync`；该 CLI 随 L7
-# lane 加入，需 0.3.1+，见 docs/PLAN-v0.3.1-daily-2026-12-19.md L6/L7）。
+# .timer，定期执行 `<当前二进制> sync`（即 `runenote sync`；该 CLI 已并入
+# 主线 L7 lane sync-cli-headless，可被 timer 调用；v0.3.1 正式版尚未
+# 打 tag/发布，老二进制可能不含 sync 子命令，见 docs/PLAN-v0.3.1-daily-2026-12-19.md）。
 #
 # 默认 dry-run：只打印将做的动作，不写任何文件；传入 --apply 才真正写入。
 # 不杀进程、不改 OpenSSH、不写凭据/token。
@@ -101,7 +102,7 @@ if [ "$APPLY" -eq 0 ]; then
   if [ "$AUTOSTART" -eq 1 ]; then
     say "2) systemd 用户单元 = $SYSTEMD_SERVICE + $SYSTEMD_TIMER"
     say "   ExecStart=$BINARY sync（OnCalendar=hourly，Persistent=true）"
-    say "   注意：runenote sync CLI 由 L7 lane 加入，需 0.3.1+（docs/PLAN-v0.3.1... L6/L7）"
+    say "   注意：runenote sync CLI 已并入主线 L7 lane sync-cli-headless，可被 timer 调用；0.3.1+ 已包含 sync 子命令；旧二进制可能不含。"
     say "   写入后由用户自行执行：systemctl --user daemon-reload && systemctl --user enable --now runenote-sync.timer"
   else
     say "2) 自启：未传 --autostart，不写 systemd 单元"
@@ -171,7 +172,7 @@ EOF
   say "提示：单元仅写入，未启用。由用户自行执行："
   say "  systemctl --user daemon-reload"
   say "  systemctl --user enable --now runenote-sync.timer"
-  say "注意：runenote sync CLI 由 L7 lane 加入，需 0.3.1+（docs/PLAN-v0.3.1-daily-2026-12-19.md L6/L7）"
+  say "注意：runenote sync CLI 已并入主线 L7 lane sync-cli-headless，可被 timer 调用；0.3.1+ 已包含 sync 子命令；旧二进制可能不含。"
 else
   say "未传 --autostart，不写 systemd 单元"
 fi

@@ -6,14 +6,21 @@
 #   Contents/MacOS/runenote-launcher —— 启动器 shell，exec 当前二进制
 #   Contents/Resources/icon.png    —— 可选，来自仓库 assets/icon.png（存在时拷贝）
 #
-# 可选 --autostart 写入 ~/Library/LaunchAgents/com.runenote.autostart.plist（RunAtLoad）。
+# 可选 --autostart 写入 ~/Library/LaunchAgents/com.runenote.autostart.plist（RunAtLoad=true）。
+# 可选 --sync-timer（与 --autostart 独立）写入
+#   ~/Library/LaunchAgents/com.runenote.sync.plist：
+#     Label=com.runenote.sync，ProgramArguments="<launcher> sync"，
+#     StartInterval=3600，RunAtLoad=false，
+#     StandardOutPath/StandardErrorPath 指向
+#     ~/Library/Logs/RuneNote/runenote-sync.{out,err}.log。
+#     脚本不自动 launchctl load，启用由用户自行执行。
 #
 # 默认 dry-run：只打印将做的动作，不写任何文件；传入 --apply 才真正写入。
 # 不杀进程、不改 OpenSSH、不写凭据/token。macOS 专用（在非 macOS 上同样只打印计划）。
 #
 # 兼容 macOS 系统 bash 3.2：不使用数组、mapfile、bash-4 语法。
 # 用法:
-#   scripts/install/macos.sh [--apply] [--autostart] [--dry-run] [-h|--help]
+#   scripts/install/macos.sh [--apply] [--autostart] [--sync-timer] [--dry-run] [-h|--help]
 # 环境:
 #   RUNENOTE_APP_DIR   应用数据目录，默认 ~/Library/Application Support/RuneNote
 set -u
@@ -21,19 +28,21 @@ set -u
 PROG="$(basename "$0")"
 APPLY=0
 AUTOSTART=0
+SYNC_TIMER=0
 
 # ---------- 参数解析 ----------
 for arg in "$@"; do
   case "$arg" in
     --apply)    APPLY=1 ;;
     --autostart) AUTOSTART=1 ;;
+    --sync-timer) SYNC_TIMER=1 ;;
     --dry-run)  ;;           # 显式干跑，即默认行为
     -h|--help)
-      sed -n '1,45p' "$0"
+      sed -n '1,55p' "$0"
       exit 0
       ;;
     *)
-      echo "未知参数: $arg（支持：--apply --autostart --dry-run -h）" >&2
+      echo "未知参数: $arg（支持：--apply --autostart --sync-timer --dry-run -h）" >&2
       exit 2
       ;;
   esac
@@ -59,6 +68,13 @@ INFO_PLIST="$CONTENTS/Info.plist"
 LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
 LAUNCH_AGENT_PLIST="$LAUNCH_AGENTS_DIR/com.runenote.autostart.plist"
 LAUNCH_AGENT_LABEL="com.runenote.autostart"
+
+# 同步定时 LaunchAgent（与 autostart 独立）
+LAUNCH_AGENT_SYNC_PLIST="$LAUNCH_AGENTS_DIR/com.runenote.sync.plist"
+LAUNCH_AGENT_SYNC_LABEL="com.runenote.sync"
+SYNC_LOG_DIR="$HOME/Library/Logs/RuneNote"
+SYNC_OUT_LOG="$SYNC_LOG_DIR/runenote-sync.out.log"
+SYNC_ERR_LOG="$SYNC_LOG_DIR/runenote-sync.err.log"
 
 # ---------- 解析当前版本指针（与 src/update.rs bin/current 约定一致）----------
 VERSION=""
@@ -109,7 +125,14 @@ if [ "$APPLY" -eq 0 ]; then
   else
     say "2) 自启：未传 --autostart，不写 LaunchAgent"
   fi
-  say "干跑结束，未写入任何文件。如需写入，再运行：$0 --apply [--autostart]"
+  if [ "$SYNC_TIMER" -eq 1 ]; then
+    say "3) 同步定时 LaunchAgent = $LAUNCH_AGENT_SYNC_PLIST"
+    say "   - Label=$LAUNCH_AGENT_SYNC_LABEL  ProgramArguments=\"$LAUNCHER sync\"  StartInterval=3600  RunAtLoad=false"
+    say "   - StandardOutPath=$SYNC_OUT_LOG  StandardErrorPath=$SYNC_ERR_LOG"
+  else
+    say "3) 同步定时：未传 --sync-timer，不写 sync LaunchAgent"
+  fi
+  say "干跑结束，未写入任何文件。如需写入，再运行：$0 --apply [--autostart] [--sync-timer]"
   exit 0
 fi
 
@@ -195,5 +218,34 @@ else
   say "未传 --autostart，不写 LaunchAgent"
 fi
 
-say "apply 完成。卸载/回滚：rm -rf \"$APP_PATH\"；自启移除：rm -f \"$LAUNCH_AGENT_PLIST\"（先 launchctl unload，由用户执行）"
+# 3) 同步定时 LaunchAgent（StartInterval 3600s，不自动 load）
+if [ "$SYNC_TIMER" -eq 1 ]; then
+  mkdir -p "$LAUNCH_AGENTS_DIR" "$SYNC_LOG_DIR" || {
+    echo "无法创建 $LAUNCH_AGENTS_DIR 或 $SYNC_LOG_DIR" >&2; exit 1
+  }
+  cat > "$LAUNCH_AGENT_SYNC_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LAUNCH_AGENT_SYNC_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$LAUNCHER</string>
+    <string>sync</string>
+  </array>
+  <key>StartInterval</key><integer>3600</integer>
+  <key>RunAtLoad</key><false/>
+  <key>StandardOutPath</key><string>$SYNC_OUT_LOG</string>
+  <key>StandardErrorPath</key><string>$SYNC_ERR_LOG</string>
+</dict>
+</plist>
+EOF
+  say "写入同步定时 LaunchAgent $LAUNCH_AGENT_SYNC_PLIST（标识 $LAUNCH_AGENT_SYNC_LABEL，StartInterval=3600，RunAtLoad=false）"
+  say "提示：由用户自行执行 launchctl load $LAUNCH_AGENT_SYNC_PLIST 启用；脚本不自动 load，也不杀进程"
+else
+  say "未传 --sync-timer，不写 sync LaunchAgent"
+fi
+
+say "apply 完成。卸载/回滚：rm -rf \"$APP_PATH\"；自启移除：launchctl unload $LAUNCH_AGENT_PLIST 后 rm -f（用户执行）；同步定时移除：launchctl unload $LAUNCH_AGENT_SYNC_PLIST 后 rm -f \"$LAUNCH_AGENT_SYNC_PLIST\"（用户执行）"
 exit 0

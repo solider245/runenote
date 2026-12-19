@@ -1,0 +1,287 @@
+# 生产同步部署 Runbook（RuneNote Hub）
+
+> 生产同步：NAS `fnos-02` 上的 `runenote-hub` 作为单 Hub，omarchy / mac / P16 三端通过
+> 内网 mesh 地址 `10.126.126.9:8787` 与其同步。所有配置与数据留在内网，不经过云端。
+>
+> 本文是部署与运维文档；**第 8 节记录了 2026-12-20 的实际落机实施与验证结果**，其余章节为操作手册/示例，实际命令以配套脚本 `--help` 为准。
+> 不提交任何真实 token；不 commit/push。
+
+---
+
+## 1. 拓扑与已知事实
+
+### 1.1 生产 Hub（NAS fnos-02）
+
+| 项 | 值 |
+|---|---|
+| 主机 | `fnos-02` (`10.126.126.9`) |
+| 监听 | `10.126.126.9:8787`（仅内网 mesh 绑定，不暴露公网） |
+| 二进制 | `/vol2/1000/runenote-hub/bin/runenote`（待发布 lane 交付版本） |
+| Hub 数据目录 | `/vol2/1000/runenote-hub/hub`（`<data>/hub`） |
+| Token 文件 | `/vol2/1000/runenote-hub/hub.token`，权限 `0600`，服务端启动时通过 `--token-file` 读入 |
+| 服务 | 用户 systemd `runenote-hub.service`（`systemctl --user`，`Linger=yes`） |
+| 健康检查 | `curl http://10.126.126.9:8787/health`（开放，无需 token） |
+
+**与测试 Hub 区分**：测试 Hub 仍在 `/vol2/1000/runenote-sync-test`（监听 `10.126.126.9:8790`），用于回归与冲突回归测试，**生产部署、备份、客户端配置均不得指向测试 Hub**。
+
+### 1.2 备份
+
+| 项 | 值 |
+|---|---|
+| 备份目录 | `/vol2/1000/runenote-hub-backups` |
+| 触发 | 每日 03:20（系统定时器/cron，由 NAS 侧自行调度） |
+| 保留 | 最近 14 份，超期自动清理 |
+| 脚本 | `scripts/deploy/hub-backup.sh`（`install-timer` 子命令安装每日定时器） |
+
+### 1.3 三端客户端位置
+
+| 平台 | 应用目录 (`app_dir`) | `config.json` 路径 | Vault 约定 / 实测位置 |
+|---|---|---|---|
+| omarchy (Linux) | `~/.config/runenote` | `~/.config/runenote/config.json` | `~/Documents/RuneVault` |
+| macOS | `~/Library/Application Support/RuneNote` | `~/Library/Application Support/RuneNote/config.json` | 默认 `~/Documents/RuneVault`；实测已迁到 `~/RuneVault`（避开 launchd TCC 对 Documents 的阻塞） |
+| P16 (Windows) | `%APPDATA%\RuneNote` | `%APPDATA%\RuneNote\config.json` | `Documents\RuneVault`（已有） |
+
+---
+
+## 2. 部署 / 升级 Hub（NAS）
+
+### 2.1 实际接口（`scripts/deploy/hub-nas.sh`）
+
+子命令与参数以 `scripts/deploy/hub-nas.sh --help` 为准；支持 `install`（别名 `upgrade`）/`status`，默认 dry-run，只有 `--apply` 才写文件、生成 token、写 systemd user unit 并重启服务。
+
+```bash
+# 安装 / 升级生产 Hub 二进制（示例，参数名以 --help 为准）
+scripts/deploy/hub-nas.sh install --binary /path/to/runenote-<version> --apply
+```
+
+实际行为：
+- 将给定 `--binary` 部署到 `/vol2/1000/runenote-hub/bin/runenote`，已有二进制备份为 `runenote.bak-YYYYMMDD-HHMMSS`；
+- token 文件 `hub.token` 不存在时用 `openssl rand -hex 32` 生成并 `chmod 600`，存在则复用，全程不打印 token；
+- 写 `~/.config/systemd/user/runenote-hub.service`（`ExecStart=<data>/bin/runenote serve --bind <bind>:<port> --data <data>/hub --token-file <data>/hub.token`），`daemon-reload` + `enable` + `restart`，轮询 `/health`；
+- 仅在 `--apply` 时真正写入，缺省 dry-run；不杀无关进程、不改 OpenSSH、不碰用户数据。
+
+### 2.2 手工可替代步骤（若 deploy 脚本尚不可用）
+
+1. 将新版本二进制上传到 NAS `/vol2/1000/runenote-hub/bin/runenote-<version>`，并 `chmod +x`；
+2. 将旧 `/vol2/1000/runenote-hub/bin/runenote` 备份为 `runenote.bak-YYYYMMDD-HHMMSS`，新二进制复制为 `bin/runenote`（`ExecStart` 直接指向它）；
+3. 重启 Hub 服务：`systemctl --user daemon-reload && systemctl --user restart runenote-hub.service`；
+4. 验证：`curl -s http://10.126.126.9:8787/health` 应返回 `200 {"ok":true,...}`，且 `seq` 与之前一致、服务版本字段已更新。
+
+### 2.3 健康检查
+
+```bash
+curl -fsS http://10.126.126.9:8787/health | python3 -m json.tool
+```
+
+预期返回示例（值仅作示意）：
+```json
+{"ok":true,"seq":189,"notes":187,"service":"runenote-hub","version":"0.3.0"}
+```
+
+`seq` 为当前最高序列号，`notes` 为存活笔记数（墓碑不计）。用于反代/定时器健康探活。
+
+---
+
+## 3. 三端客户端配置
+
+### 3.1 配置文件位置与修改前备份
+
+修改 `config.json` **前**，先把现有配置备份到同平台 `scratch/` 目录，带时间戳：
+
+```bash
+# omarchy / Linux
+cp ~/.config/runenote/config.json ~/.config/runenote/scratch/config.json.$(date +%Y%m%d-%H%M%S).bak
+
+# macOS
+cp ~/Library/Application\ Support/RuneNote/config.json ~/Library/Application\ Support/RuneNote/scratch/config.json.$(date +%Y%m%d-%H%M%S).bak
+
+# P16 / Windows (PowerShell)
+Copy-Item "$env:APPDATA\RuneNote\config.json" "$env:APPDATA\RuneNote\scratch\config.json.$(Get-Date -Format 'yyyyMMdd-HHmmss').bak"
+```
+
+若 `scratch/` 不存在则先 `mkdir -p` / `New-Item -ItemType Directory`。备份文件不上传、不入仓库。
+
+### 3.2 JSON 字段
+
+每端 `config.json` 的 `sync` 段应写为：
+
+```json
+{
+  "vault_path": "<该端 Vault 绝对路径>",
+  "sync": {
+    "enabled": true,
+    "hub_url": "http://10.126.126.9:8787",
+    "hub_token": "<从 NAS 读取，见下>",
+    "interval_minutes": 5,
+    "hub_delete": false
+  }
+}
+```
+
+以上是 `sync` 对象内的真实键名（`interval_minutes`，不要把 `sync.` 前缀写进 JSON）。
+
+- `vault_path`：omarchy 为 `~/Documents/RuneVault`，P16 为 `C:\Users\xiebing\Documents\RuneVault`，mac 实测已迁到 `~/RuneVault`（原因见第 8 节 TCC）；
+- `sync.enabled`：`true`，开启 Hub 模式；
+- `sync.hub_url`：`http://10.126.126.9:8787`，生产 Hub 地址；
+- `sync.hub_token`：**从 NAS `/vol2/1000/runenote-hub/hub.token` 读取**，不写入 Git 仓库、不贴进任何日志或对话；
+- `interval_minutes`（位于 `sync` 对象内）：`5`，自动同步间隔（分钟）；
+- `sync.hub_delete`：`false`，保守默认，删除不跨端传播。
+
+### 3.3 Token 获取（不写真实 token，不入仓库）
+
+```bash
+# 在有权限访问 NAS 的机器上，只读取用于本地配置，不打印到日志/对话
+TOKEN="$(cat /vol2/1000/runenote-hub/hub.token)"
+# 将 $TOKEN 填入该端 config.json 的 sync.hub_token，再设 0600 保护配置文件本身
+chmod 0600 <该端 config.json 路径>
+```
+
+---
+
+## 4. 落机安装 / 自启（三端）
+
+### 4.1 Linux（omarchy）
+
+```bash
+scripts/install/linux.sh --apply --autostart
+```
+
+写入：
+- 桌面条目 `~/.local/share/applications/runenote.desktop`（Exec 指向 `<app_dir>/bin/current`）；
+- systemd 用户单元 `~/.config/systemd/user/runenote-sync.service` 与 `.timer`（`runenote sync` 定时执行）。
+
+随后由用户执行：
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now runenote-sync.timer
+```
+
+### 4.2 macOS
+
+```bash
+scripts/install/macos.sh --apply --autostart --sync-timer
+```
+
+> `scripts/install/macos.sh` 已包含 `--sync-timer`（写 `com.runenote.sync` LaunchAgent）；脚本只写 plist，不自动 `launchctl load`。注意 mac 若 vault 在 `~/Documents`，launchd 上下文可能被 TCC 阻塞，见第 8 节。
+
+写入 `~/Applications/RuneNote.app` 与 LaunchAgent；随后由用户执行：
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.runenote.autostart.plist
+# 或：launchctl load ~/Library/LaunchAgents/com.runenote.autostart.plist
+```
+
+### 4.3 P16（Windows）
+
+```powershell
+scripts/install/windows.ps1 -Apply -Autostart
+```
+
+写入桌面/开始菜单快捷方式、启动器 cmd，并注册登录时启动的计划任务 `RuneNoteAutostart`（VBS 启动器，无黑窗）。
+
+---
+
+## 5. 验收
+
+在三端分别执行（`runenote sync` CLI 需 0.3.1+，见 `docs/PLAN-v0.3.1-daily-2026-12-19.md`）：
+
+```bash
+runenote sync --json
+```
+
+预期：
+- 各端输出 JSON 含 `uploaded/downloaded/skipped/conflicts/errors` 等计数；
+- Hub `/health` 的 `seq` 随变更单调递增（可前后两次 `curl` 对比）；
+- 一端新建或编辑 `.md` 后，其他端下一轮同步能拉到相同内容；
+- 冲突：两端同时改同一文件时，Hub 保留先推的版本（赢家），本地保留自己的版本并生成 `<stem>.conflict-YYYYMMDD-HHMMSS.md`，**Hub 不存 conflict 副本**；
+- 运行 secret scan（或 grep 配置目录），确认 `config.json`、`hub.token` 及任何日志中未出现明文 token，且仓库中无 hub token。
+
+### 5.1 逐条验收清单
+
+- [ ] `curl http://10.126.126.9:8787/health` 返回 `200` 且 `ok:true`
+- [ ] 三端 `config.json` 的 `sync.hub_url` 均为 `http://10.126.126.9:8787`
+- [ ] 三端 `sync.hub_delete` 为 `false`
+- [ ] 三端 `runenote sync --json` 可执行，`errors` 为 0
+- [ ] 单端新增 `.md`，其余端 `sync` 后文件数与内容一致
+- [ ] 同一文件同时编辑，产生 `.conflict-*.md` 于本地，Hub 无 conflict 文件
+- [ ] 秘密扫描：配置与日志中无外泄 token；仓库 `git status` 无 token 文件
+
+---
+
+## 6. 回滚
+
+1. 配置回滚：把 `scratch/` 里带时间戳的 `config.json.*.bak` 覆盖回该端 `config.json`；
+2. Hub 二进制回滚：把 `/vol2/1000/runenote-hub/bin/current` 指回旧版本，或把旧二进制恢复为服务 `ExecStart` 目标，再 `systemctl --user restart runenote-hub.service`；
+3. Hub 服务停止（如需）：`systemctl --user disable --now runenote-hub.service`；
+4. **保留测试 Hub** `/vol2/1000/runenote-sync-test`（8790），不因此动；
+5. **不删除用户数据**：不删 `<app_dir>` 下 vault、不删 Hub `<data>/hub`、`history/`、`state.json`，不删备份目录。
+
+---
+
+## 7. 安全与限制
+
+- Hub 仅绑定内网 mesh 地址 `10.126.126.9`，不对公网暴露；对公网暴露时需前置反代 + TLS；
+- Token 文件权限 `0600`，服务端启动用 `--token-file`，避免出现在 `ps` / shell 历史；
+- **仓库不存 token**：`hub.token` 与各端 `config.json` 中的 `hub_token` 不得提交到 Git；
+- 无云端测试配置：不使用 hk Hub、R2、GitHub 发布产物以外的云服务；
+- AI 对话仍只在本地，Hub 只管笔记同步；
+- `hub_delete` 保守默认 `false`，删除不跨端传播；
+- 本文不写真实 token，不声称已执行/已验证未做的步骤；
+- 仅改动 `docs/SYNC-DEPLOY.md` 与 `docs/serve-hub.md` 末尾指向本文，不 commit/push。
+
+---
+
+## 相关文档
+
+- `docs/serve-hub.md` — `runenote serve` 协议、API、客户端 Hub 模式、冲突策略（本文的技术基础）
+- `docs/sync-nas-test-2026-12-19.md` — NAS 内网同步测试记录（8790 测试 Hub）
+- `docs/INSTALL.md` — 三端安装脚本总览与 `scripts/install/` 行为
+- `docs/PLAN-v0.3.1-daily-2026-12-19.md` — `runenote sync` CLI 与定时同步计划
+- `scripts/deploy/hub-backup.sh` — Hub 备份/恢复/定时脚本
+- `scripts/deploy/hub-nas.sh` — Hub 安装/升级/状态脚本
+
+
+---
+
+## 8. 2026-12-20 实际落机实施记录（已执行 / 已验证）
+
+> 日期为本地 UTC+8。所有 token 只在 SSH stdin/文件间传递，未写入仓库/文档/日志。
+
+### 8.1 生产 Hub（fnos-02）
+
+- 路径：`/vol2/1000/runenote-hub`（0700）；二进制 `/vol2/1000/runenote-hub/bin/runenote` 为 **官方 v0.3.1 linux-x64**（sha256 `9a9d44b05e7aa742989db948ea071af6d5d95f4dd77fe1b7a12738abbc8c3934`）；数据 `/vol2/1000/runenote-hub/hub`；token `/vol2/1000/runenote-hub/hub.token`（0600，`openssl rand -hex 32` 生成）；`Linger=yes`。
+- 服务：systemd user `runenote-hub.service` active/enabled，绑定 `10.126.126.9:8787`（仅 mesh）。
+- 健康：`{"notes":10,"ok":true,"seq":12,"service":"runenote-hub","version":"0.3.1"}`；无 token 访问 `/api/notes` 返回 `401`。
+- 测试 Hub 保持独立：`/vol2/1000/runenote-sync-test`（`10.126.126.9:8790`），版本 0.3.0、`notes:187/seq:189`，未改动。
+- 备份：`runenote-hub-backup.timer` 已 enable，下次 `03:20`；首次手工备份 `runenote-hub-20261220-013003.tar.gz`（空 Hub 4.2K），同步后复测 `runenote-hub-20261220-014039.tar.gz`（7.3K / 57 条目，tar -tzf 校验通过，含笔记与 `.runenote/state.json`、`.runenote/history/`）均位于 `/vol2/1000/runenote-hub-backups/`，保留 14 份策略生效。
+- 部署脚本：`scripts/deploy/hub-nas.sh install --binary ... --version 0.3.1 --apply` 与 `scripts/deploy/hub-backup.sh install-timer --apply` 均实际执行成功。
+
+### 8.2 三端客户端配置（已启用生产 Hub 同步）
+
+| 平台 | app_dir | Vault（实测） | 配置备份（回滚） | 同步结果 |
+|---|---|---|---|---|
+| omarchy | `~/.config/runenote` | `~/Documents/RuneVault` | 配置原先不存在（无备份；新写 config） | 首轮 ↑2；拉取 4；跨端 Inbox 一致；timer service exit 0 |
+| macOS | `~/Library/Application Support/RuneNote` | `~/RuneVault`（已从 `~/Documents/RuneVault` 迁出） | `.../config.json.bak-20261220-0132` | 同步 10 skipped / 0 conflicts，35ms，exit 0 |
+| P16 (Windows) | `%APPDATA%\RuneNote` | `C:\Users\xiebing\Documents\RuneVault` | `%APPDATA%\RuneNote\config.json.bak-20261220-0132` | 收敛后连续两次 uploaded=0 downloaded=0 skipped=10 conflicts=0 seq=12 |
+
+共同字段：`sync.enabled=true`、`hub_url=http://10.126.126.9:8787`、`hub_token=<NAS hub.token>`、`hub_delete=false`、`interval_minutes=5`；`config.json` 权限 0600（Windows 沿用用户 Profile ACL）。
+
+跨端验证：omarchy 新建 `Inbox/2026-12-20.md` → 上传 Hub seq 9→10 → mac / P16 拉取；三端 sha256 均为 `b5f4625621c8dbd2e4cfae553eb57a8289433e4c43a8ec7140531235076ef998`。
+
+冲突说明：P16 首轮合并时本地 `欢迎.md` / `使用说明.md` 与 Hub 版本不同，本地保留 4 个冲突副本（两轮首次合并各生成一组：`*.conflict-20261220-013114.md` 与 `*.conflict-20261220-013127.md`）；Hub 上无任何 `.conflict-*` 文件，后续同步稳定 0 冲突。
+
+### 8.3 安装 / 自启落机
+
+- **omarchy**：`scripts/install/linux.sh --apply --autostart` 生成 `~/.local/share/applications/runenote.desktop`（Exec 指向 `~/.config/runenote/bin/runenote-0.3.1`）与图标；`runenote-sync.timer` 已 `enable --now`（hourly，Persistent=true），手工 `start runenote-sync.service` 结果 `Result=success / ExecMainStatus=0`。桌面入口/定时器回滚：`systemctl --user disable --now runenote-sync.timer && rm -f ~/.config/systemd/user/runenote-sync.{service,timer} ~/.local/share/applications/runenote.desktop ~/.local/share/icons/hicolor/256x256/apps/runenote.png`。
+- **macOS**：`scripts/install/macos.sh --apply --autostart --sync-timer` 生成 `~/Applications/RuneNote.app`（launcher `--version` = RuneNote 0.3.1）与 `~/Library/LaunchAgents/com.runenote.{autostart,sync}.plist`；两份 plist `plutil -lint OK` 且已 `launchctl bootstrap gui/501`。`com.runenote.autostart` 拉起 app（实测 pid 36454）；`com.runenote.sync` 手动 kickstart exit 0，日志 `同步结果（hub）: ↑0 ↓0 ~10 ⚠0 / vault: /Users/xiebing/RuneVault / 35ms`。
+- **TCC 坑（macOS 实测）**：LaunchAgent 上下文访问 `~/Documents/RuneVault` 时 `runenote sync` 卡在 `opendir`（进程 S 状态、无网络）；同一命令 ssh 下 64ms，`--vault /tmp/...` 在 LaunchAgent 下也立即 exit 0 → 真因是 launchd 访问 Documents 被 TCC 阻塞。已将 mac vault 迁到 **`~/RuneVault`** 并更新 `vault_path`；迁移后 sync LaunchAgent 正常。未改动系统隐私权限。
+- **P16（Windows）**：`scripts/install/windows.ps1 -Apply -Autostart` 生成 `bin\runenote-launcher.vbs`（UTF-16LE，读 `bin\current` 启动当前版本、无控制台），桌面与开始菜单 `RuneNote.lnk` 指向 `wscript.exe //B "<vbs>"`（图标持久化为 `%APPDATA%\RuneNote\icon.png`），计划任务 `RuneNoteAutostart`（AtLogOn，interactive）同样走 `wscript.exe //B`。`Start-ScheduledTask RuneNoteAutostart` 实测拉起 `runenote-0.3.1`（session 1，pid 30560），随后通过交互任务 `CloseMainWindow()` 正常退出，测试结束无 runenote 残留进程。
+- **Windows PowerShell 5.1 坑**：`scripts/install/windows.ps1` 含中文，必须保存为 **UTF-8 with BOM**（仓库现已补 BOM；否则 PowerShell 5.1 按 ANSI 解析直接语法错误）；生成的 VBS 用 UTF-16LE（BOM `FFFE`）避免 WSH 中文转义破坏引号。`scripts/gui-smoke/p16-update-e2e.ps1` 同样已补 BOM。
+
+### 8.4 注意事项 / 回滚
+
+- 回滚单端同步：恢复各自 `config.json.bak-20261220-0132`（omarchy 原先无 config，可删除新建 config 并 disable timer），并重启 app/timer。
+- 回滚生产 Hub：`systemctl --user disable --now runenote-hub.service`；旧二进制备份 `bin/runenote.bak-*` 目前尚无（首次安装），可重新装入旧发布版到 `bin/runenote`；不删 `/vol2/1000/runenote-hub/hub` 数据。
+- 保留测试 Hub 与 `/vol2/1000/runenote-sync-test`；不混用 8790/8787 token。
+- 临时安装/测试目录与脚本已清理（mac `/tmp/rn-install-mac` 等、P16 `Downloads\rn-install-win` / `rn-upd031*`、本地 `/tmp` 下载与 helper）；mac 发起的测试 fixture 清理使用了远程命令的后置步骤，若 `/tmp` 尚有 `rn-*` 残留可按需删除。

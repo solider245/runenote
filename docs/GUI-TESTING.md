@@ -116,6 +116,72 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\gui-smoke\p16-smok
 - `motty__desktop_screenshot`：直接抓桌面截图；
 - **TailRemote**：人眼实时复核（含锁屏 / UAC / 登录）。
 
+## 3.5 更新 E2E 自动化（可选，0.3.x+）
+
+> 入口：`scripts/gui-smoke/p16-update-e2e.ps1`（Windows P16）与
+> `scripts/gui-smoke/macos-update-e2e.sh`（macOS）。  
+> 这两个脚本验证的是**自更新链路**：旧版本启动 → 后台下载新版本 → 点状态栏「重启更新」→
+> 新版本进程运行且 `bin/current` 指向新版本。它们不替代 T0–T4，只在有真实新版本时执行。
+
+### 前置条件
+
+- 更新源可访问，且目标版本已发布（`latest.json` 里能看到 `-NewVersion`）；没有新版本时脚本只会等到超时，**不要**用它跑日常冒烟。
+- 真实 `config.json` 里 `update.enabled=true` 且 `update.url` 非空（P16 脚本会复制真实配置，只改 `vault_path`，**不打印**文件内容）。
+- P16：已登录的交互式桌面会话（SSH 是 session 0，必须用交互式计划任务开 GUI）。
+- macOS：已解锁图形会话，`alma cu` 的 Accessibility + Screen Recording 权限已授予。
+- 留出约 1–5 分钟和足够磁盘（下载 >50MB）。
+
+### P16（Windows）
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\gui-smoke\p16-update-e2e.ps1 `
+  -OldExe "C:\Users\xiebing\Downloads\runenote-0.3.0.exe" `
+  -OldVersion 0.3.0 -NewVersion 0.3.1
+```
+
+默认在 `%USERPROFILE%\Downloads\rn-upd-e2e-<timestamp>` 建全新隔离目录：`app\`
+（复制旧 exe 为 `bin\runenote-<old>.exe`，写 `current`/`previous`，复制真实 `config.json`
+并只改 `vault_path`）、`vault\`、截图与 `result.json`。脚本注册一个
+`-LogonType Interactive -RunLevel Limited` 的临时计划任务启动旧 exe，等
+`runenote-<new>.exe` >50MB 且连续两次 2 s 采样大小不变，再等 10 s；随后
+`ShowWindow`/`SetForegroundWindow`、发 `Ctrl+,`、1 s 后 `Esc`、2 s 后截图并按窗口比例点击，
+最多等 20 s 看新进程与 `bin/current`，最后截图、正常关闭新进程、兜底清理本脚本启动的隔离进程
+（按 pid + 镜像路径双重校验，绝不杀无关 RuneNote），注销任务。
+
+常用参数：`-AppDir`、`-VaultPath`、`-OutDir`、`-TaskName`、`-ChipRelX 0.545`、
+`-ChipRelY 0.976`、`-KeepRunning`（保留进程）。退出码沿用 §5：0 PASS / 1 FAIL / 2 BLOCKED / 3 SKIPPED。
+
+### macOS
+
+```bash
+scripts/gui-smoke/macos-update-e2e.sh --old-version 0.3.0 --new-version 0.3.1
+# 想保留更新后的实例：
+scripts/gui-smoke/macos-update-e2e.sh --old-version 0.3.0 --new-version 0.3.1 --keep-running
+```
+
+默认驱动**真实 app dir**（`~/Library/Application Support/RuneNote`，可用 `--app-dir` 或
+`RUNENOTE_APP_DIR` 覆盖）：先停掉 `bin/runenote-<old>`，再启动旧二进制，轮询新二进制
+大于 50MB 且大小稳定（若提供了 `latest.json` 还会校验 sha256），用
+`alma cu windows <pid> --json` 取 bounds，`raise` → `cmd+,` → `Escape` → 截图 →
+`click --pixel`（`bounds.x + 0.545w`, `bounds.y + 0.984h`）→ 轮询 `bin/current` 与
+新 pid → 截图 → `result.json`。默认结束时关闭它启动的实例；`--keep-running` 保留。
+脚本兼容 macOS 自带的 bash 3.2。
+
+### 已验证 / 未验证边界
+
+- **P16 0.3.0 → 0.3.1 实测**：状态栏「重启更新 0.3.1」文字在 1618×1047 窗口内约
+  x=839..925、y=1017..1028，即相对窗口左上角约 `(0.545w, 0.976h)`；早先按 `0.984h`
+  点击偏低，点不到。下载完成判据是 `runenote-<new>.exe` >50MB 且两次采样不变（约 54MB），
+  之后还要再等几秒让状态栏刷新。打开模态设置时点状态栏无效，必须先 `Esc` 关掉。
+- **P16 自动点击在 0.3.1 上未 PASS**：当时自动点击没有成功切换，最终用官方 exe 手动切换兜底；
+  因此本脚本的默认 `0.976h` 来自实测文字位置，**下一版仍需实跑验证**。脚本绝不把
+  「下载完成」当成 PASS：必须看到新进程 + `bin/current` 切换。
+- **macOS 实测**：1280×800 窗口下状态栏更新芯片相对约 `(0.545w, 0.984h)`；打开设置后先
+  `Esc` 再点。屏幕坐标 = `bounds.x + 0.545w`, `bounds.y + 0.984h`。本 lane 在 Linux 上，
+  没有 mac，`macos-update-e2e.sh` 只做了 `bash -n` 与静态审查，未在 mac 上端到端实跑。
+- 两个脚本都要求「新进程出现 + current 切换 + 截图存在」才算 PASS；任一步失败写
+  `result.json` 并以 FAIL/BLOCKED 退出，不输出 PASS。
+
 ## 4. 证据格式
 
 - 目录：`out/gui/`（本地证据，**不提交**）。每次运行一个子目录：`out/gui/<YYYY-MM-DD>-<version>-<commit>/`。

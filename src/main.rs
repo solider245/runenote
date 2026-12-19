@@ -11,6 +11,7 @@ mod app;
 mod acceptance_tests;
 #[cfg(test)]
 mod smoke_tests;
+mod capture;
 mod daily;
 mod git;
 mod init;
@@ -33,9 +34,9 @@ mod view;
 fn help_text() -> String {
     format!(
         "RuneNote {ver} — local-first Markdown notes with AI, MCP and skills\n\n\
-USAGE:\n  runenote [--vault <path>]\n  runenote sync [--vault <path>] [--json]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n\n\
+USAGE:\n  runenote [--vault <path>]\n  runenote sync [--vault <path>] [--json]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n  runenote capture [--vault <dir>] [--file <rel>] [--json] [text...]\n\n\
 OPTIONS:\n  --vault <path>   open a vault directory (created only if it is the default vault)\n  -V, --version    print version and exit\n  -h, --help       print this help and exit\n\n\
-SUBCOMMANDS:\n  sync             run one sync now (Hub/S3, no window); see `runenote sync --help`\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  init             prepare the vault + app dir (idempotent, no secrets); see `runenote init --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
+SUBCOMMANDS:\n  sync             run one sync now (Hub/S3, no window); see `runenote sync --help`\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  capture          quick-capture text into a vault note (no window); see `runenote capture --help`\n  init             prepare the vault + app dir (idempotent, no secrets); see `runenote init --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
 ENVIRONMENT:\n  RUNENOTE_APP_DIR  app data directory (config.json / mcp.json / skills / bin)\n  RUNENOTE_VAULT    default vault path when --vault is not given\n  RUNENOTE_HUB_TOKEN / RUNENOTE_HUB_DATA  defaults for `runenote serve` and Hub sync\n\n\
 DEV:\n  --scene <name> --snap <png>   render a headless scene (debug builds)\n",
         ver = state::APP_VERSION
@@ -69,6 +70,11 @@ fn template_cli_requested(args: &[String]) -> bool {
 /// True when the first argument is `init` (after [`normalize_global_vault`]).
 fn init_cli_requested(args: &[String]) -> bool {
     args.first().map(String::as_str) == Some("init")
+}
+
+/// True when the first argument is `capture` (after [`normalize_global_vault`]).
+fn capture_cli_requested(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("capture")
 }
 
 /// True when the first argument is `sync` (after [`normalize_global_vault`]).
@@ -151,6 +157,10 @@ fn main() {
     // `--version`/`-V` stay handled globally for the bare command.
     if template_cli_requested(&args) {
         std::process::exit(templates::cli(&args[1..], &state::app_dir()));
+    }
+    // `capture …` is a headless quick capture: no window, no single-instance lock, no icon.
+    if capture_cli_requested(&args) {
+        std::process::exit(capture::cli(&args[1..], &state::app_dir()));
     }
     if handle_cli_meta(&args) {
         return;

@@ -1,5 +1,23 @@
 # Changelog
 
+## 未发布 — 2026-12-20 生产同步落机与安装器 v2
+
+基线：`cargo test` 538 passed / 3 ignored；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（15 场景 + 插件 CLI 冒烟 + secret scan，256 秒）。本次不 bump 版本、不打 tag。
+
+### 新增 / 变更
+
+- **快捷记录 CLI**：`runenote capture [--vault <dir>] [--file <rel>] [--json] [text...]`（无窗口；无 text 时读 stdin；默认追加到 `Inbox/YYYY-MM-DD.md`，原子写、拒绝越界 `--file`、多行缩进、JSON 输出；14 个单测）。
+- **生产 Hub 部署脚本**：`scripts/deploy/hub-nas.sh`（install/upgrade/status；默认 dry-run；备份旧二进制、token 0600 不打印、systemd user unit、健康检查、回滚提示）；`scripts/deploy/hub-backup.sh`（backup/restore/install-timer；cp 快照 + tar 校验 + 保留 N 份 + 原子恢复 + 每日 timer）。
+- **安装/自启脚本 v2**：Windows 改生成 `runenote-launcher.vbs`（UTF-16LE；读 `bin\current` 启动当前版本、无控制台），快捷方式与 `RuneNoteAutostart` 均走 `wscript.exe //B`；`windows.ps1` 补 UTF-8 BOM 以兼容 PowerShell 5.1；macOS `macos.sh` 新增 `--sync-timer`（`com.runenote.sync` LaunchAgent，每小时）；Linux 提示改为 0.3.1+ 已含 `sync`。
+- **更新 E2E 工具化**：`scripts/gui-smoke/p16-update-e2e.ps1`（隔离 AppDir、完整下载等待、状态栏芯片相对坐标、结果 JSON、进程清理；已补 BOM）与 `scripts/gui-smoke/macos-update-e2e.sh`（bash 3.2 兼容、`alma cu` 点击、结果 JSON）；`docs/GUI-TESTING.md` 增补「更新 E2E 自动化」。
+- **文档**：`docs/SYNC-DEPLOY.md`（生产 Hub/备份/三端配置/验收/回滚/安全 + 2026-12-20 实际实施与验证记录）；`docs/serve-hub.md` 生产部署入口；`docs/INSTALL.md` 同步 Windows VBS/mac `--sync-timer`。
+
+### 生产部署实测（2026-12-20）
+
+- NAS fnos-02 生产 Hub `10.126.126.9:8787` 运行官方 v0.3.1（sha `9a9d44b0…`），`runenote-hub.service` active，`runenote-hub-backup.timer` 每日 03:20 保留 14；测试 Hub 8790 未动。
+- 三端接入生产同步并落机：omarchy `.desktop` + hourly systemd sync timer；mac `~/Applications/RuneNote.app` + `com.runenote.{autostart,sync}` LaunchAgents，vault 迁至 `~/RuneVault` 规避 launchd TCC 对 `~/Documents` 的阻塞；P16 VBS 无黑窗启动器 + 快捷方式 + `RuneNoteAutostart` 实测拉起 0.3.1。
+- 跨端验证 `Inbox/2026-12-20.md` 三端 sha256 一致（`b5f46256…`）；Hub 10 篇 / seq 12，P16 收敛后同步 0 上传 0 下载 0 冲突（本地保留 4 个冲突副本，Hub 无 conflict 文件）。
+
 ## v0.3.1 — 2026-12-19
 
 基线：`cargo test` 524 passed / 3 ignored；`scripts/run-acceptance.sh` 全绿（15 场景，261 秒）。

@@ -192,3 +192,9 @@ curl -N -H "Authorization: Bearer $TOKEN" "$BASE/events?since=0"
 ```
 
 `path` 用 `%20` 表示空格、`%2F` 表示 `/`（**不用 `+`**）；服务端只解 `%XX`，`+` 保持字面量。
+
+---
+
+## 生产部署
+
+Hub 的生产同步部署（NAS 拓扑、备份、三端配置、落机安装/自启、验收、回滚、安全与限制）见 `docs/SYNC-DEPLOY.md`。本文只负责 `runenote serve` 协议、HTTP API 与客户端 Hub 模式；部署细节以 `docs/SYNC-DEPLOY.md` 及 `scripts/deploy/hub-nas.sh --help`（另一 lane 交付）为准。
