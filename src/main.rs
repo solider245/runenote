@@ -18,6 +18,7 @@ mod search;
 mod skills;
 mod state;
 mod sync;
+mod templates;
 mod theme;
 mod update;
 mod vault;
@@ -28,7 +29,7 @@ fn help_text() -> String {
         "RuneNote {ver} — local-first Markdown notes with AI, MCP and skills\n\n\
 USAGE:\n  runenote [--vault <path>]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n\n\
 OPTIONS:\n  --vault <path>   open a vault directory (created only if it is the default vault)\n  -V, --version    print version and exit\n  -h, --help       print this help and exit\n\n\
-SUBCOMMANDS:\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  plugins          list / validate / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
+SUBCOMMANDS:\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
 ENVIRONMENT:\n  RUNENOTE_APP_DIR  app data directory (config.json / mcp.json / skills / bin)\n  RUNENOTE_VAULT    default vault path when --vault is not given\n  RUNENOTE_HUB_TOKEN / RUNENOTE_HUB_DATA  defaults for `runenote serve` and Hub sync\n\n\
 DEV:\n  --scene <name> --snap <png>   render a headless scene (debug builds)\n",
         ver = state::APP_VERSION
@@ -75,6 +76,12 @@ fn main() {
     // Plugin host CLI: `runenote plugins …` / `runenote publish …` never open a window.
     if plugin_cli_requested(&args) {
         std::process::exit(plugins::cli(&args, &state::app_dir()));
+    }
+    // `template …` is a headless CLI command: dispatch before GUI setup and before
+    // `handle_cli_meta` so `runenote template --help` uses the template help text.
+    // `--version`/`-V` stay handled globally for the bare command.
+    if args.first().map(String::as_str) == Some("template") {
+        std::process::exit(templates::cli(&args[1..], &state::app_dir()));
     }
     if handle_cli_meta(&args) {
         return;
