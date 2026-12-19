@@ -34,6 +34,7 @@ This file is for any coding agent taking over the repo.
   push tag `vX.Y.Z` (or run the `release` workflow manually).
   It builds linux-x64 / macos-arm64 / windows-x64 + `checksums.txt` + `latest.json` as a GitHub Release.
   The updater manifest format and default `update.url` are documented in README §8.
+- Linux release builds are pinned to `ubuntu-22.04` (glibc 2.35) on purpose, so `linux-x64` assets also run on Debian 12+/Ubuntu 22.04+/older servers (v0.2.1's `ubuntu-latest` build needed glibc 2.43 and failed on Debian 13). Do not switch back casually.
 - Don't run mutating commands against a user's real vault when testing; use temp dirs / `fixtures/vault`.
 
 ## Where things are
