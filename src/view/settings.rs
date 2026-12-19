@@ -907,6 +907,14 @@ fn about_section(s: &AppState, k: &Kit) -> El {
         )
         .child(text("新版本下载到 app_dir/bin/，点「重启更新」→ 旧进程退出、新版本启动；不满意可在下方切回旧版本。")
             .font(k.ty.small).color(c.text_faint).wrap().wrap_anywhere());
+    if let Some(t) = &s.update.last_check {
+        page = page.child(
+            text(format!("上次检查: {t}"))
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .key("update-last-check"),
+        );
+    }
     let versions = crate::update::installed_versions(&s.app_dir);
     if !versions.is_empty() {
         page = page.child(heading(k, "已下载的版本（bin/）"));

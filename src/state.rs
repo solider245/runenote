@@ -868,6 +868,8 @@ pub struct UpdateState {
     pub ready: Option<ReadyUpdate>,
     pub error: Option<String>,
     pub last_note: Option<String>,
+    /// Local time of the last finished check (this session), shown in About.
+    pub last_check: Option<String>,
     pub manual: bool,
     pub auto_started: bool,
     pub task: Option<Arc<Mutex<Option<crate::update::UpdateEvent>>>>,
@@ -881,6 +883,7 @@ impl Default for UpdateState {
             ready: None,
             error: None,
             last_note: None,
+            last_check: None,
             manual: false,
             auto_started: false,
             task: None,
@@ -2594,6 +2597,7 @@ impl AppState {
     pub fn apply_update_event(&mut self, ev: crate::update::UpdateEvent) {
         self.update.checking = false;
         self.update.task = None;
+        self.update.last_check = Some(chrono::Local::now().format("%Y-%m-%d %H:%M").to_string());
         let manual = self.update.manual;
         match ev {
             crate::update::UpdateEvent::UpToDate { version } => {
