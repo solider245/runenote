@@ -52,6 +52,7 @@ DESKTOP_DIR="$HOME/.local/share/applications"
 ICON_DIR="$HOME/.local/share/icons/hicolor/256x256/apps"
 DESKTOP_FILE="$DESKTOP_DIR/runenote.desktop"
 ICON_FILE="$ICON_DIR/runenote.png"
+LAUNCHER="$BIN_DIR/runenote-launcher"
 
 SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
 SYSTEMD_SERVICE="$SYSTEMD_USER_DIR/runenote-sync.service"
@@ -92,7 +93,8 @@ if [ "$APPLY" -eq 0 ]; then
   say "app_dir   = $APP_DIR"
   say "bin/current = $VERSION"
   say "binary    = $BINARY"
-  say "1) 桌面条目 = $DESKTOP_FILE （Exec=$BINARY，Icon=runenote）"
+  say "1) 桌面条目 = $DESKTOP_FILE （Exec=$LAUNCHER 读 bin/current，Icon=runenote）"
+  say "   启动器     = $LAUNCHER （exec $BIN_DIR/runenote-<current>，0755）"
   if [ "$HAVE_ICON" -eq 1 ]; then
     say "   图标将拷贝：$ICON_SRC -> $ICON_FILE"
   else
@@ -101,7 +103,7 @@ if [ "$APPLY" -eq 0 ]; then
   fi
   if [ "$AUTOSTART" -eq 1 ]; then
     say "2) systemd 用户单元 = $SYSTEMD_SERVICE + $SYSTEMD_TIMER"
-    say "   ExecStart=$BINARY sync（OnCalendar=hourly，Persistent=true）"
+    say "   ExecStart=$LAUNCHER sync（OnCalendar=hourly，Persistent=true）"
     say "   注意：runenote sync CLI 已并入主线 L7 lane sync-cli-headless，可被 timer 调用；0.3.1+ 已包含 sync 子命令；旧二进制可能不含。"
     say "   写入后由用户自行执行：systemctl --user daemon-reload && systemctl --user enable --now runenote-sync.timer"
   else
@@ -126,18 +128,33 @@ else
   say "      如需图标请自行放到 $ICON_FILE"
 fi
 
+cat > "$LAUNCHER" <<EOF
+#!/bin/sh
+# RuneNote launcher — 执行 bin/current 所指向的当前版本二进制。
+# 由 scripts/install/linux.sh 生成；升级覆盖，自动更新后无需重装 .desktop。
+bin_dir="$BIN_DIR"
+version="\$(tr -d ' \t\r\n' < "\$bin_dir/current" 2>/dev/null)"
+if [ -z "\$version" ] || [ ! -x "\$bin_dir/runenote-\$version" ]; then
+  echo "RuneNote: 找不到当前版本（\$bin_dir/current）" >&2
+  exit 1
+fi
+exec "\$bin_dir/runenote-\$version" "\$@"
+EOF
+chmod 0755 "$LAUNCHER"
+say "写入 $LAUNCHER （读 bin/current，0755）"
+
 cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
 Type=Application
 Name=RuneNote
 Comment=RuneNote — 本地优先 Markdown 笔记（Rust + Rune 原生 UI）
-Exec=$BINARY
+Exec=$LAUNCHER
 Icon=runenote
 Terminal=false
 Categories=Office;TextEditor;
 StartupNotify=true
 EOF
-say "写入 $DESKTOP_FILE （Exec=$BINARY，Icon=runenote）"
+say "写入 $DESKTOP_FILE （Exec=$LAUNCHER，Icon=runenote）"
 
 # 2) systemd 用户自启（定时同步，<当前二进制> sync）
 if [ "$AUTOSTART" -eq 1 ]; then
@@ -151,10 +168,10 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=$BINARY sync
+ExecStart=$LAUNCHER sync
 WorkingDirectory=$APP_DIR
 EOF
-  say "写入 $SYSTEMD_SERVICE （ExecStart=$BINARY sync）"
+  say "写入 $SYSTEMD_SERVICE （ExecStart=$LAUNCHER sync）"
 
   cat > "$SYSTEMD_TIMER" <<EOF
 [Unit]
@@ -178,5 +195,5 @@ else
 fi
 
 say "apply 完成。"
-say "卸载/回滚：rm -f $DESKTOP_FILE $ICON_FILE；自启移除：systemctl --user disable --now runenote-sync.timer && rm -f $SYSTEMD_SERVICE $SYSTEMD_TIMER"
+say "卸载/回滚：rm -f $DESKTOP_FILE $LAUNCHER $ICON_FILE；自启移除：systemctl --user disable --now runenote-sync.timer && rm -f $SYSTEMD_SERVICE $SYSTEMD_TIMER"
 exit 0

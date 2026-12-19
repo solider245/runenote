@@ -4,16 +4,18 @@
 //! Server (`runenote serve --bind 127.0.0.1:8787 --data <dir> --token <token>`,
 //! or `--token-file <path>` to keep the token out of `ps`):
 //!   * `GET /health`               — open, returns `{ok, seq, notes, service, version}`
-//!   * `GET /api/notes?since=<seq>` — `{seq, changes:[{seq, path, deleted, mtime, content?}]}`
-//!   * `GET /api/note?path=<rel>`  — raw Markdown body (`text/markdown`)
+//!   * `GET /api/notes?since=<seq>[&include_assets=1]` — `{seq, changes:[{seq, path, deleted, mtime, content?}]}`
+//!   * `GET /api/note?path=<rel>`  — raw Markdown body, or image bytes for `assets/**` attachments
 //!   * `PUT /api/note?path=<rel>`  — raw body (max 8 MiB) → atomic write, `seq+1`, history snapshot
 //!   * `DELETE /api/note?path=`    — tombstone, `seq+1` (idempotent when already gone)
 //!   * `GET /events?since=<seq>`   — SSE (`text/event-stream`, `retry: 3000`), one `change` event per change
 //! Everything under `/api/*` and `/events` requires `Authorization: Bearer <token>`.
 //!
-//! Storage layout under the data directory: plain `.md` files at `<data>/<rel>`,
-//! authoritative state at `<data>/.runenote/state.json` (seq + per-file metadata/tombstones),
-//! rollback snapshots at `<data>/.runenote/history/<seq>/<rel>` (plus `event.json`).
+//! Storage layout under the data directory: plain `.md` files and `assets/**` images at
+//! `<data>/<rel>`, authoritative state at `<data>/.runenote/state.json` (seq + per-file
+//! metadata/tombstones), rollback snapshots at `<data>/.runenote/history/<seq>/<rel>` (plus
+//! `event.json`). `/api/notes` returns only `.md` unless the client passes `include_assets=1`
+//! (old clients stay compatible); attachment bodies are fetched with `GET /api/note`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -56,8 +58,10 @@ const SSE_MAX_EVENTS: usize = 2000;
 // Path safety
 // ---------------------------------------------------------------------------
 
-/// Accept only vault-relative `.md` paths: no `..`, no leading `/`, no dot-entries,
-/// no backslashes, and no `*.conflict-*` copies (those stay local, like in S3 sync).
+/// Accept only safe vault-relative paths: `.md` notes anywhere, or whitelisted images under
+/// `assets/**` (png/jpg/jpeg/gif/webp). Rejected: `..`, a leading `/`, dot-entries
+/// (`.runenote`, `.obsidian`, `.trash`, `.hidden`), backslashes/NUL, and `*.conflict-*` copies
+/// (those stay local, like in S3 sync). The 8 MiB cap is enforced by the PUT body limit.
 pub fn safe_hub_rel(rel: &str) -> Option<String> {
     let rel = rel.trim();
     if rel.is_empty() || rel.len() > 1024 {
@@ -74,14 +78,16 @@ pub fn safe_hub_rel(rel: &str) -> Option<String> {
             return None;
         }
     }
-    if !rel.ends_with(".md") {
-        return None;
-    }
     let name = rel.rsplit('/').next().unwrap_or("");
     if name == ".md" || name.contains(".conflict-") {
         return None;
     }
-    Some(rel.to_string())
+    // Keep the old `.md` rule byte-for-byte (lowercase suffix), then allow attachments.
+    if rel.ends_with(".md") || sync::is_asset_rel(rel) {
+        Some(rel.to_string())
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -276,13 +282,15 @@ impl HubServer {
         Ok(seq)
     }
 
-    /// Changes with `seq > since`, oldest first, with the current content inlined.
-    pub fn changes_since(&self, since: u64) -> (u64, Vec<HubChange>) {
+    /// Changes with `seq > since`, oldest first, with Markdown content inlined. Attachments
+    /// are only included when `include_assets` is set (old clients keep seeing `.md` only),
+    /// and their `content` stays `None`: binary bodies go through `GET /api/note`.
+    pub fn changes_since(&self, since: u64, include_assets: bool) -> (u64, Vec<HubChange>) {
         let Ok(store) = self.store.lock() else { return (0, Vec::new()) };
         let mut items: Vec<(String, HubFile)> = store
             .files
             .iter()
-            .filter(|(_, f)| f.seq > since)
+            .filter(|(p, f)| f.seq > since && (include_assets || !sync::is_asset_rel(p)))
             .map(|(p, f)| (p.clone(), f.clone()))
             .collect();
         let seq = store.seq;
@@ -291,21 +299,25 @@ impl HubServer {
         let changes = items
             .into_iter()
             .map(|(path, f)| {
-                let content = if f.deleted { None } else { fs::read_to_string(self.root.join(&path)).ok() };
+                let content = if f.deleted || sync::is_asset_rel(&path) {
+                    None
+                } else {
+                    fs::read_to_string(self.root.join(&path)).ok()
+                };
                 HubChange { seq: f.seq, path, deleted: f.deleted, mtime: f.mtime, content }
             })
             .collect();
         (seq, changes)
     }
 
-    /// Current body of a live note.
-    pub fn note_content(&self, rel: &str) -> Option<String> {
+    /// Current bytes of a live note or attachment.
+    pub fn note_bytes(&self, rel: &str) -> Option<Vec<u8>> {
         let store = self.store.lock().ok()?;
         if store.files.get(rel).map(|f| f.deleted).unwrap_or(true) {
             return None;
         }
         drop(store);
-        fs::read_to_string(self.root.join(rel)).ok()
+        fs::read(self.root.join(rel)).ok()
     }
 
     fn record_history(&self, seq: u64, rel: &str, content: Option<&[u8]>, deleted: bool) -> Result<(), String> {
@@ -565,6 +577,11 @@ fn query_get(query: &[(String, String)], key: &str) -> Option<String> {
     query.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
 }
 
+/// Boolean query flag: `1`/`true`/`yes` count as on, anything else (including absence) off.
+fn query_flag(query: &[(String, String)], key: &str) -> bool {
+    matches!(query_get(query, key).as_deref(), Some("1" | "true" | "yes"))
+}
+
 /// Percent-decode a query component. `+` stays a literal `+` (callers encode spaces as `%20`).
 pub fn url_decode(s: &str) -> String {
     let bytes = s.as_bytes();
@@ -646,7 +663,7 @@ fn handle_conn(stream: TcpStream, srv: Arc<HubServer>) {
     match (req.method.as_str(), path.as_str()) {
         ("GET", "/api/notes") => {
             let since = query_get(&query, "since").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-            let (seq, changes) = srv.changes_since(since);
+            let (seq, changes) = srv.changes_since(since, query_flag(&query, "include_assets"));
             let body = json!(HubDelta { seq, changes });
             let _ = respond_json(&mut out, 200, "OK", &body);
         }
@@ -655,9 +672,9 @@ fn handle_conn(stream: TcpStream, srv: Arc<HubServer>) {
                 let _ = respond_json(&mut out, 400, "Bad Request", &json!({"error": "bad path"}));
                 return;
             };
-            match srv.note_content(&rel) {
-                Some(text) => {
-                    let _ = respond_bytes(&mut out, 200, "OK", "text/markdown; charset=utf-8", text.as_bytes());
+            match srv.note_bytes(&rel) {
+                Some(bytes) => {
+                    let _ = respond_bytes(&mut out, 200, "OK", sync::content_type_for(&rel), &bytes);
                 }
                 None => {
                     let _ = respond_json(&mut out, 404, "Not Found", &json!({"error": "not found"}));
@@ -673,7 +690,8 @@ fn handle_conn(stream: TcpStream, srv: Arc<HubServer>) {
                 let _ = respond_json(&mut out, 413, "Payload Too Large", &json!({"error": "body too large"}));
                 return;
             }
-            if std::str::from_utf8(&req.body).is_err() {
+            // Markdown stays UTF-8; attachment bodies are arbitrary binary.
+            if !sync::is_asset_rel(&rel) && std::str::from_utf8(&req.body).is_err() {
                 let _ = respond_json(&mut out, 400, "Bad Request", &json!({"error": "body must be UTF-8"}));
                 return;
             }
@@ -708,7 +726,7 @@ fn handle_conn(stream: TcpStream, srv: Arc<HubServer>) {
         }
         ("GET", "/events") => {
             let since = query_get(&query, "since").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-            handle_sse(out, srv, since);
+            handle_sse(out, srv, since, query_flag(&query, "include_assets"));
         }
         _ => {
             let _ = respond_json(&mut out, 404, "Not Found", &json!({"error": "not found"}));
@@ -718,7 +736,7 @@ fn handle_conn(stream: TcpStream, srv: Arc<HubServer>) {
 
 /// Server-sent events: replay everything after `since`, then keep the stream open with
 /// heartbeats until the peer disconnects (write error), the event cap, or `SSE_MAX_SECS`.
-fn handle_sse(mut out: TcpStream, srv: Arc<HubServer>, since: u64) {
+fn handle_sse(mut out: TcpStream, srv: Arc<HubServer>, since: u64, include_assets: bool) {
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\
 Connection: close\r\nX-Accel-Buffering: no\r\n\r\n";
     // `retry:` is an SSE field (blank line terminated): tell clients to reconnect after 3s.
@@ -733,7 +751,7 @@ Connection: close\r\nX-Accel-Buffering: no\r\n\r\n";
     let mut last_beat = Instant::now();
     let mut sent = 0usize;
     while !srv.stopped() {
-        let (_, changes) = srv.changes_since(cursor);
+        let (_, changes) = srv.changes_since(cursor, include_assets);
         if !changes.is_empty() {
             for c in &changes {
                 let payload = serde_json::to_string(c).unwrap_or_else(|_| "{}".into());
@@ -776,9 +794,10 @@ OPTIONS:\n  --bind <addr>      listen address (default {DEFAULT_BIND})\n  \
 -h, --help         print this help and exit\n\n\
 TOKEN:\n  --token / --token-file (mutually exclusive) override the {TOKEN_ENV} env var.\n\n\
 API:\n  GET    /health              (open)  -> {{ok, seq, notes, service, version}}\n  \
-GET    /api/notes?since=<n>          -> {{seq, changes:[{{seq,path,deleted,mtime,content?}}]}}\n  \
-GET    /api/note?path=<rel>          -> raw markdown body\n  \
-PUT    /api/note?path=<rel>          -> write body (max 8 MiB), seq+1 -> {{seq}}\n  \
+GET    /api/notes?since=<n>          -> {{seq, changes:[{{seq,path,deleted,mtime,content?}}]}} (.md only)\n  \
+GET    /api/notes?since=<n>&include_assets=1 -> same, plus assets/** images\n  \
+GET    /api/note?path=<rel>          -> raw markdown body or image bytes\n  \
+PUT    /api/note?path=<rel>          -> write body (max 8 MiB; .md must be UTF-8), seq+1 -> {{seq}}\n  \
 DELETE /api/note?path=<rel>          -> tombstone, seq+1 -> {{seq}}\n  \
 GET    /events?since=<n>             -> text/event-stream of changes (retry: 3000)\n"
     )
@@ -946,26 +965,45 @@ impl HubClient {
     }
 
     pub fn delta(&self, since: u64) -> Result<HubDelta, String> {
-        let url = format!("{}/api/notes?since={since}", self.base);
+        // `include_assets=1` is the new-client protocol: old hubs ignore the extra parameter
+        // and simply keep returning `.md` changes.
+        let url = format!("{}/api/notes?since={since}&include_assets=1", self.base);
         let resp = self.auth(self.agent.get(&url)).call().map_err(http_err("/api/notes"))?;
         let text = resp.into_string().map_err(|e| format!("/api/notes 读取失败: {e}"))?;
         serde_json::from_str(&text).map_err(|e| format!("/api/notes 解析失败: {e}"))
     }
 
-    /// Fetch a single note body (`GET /api/note`); the delta already inlines content.
+    /// Fetch a single note body (`GET /api/note`); the delta already inlines Markdown content.
     #[allow(dead_code)]
     pub fn fetch_note(&self, rel: &str) -> Result<String, String> {
-        let url = format!("{}/api/note?path={}", self.base, sync::uri_encode(rel, true));
-        let resp = self.auth(self.agent.get(&url)).call().map_err(http_err("/api/note"))?;
-        resp.into_string().map_err(|e| format!("/api/note 读取失败: {e}"))
+        let bytes = self.fetch_bytes(rel)?;
+        String::from_utf8(bytes).map_err(|e| format!("/api/note 不是 UTF-8: {e}"))
     }
 
+    /// Fetch raw bytes (`GET /api/note`) for notes and binary attachments alike.
+    pub fn fetch_bytes(&self, rel: &str) -> Result<Vec<u8>, String> {
+        let url = format!("{}/api/note?path={}", self.base, sync::uri_encode(rel, true));
+        let resp = self.auth(self.agent.get(&url)).call().map_err(http_err("/api/note"))?;
+        let mut buf = Vec::new();
+        use std::io::Read;
+        resp.into_reader().read_to_end(&mut buf).map_err(|e| format!("/api/note 读取失败: {e}"))?;
+        Ok(buf)
+    }
+
+    /// Text convenience wrapper used by tests; the sync itself goes through [`Self::put_bytes`].
+    #[allow(dead_code)]
     pub fn put_note(&self, rel: &str, body: &str) -> Result<u64, String> {
+        self.put_bytes(rel, body.as_bytes())
+    }
+
+    /// Write raw bytes (`PUT /api/note`) with the matching Content-Type; used for both
+    /// UTF-8 Markdown and binary attachments.
+    pub fn put_bytes(&self, rel: &str, bytes: &[u8]) -> Result<u64, String> {
         let url = format!("{}/api/note?path={}", self.base, sync::uri_encode(rel, true));
         let resp = self
             .auth(self.agent.put(&url))
-            .set("Content-Type", "text/markdown; charset=utf-8")
-            .send_bytes(body.as_bytes())
+            .set("Content-Type", sync::content_type_for(rel))
+            .send_bytes(bytes)
             .map_err(http_err("PUT /api/note"))?;
         let text = resp.into_string().map_err(|e| format!("PUT 读取失败: {e}"))?;
         let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("PUT 解析失败: {e}"))?;
@@ -1011,6 +1049,8 @@ fn decide_hub(local_changed: bool) -> HubAction {
 /// Everything `apply_changes` needs besides the manifest/report.
 struct ApplyCtx<'a> {
     root: &'a Path,
+    /// Used to fetch attachment bytes: `/api/notes` inlines only Markdown content.
+    client: &'a HubClient,
     /// Deletions are applied only when the user opted in (`sync.hub_delete`).
     delete_enabled: bool,
     stamp: &'a str,
@@ -1064,14 +1104,24 @@ fn apply_changes(
             }
             continue;
         }
-        let content = ch.content.clone().unwrap_or_default();
-        let rsha = sync::sha256_hex(content.as_bytes());
+        // Markdown arrives inline; attachments are binary and fetched with GET /api/note.
+        let bytes = match &ch.content {
+            Some(text) => text.as_bytes().to_vec(),
+            None => match ctx.client.fetch_bytes(rel) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    report.errors.push(e);
+                    continue;
+                }
+            },
+        };
+        let rsha = sync::sha256_hex(&bytes);
         match local.get(rel) {
             Some((lsha, _)) if *lsha == rsha => {
                 report.skipped += 1;
                 manifest.files.insert(ch.path.clone(), SyncFile { sha256: rsha, last_synced_mtime: ch.mtime });
             }
-            None => match atomic_write(&path, content.as_bytes()) {
+            None => match atomic_write(&path, &bytes) {
                 Ok(()) => {
                     report.downloaded += 1;
                     manifest.files.insert(ch.path.clone(), SyncFile { sha256: rsha, last_synced_mtime: ch.mtime });
@@ -1083,7 +1133,7 @@ fn apply_changes(
                     || manifest.files.get(rel).map(|f| f.sha256 != *lsha).unwrap_or(true);
                 match decide_hub(local_changed) {
                     // Manifest still matches → the local copy is untouched, take the hub version.
-                    HubAction::ApplyRemote => match atomic_write(&path, content.as_bytes()) {
+                    HubAction::ApplyRemote => match atomic_write(&path, &bytes) {
                         Ok(()) => {
                             report.downloaded += 1;
                             manifest.files.insert(ch.path.clone(), SyncFile { sha256: rsha, last_synced_mtime: ch.mtime });
@@ -1092,7 +1142,7 @@ fn apply_changes(
                     },
                     // Both sides moved: keep the local file, park the hub copy as *.conflict-*.
                     HubAction::Conflict => match vault::note_path(ctx.root, &sync::conflict_rel(rel, ctx.stamp)) {
-                        Some(cpath) => match atomic_write(&cpath, content.as_bytes()) {
+                        Some(cpath) => match atomic_write(&cpath, &bytes) {
                             Ok(()) => report.conflicts += 1,
                             Err(e) => report.errors.push(format!("写入冲突副本失败: {e}")),
                         },
@@ -1105,10 +1155,12 @@ fn apply_changes(
     settled
 }
 
-/// Two-way sync of `.md` files against a hub. `seq`-based delta pull, sha-based push,
-/// conflict copies for paths touched on both sides, deletions only when `hub_delete` is on.
-/// `sync.ignore` globs are applied to the local scan and to every remote change, so ignored
-/// notes are never pushed, pulled or deleted in either direction.
+/// Two-way sync of `.md` notes and `assets/**` image attachments against a hub. `seq`-based
+/// delta pull (attachments via `include_assets=1` + `GET /api/note`), sha-based push, conflict
+/// copies for paths touched on both sides (extension preserved, never uploaded), deletions
+/// only when `hub_delete` is on. `sync.ignore` globs are applied to the local scan and to
+/// every remote change, so ignored files are never pushed, pulled or deleted in either
+/// direction.
 ///
 /// Two delta reads per round: the first drives what we apply, the second (taken *after* our
 /// own pushes) advances `hub_seq` without skipping anything another client pushed in
@@ -1135,7 +1187,7 @@ pub fn sync_hub_vault(
     // 1. Apply the hub delta accumulated since the last round.
     let delta = client.delta(manifest.hub_seq)?;
     let none: BTreeSet<String> = BTreeSet::new();
-    let ctx = ApplyCtx { root, delete_enabled: cfg.hub_delete, stamp, pushed: &none, ignore };
+    let ctx = ApplyCtx { root, client: &client, delete_enabled: cfg.hub_delete, stamp, pushed: &none, ignore };
     let settled = apply_changes(&ctx, manifest, &delta.changes, &mut report);
 
     // 2. Push local additions/modifications the delta did not cover.
@@ -1150,11 +1202,16 @@ pub fn sync_hub_vault(
             continue;
         }
         let bytes = fs::read(root.join(rel)).unwrap_or_default();
-        let Ok(text) = std::str::from_utf8(&bytes) else {
+        if sync::is_asset_rel(rel) {
+            if bytes.len() as u64 > sync::MAX_ASSET_BYTES {
+                report.errors.push(format!("{rel} 超过 8 MiB，跳过"));
+                continue;
+            }
+        } else if std::str::from_utf8(&bytes).is_err() {
             report.errors.push(format!("{rel} 不是合法的 UTF-8 文本，跳过"));
             continue;
-        };
-        match client.put_note(rel, text) {
+        }
+        match client.put_bytes(rel, &bytes) {
             Ok(_) => {
                 report.uploaded += 1;
                 manifest.files.insert(rel.clone(), SyncFile { sha256: lsha.clone(), last_synced_mtime: *lmt });
@@ -1184,7 +1241,7 @@ pub fn sync_hub_vault(
     // 4. Second delta read: everything that landed while we were pushing (our own writes and
     //    any concurrent push) is applied and the cursor advances past it.
     let tail = client.delta(delta.seq)?;
-    let ctx2 = ApplyCtx { root, delete_enabled: cfg.hub_delete, stamp, pushed: &pushed, ignore };
+    let ctx2 = ApplyCtx { root, client: &client, delete_enabled: cfg.hub_delete, stamp, pushed: &pushed, ignore };
     apply_changes(&ctx2, manifest, &tail.changes, &mut report);
     manifest.hub_seq = tail.seq;
     manifest.last_sync = sync::now_secs();
@@ -1257,6 +1314,22 @@ mod tests {
         }
     }
 
+    /// GET raw bytes plus the response Content-Type (attachments are binary).
+    fn raw_get_bytes(url: &str, token: &str) -> Result<(String, Vec<u8>), String> {
+        let agent = ureq::AgentBuilder::new().timeout_read(Duration::from_secs(5)).build();
+        match agent.get(url).set("Authorization", &format!("Bearer {token}")).call() {
+            Ok(resp) => {
+                let ctype = resp.header("content-type").unwrap_or("").to_string();
+                let mut body = Vec::new();
+                use std::io::Read;
+                resp.into_reader().read_to_end(&mut body).map_err(|e| e.to_string())?;
+                Ok((ctype, body))
+            }
+            Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// Send a raw HTTP/1.1 request and return the whole response (server closes the socket).
     fn raw_http(addr: &str, request: &[u8]) -> String {
         let mut stream = TcpStream::connect(addr).unwrap();
@@ -1301,6 +1374,38 @@ mod tests {
             "a\\b.md",
             "b.conflict-20261218-120000.md",
             "sub/a.conflict-20260101-000000.md",
+        ] {
+            assert!(safe_hub_rel(bad).is_none(), "should reject {bad:?}");
+        }
+    }
+
+    /// A tiny binary payload with the PNG signature and invalid UTF-8 bytes.
+    fn png_bytes() -> Vec<u8> {
+        vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0x80, 0x01]
+    }
+
+    #[test]
+    fn safe_hub_rel_accepts_assets_images_and_rejects_everything_else() {
+        for ok in ["assets/pic.png", "assets/sub/photo.JPG", "assets/a/b/c.jpeg", "assets/x.gif", "assets/y.webp"] {
+            assert_eq!(safe_hub_rel(ok).as_deref(), Some(ok), "should accept {ok:?}");
+        }
+        for bad in [
+            "pic.png",
+            "other/pic.png",
+            "assets/pic.svg",
+            "assets/pic.txt",
+            "assets/",
+            "assets",
+            "assets//pic.png",
+            "assets/../pic.png",
+            "assets/./pic.png",
+            "assets/.hidden/pic.png",
+            "assets/pic.conflict-20261218-120000.png",
+            ".obsidian/pic.png",
+            ".runenote/pic.png",
+            ".trash/pic.png",
+            "assets\\pic.png",
+            "/assets/pic.png",
         ] {
             assert!(safe_hub_rel(bad).is_none(), "should reject {bad:?}");
         }
@@ -1470,6 +1575,73 @@ mod tests {
     }
 
     #[test]
+    fn put_get_delete_attachment_roundtrips_binary_bytes() {
+        let hub = Hub::start("asset-io");
+        let client = hub.client();
+        let bytes = png_bytes();
+
+        // Binary bodies are accepted for attachments (and history keeps an exact copy).
+        assert_eq!(client.put_bytes("assets/pic.png", &bytes).unwrap(), 1);
+        assert_eq!(fs::read(hub.data.join("assets/pic.png")).unwrap(), bytes);
+        assert_eq!(fs::read(history_dir(&hub.data, 1).join("assets/pic.png")).unwrap(), bytes);
+        let (ctype, got) =
+            raw_get_bytes(&format!("{}/api/note?path=assets%2Fpic.png", hub.url()), TOKEN).unwrap();
+        assert_eq!(got, bytes);
+        assert_eq!(ctype, "image/png");
+        assert_eq!(client.fetch_bytes("assets/pic.png").unwrap(), bytes);
+
+        // Markdown keeps the UTF-8 rule: invalid bytes stay a 400.
+        let err = client.put_bytes("bad.md", &[0xff, 0xfe]).unwrap_err();
+        assert!(err.contains("400"), "{err}");
+        assert!(!hub.data.join("bad.md").exists());
+
+        // DELETE tombstones an attachment like a note and is idempotent.
+        assert_eq!(client.delete_note("assets/pic.png").unwrap(), 2);
+        assert!(!hub.data.join("assets/pic.png").exists());
+        assert_eq!(client.delete_note("assets/pic.png").unwrap(), 2);
+        assert!(client.fetch_bytes("assets/pic.png").unwrap_err().contains("404"));
+    }
+
+    #[test]
+    fn notes_endpoint_returns_only_markdown_by_default() {
+        let hub = Hub::start("asset-delta");
+        let client = hub.client();
+        client.put_note("a.md", "A\n").unwrap();
+        client.put_bytes("assets/pic.png", &png_bytes()).unwrap();
+
+        let base = hub.url();
+        let default: HubDelta =
+            serde_json::from_str(&raw_get(&format!("{base}/api/notes?since=0"), Some(TOKEN)).unwrap()).unwrap();
+        assert_eq!(default.seq, 2);
+        assert_eq!(default.changes.len(), 1, "old clients see .md only: {default:?}");
+        assert_eq!(default.changes[0].path, "a.md");
+
+        let all: HubDelta = serde_json::from_str(
+            &raw_get(&format!("{base}/api/notes?since=0&include_assets=1"), Some(TOKEN)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(all.changes.len(), 2);
+        let asset = all.changes.iter().find(|c| c.path == "assets/pic.png").unwrap();
+        assert!(asset.content.is_none(), "binary content is not inlined: {asset:?}");
+        assert_eq!(all.changes.iter().find(|c| c.path == "a.md").unwrap().content.as_deref(), Some("A\n"));
+
+        // The new client always asks for assets.
+        assert_eq!(client.delta(0).unwrap().changes.len(), 2);
+
+        // A tombstone is hidden by default too.
+        client.delete_note("assets/pic.png").unwrap();
+        let default: HubDelta =
+            serde_json::from_str(&raw_get(&format!("{base}/api/notes?since=2"), Some(TOKEN)).unwrap()).unwrap();
+        assert!(default.changes.is_empty(), "{default:?}");
+        let all: HubDelta = serde_json::from_str(
+            &raw_get(&format!("{base}/api/notes?since=2&include_assets=1"), Some(TOKEN)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(all.changes.len(), 1);
+        assert!(all.changes[0].deleted);
+    }
+
+    #[test]
     fn delete_creates_tombstone_and_bumps_seq_once() {
         let hub = Hub::start("delete");
         let client = hub.client();
@@ -1621,6 +1793,18 @@ mod tests {
 
     fn read(dir: &Path, rel: &str) -> Option<String> {
         fs::read_to_string(dir.join(rel)).ok()
+    }
+
+    fn write_bytes(dir: &Path, rel: &str, bytes: &[u8]) {
+        let path = dir.join(rel);
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn read_bytes(dir: &Path, rel: &str) -> Option<Vec<u8>> {
+        fs::read(dir.join(rel)).ok()
     }
 
     #[test]
@@ -1791,6 +1975,119 @@ mod tests {
 
     fn manifest_has(m: &SyncManifest, rel: &str) -> bool {
         m.files.contains_key(rel)
+    }
+
+    #[test]
+    fn hub_sync_roundtrips_and_conflicts_attachments() {
+        let hub = Hub::start("asset-sync");
+        let root = tmp_dir("asset-sync-vault");
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let v1 = png_bytes();
+        let v2 = [png_bytes(), vec![2]].concat();
+        let v3 = [png_bytes(), vec![3]].concat();
+        write_bytes(&a, "assets/pic.png", &v1);
+        write(&a, "note.md", "N\n");
+
+        // A uploads the note and the image; the hub stores the exact bytes.
+        let mut ma = SyncManifest::default();
+        let ra = sync_hub_vault(&a, &hub.cfg(), &mut ma, "20261218-100000").unwrap();
+        assert!(ra.errors.is_empty(), "{ra:?}");
+        assert_eq!(ra.uploaded, 2, "{ra:?}");
+        assert_eq!(fs::read(hub.data.join("assets/pic.png")).unwrap(), v1);
+
+        // B pulls both: Markdown inline, attachment through GET /api/note.
+        let mut mb = SyncManifest::default();
+        let rb = sync_hub_vault(&b, &hub.cfg(), &mut mb, "20261218-100000").unwrap();
+        assert!(rb.errors.is_empty(), "{rb:?}");
+        assert_eq!(rb.downloaded, 2, "{rb:?}");
+        assert_eq!(read_bytes(&b, "assets/pic.png").as_deref(), Some(v1.as_slice()));
+        assert_eq!(read(&b, "note.md").as_deref(), Some("N\n"));
+
+        // A pushes a newer image, B edits its own copy: both moved → conflict copy.
+        write_bytes(&a, "assets/pic.png", &v2);
+        let ra2 = sync_hub_vault(&a, &hub.cfg(), &mut ma, "20261218-101000").unwrap();
+        assert_eq!(ra2.uploaded, 1, "{ra2:?}");
+        write_bytes(&b, "assets/pic.png", &v3);
+        let rb2 = sync_hub_vault(&b, &hub.cfg(), &mut mb, "20261218-102000").unwrap();
+        assert!(rb2.errors.is_empty(), "{rb2:?}");
+        assert_eq!(rb2.conflicts, 1, "{rb2:?}");
+        assert_eq!(rb2.uploaded, 0, "a conflict never overwrites the hub: {rb2:?}");
+        assert_eq!(read_bytes(&b, "assets/pic.png").as_deref(), Some(v3.as_slice()));
+        let copy = "assets/pic.conflict-20261218-102000.png";
+        assert_eq!(read_bytes(&b, copy).as_deref(), Some(v2.as_slice()), "extension preserved");
+        assert!(!manifest_has(&mb, copy));
+        assert_eq!(hub.client().fetch_bytes("assets/pic.png").unwrap(), v2);
+
+        // The conflict copy is never uploaded; the next round pushes B's own version.
+        let rb3 = sync_hub_vault(&b, &hub.cfg(), &mut mb, "20261218-103000").unwrap();
+        assert!(rb3.errors.is_empty(), "{rb3:?}");
+        assert_eq!(rb3.uploaded, 1, "{rb3:?}");
+        let paths: Vec<String> =
+            hub.client().delta(0).unwrap().changes.into_iter().map(|c| c.path).collect();
+        assert!(!paths.iter().any(|p| p.contains(".conflict-")), "{paths:?}");
+        assert_eq!(hub.client().fetch_bytes("assets/pic.png").unwrap(), v3);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_sync_keeps_attachment_deletions_local_by_default() {
+        let hub = Hub::start("asset-del");
+        let root = tmp_dir("asset-del-vault");
+        let a = root.join("a");
+        let b = root.join("b");
+        let c = root.join("c");
+        for dir in [&a, &b, &c] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let bytes = png_bytes();
+        write_bytes(&a, "assets/pic.png", &bytes);
+        let mut ma = SyncManifest::default();
+        sync_hub_vault(&a, &hub.cfg(), &mut ma, "20261218-100000").unwrap();
+        let mut mb = SyncManifest::default();
+        let mut mc = SyncManifest::default();
+        sync_hub_vault(&b, &hub.cfg(), &mut mb, "20261218-100000").unwrap();
+        sync_hub_vault(&c, &hub.cfg(), &mut mc, "20261218-100000").unwrap();
+        assert_eq!(read_bytes(&b, "assets/pic.png").as_deref(), Some(bytes.as_slice()));
+
+        // The hub removes the attachment; the default client keeps its local copy.
+        hub.client().delete_note("assets/pic.png").unwrap();
+        let rb = sync_hub_vault(&b, &hub.cfg(), &mut mb, "20261218-101000").unwrap();
+        assert!(rb.errors.is_empty(), "{rb:?}");
+        assert_eq!(rb.downloaded, 0, "{rb:?}");
+        assert_eq!(read_bytes(&b, "assets/pic.png").as_deref(), Some(bytes.as_slice()));
+
+        // With hub_delete = true the same tombstone is applied.
+        let mut cfg = hub.cfg();
+        cfg.hub_delete = true;
+        let rc = sync_hub_vault(&c, &cfg, &mut mc, "20261218-102000").unwrap();
+        assert!(rc.errors.is_empty(), "{rc:?}");
+        assert_eq!(rc.downloaded, 1, "{rc:?}");
+        assert_eq!(read_bytes(&c, "assets/pic.png"), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_sync_ignore_applies_to_attachments() {
+        let hub = Hub::start("asset-ignore");
+        let root = tmp_dir("asset-ignore-vault");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        write_bytes(&vault, "assets/keep.png", &png_bytes());
+        write_bytes(&vault, "assets/private/secret.png", &png_bytes());
+        let mut cfg = hub.cfg();
+        cfg.ignore = vec!["assets/private/**".into()];
+        let mut manifest = SyncManifest::default();
+        let r = sync_hub_vault(&vault, &cfg, &mut manifest, "20261219-100000").unwrap();
+        assert!(r.errors.is_empty(), "{r:?}");
+        assert_eq!(r.uploaded, 1, "only assets/keep.png is pushed: {r:?}");
+        assert!(!manifest.files.contains_key("assets/private/secret.png"));
+        let paths: Vec<String> = hub.client().delta(0).unwrap().changes.into_iter().map(|c| c.path).collect();
+        assert_eq!(paths, vec!["assets/keep.png".to_string()]);
+        assert!(vault.join("assets/private/secret.png").exists(), "ignored local file stays on disk");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

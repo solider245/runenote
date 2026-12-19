@@ -6,9 +6,11 @@
   "description": "竞品分析场景的 recipe：只提供模板与 AI 提示词，无运行入口，适合 AI 按 report 模板产出并检查",
   "types": ["recipe"],
   "templates": [
-    {"name": "report", "file": "templates/report.md", "kind": "report", "label": "竞品分析报告"}
+    {"name": "report", "file": "templates/report.md", "kind": "report", "label": "竞品分析报告（通用）"},
+    {"name": "competitor", "file": "templates/competitor.md", "kind": "report", "label": "竞品分析（对比表版）"}
   ],
   "prompts": [
-    {"name": "competitor", "file": "prompts/competitor.md", "for": "report"}
+    {"name": "competitor", "file": "prompts/competitor.md", "for": "report"},
+    {"name": "analyze", "file": "prompts/analyze.md", "for": "report"}
   ]
 }

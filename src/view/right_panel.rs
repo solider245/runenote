@@ -225,16 +225,34 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                     );
                 } else {
                     bubble = bubble.child(Markdown::new(m.content.clone()).build(k));
+                    // An error bubble is handled above and an empty reply has no
+                    // content to append, so this row only exists for real answers.
                     bubble = bubble.child(
-                        row().w_full().items_center().child(spacer()).child(
-                            CopyButton::new(m.content.clone())
-                                .show_label(true)
-                                .label("复制")
-                                .control_size(ControlSize::Mini)
-                                .variant(ButtonVariant::Ghost)
-                                .build(k)
-                                .key(format!("ai-copy-{i}")),
-                        ),
+                        row()
+                            .key(format!("ai-actions-{i}"))
+                            .w_full()
+                            .items_center()
+                            .gap(4.0)
+                            .child(spacer())
+                            .child(
+                                Button::new("追加到笔记")
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Mini)
+                                    .on_press(move |s: &mut AppState| {
+                                        s.append_ai_message_to_note(i);
+                                    })
+                                    .build(k)
+                                    .key(format!("ai-append-{i}")),
+                            )
+                            .child(
+                                CopyButton::new(m.content.clone())
+                                    .show_label(true)
+                                    .label("复制")
+                                    .control_size(ControlSize::Mini)
+                                    .variant(ButtonVariant::Ghost)
+                                    .build(k)
+                                    .key(format!("ai-copy-{i}")),
+                            ),
                     );
                 }
                 messages.child(bubble)

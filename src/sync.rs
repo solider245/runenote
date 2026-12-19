@@ -1,4 +1,5 @@
 //! S3 SigV4 signing, ListObjectsV2/PUT/GET and two-way `.md` synchronization.
+//! Image attachments under `assets/**` (png/jpg/jpeg/gif/webp, ≤ 8 MiB) sync alongside notes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -385,7 +386,7 @@ impl S3Client {
     pub fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<(), String> {
         let url = self.object_url(rel);
         let mut extra = BTreeMap::new();
-        extra.insert("content-type".into(), "text/markdown; charset=utf-8".into());
+        extra.insert("content-type".into(), content_type_for(rel).to_string());
         retry_once(|| {
             let req = self.signed_request("PUT", &url, extra.clone(), bytes)?;
             let resp = req.send_bytes(bytes).map_err(|e| format!("PUT 失败: {e}"))?;
@@ -595,7 +596,8 @@ pub fn xml_unescape(s: &str) -> String {
 }
 
 /// Parse ListBucketResult XML (Contents, Key, LastModified, IsTruncated, NextContinuationToken).
-/// Filters to `.md` objects under prefix and skips `.obsidian/`, `.trash/`, `.runenote/`.
+/// Filters to `.md` notes and `assets/**` images under prefix, skipping `.obsidian/`,
+/// `.trash/`, `.runenote/`, conflict copies, ignored globs and oversized attachments.
 #[allow(dead_code)]
 pub fn parse_list_xml(xml: &str, prefix: &str) -> Result<ListPage, String> {
     parse_list_xml_with(xml, prefix, &[])
@@ -615,8 +617,16 @@ pub fn parse_list_xml_with(xml: &str, prefix: &str, ignore: &[String]) -> Result
         rest = &after[end + "</Contents>".len()..];
         let Some(key) = xml_tag(block, "Key") else { continue };
         let rel = key.strip_prefix(prefix).unwrap_or(&key).trim_start_matches('/').to_string();
-        if rel.is_empty() || !has_md_ext(&rel) || !syncable_rel_with(&rel, ignore) {
+        if rel.is_empty() || !syncable_rel_with(&rel, ignore) {
             continue;
+        }
+        // Attachments over the cap are skipped like any other non-syncable object; the size
+        // element is optional, so a listing without it stays permissive (checked on GET).
+        if is_asset_rel(&rel) {
+            let size = xml_tag(block, "Size").and_then(|s| s.trim().parse::<u64>().ok());
+            if size.map(|s| s > MAX_ASSET_BYTES).unwrap_or(false) {
+                continue;
+            }
         }
         let lm = xml_tag(block, "LastModified")
             .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
@@ -635,8 +645,65 @@ pub fn has_md_ext(rel: &str) -> bool {
     }
 }
 
-/// True for a `.md` path sync should see at all: no dot-directories and no conflict copies.
+/// Largest attachment either sync engine carries (matches the hub's 8 MiB request cap).
+pub const MAX_ASSET_BYTES: u64 = 8 * 1024 * 1024;
+/// Image extensions accepted under `assets/**` (matched case-insensitively).
+pub const ASSET_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
+
+/// True for a whitelisted image attachment under the vault's top-level `assets/` directory.
+/// Rejects hidden components, `..`, empty components, backslashes and conflict copies, so a
+/// path accepted here is safe to join onto a vault root.
+pub fn is_asset_rel(rel: &str) -> bool {
+    if rel.contains('\\') {
+        return false;
+    }
+    // `assets` itself is a directory, never a file: require the `assets/` prefix.
+    let Some(rest) = rel.strip_prefix("assets/") else { return false };
+    if rest.is_empty() {
+        return false;
+    }
+    for comp in rel.split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." || comp.starts_with('.') {
+            return false;
+        }
+    }
+    let name = rest.rsplit('/').next().unwrap_or("");
+    if name.contains(".conflict-") {
+        return false;
+    }
+    match name.rsplit_once('.') {
+        Some((_, ext)) => ASSET_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)),
+        None => false,
+    }
+}
+
+/// Any path sync may carry: Markdown notes plus `assets/**` image attachments.
+pub fn is_sync_file_rel(rel: &str) -> bool {
+    has_md_ext(rel) || is_asset_rel(rel)
+}
+
+/// Content-Type for a synced file: Markdown for notes, the image type for attachments.
+pub fn content_type_for(rel: &str) -> &'static str {
+    let ext = rel.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    if ext.eq_ignore_ascii_case("png") {
+        "image/png"
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        "image/jpeg"
+    } else if ext.eq_ignore_ascii_case("gif") {
+        "image/gif"
+    } else if ext.eq_ignore_ascii_case("webp") {
+        "image/webp"
+    } else {
+        "text/markdown; charset=utf-8"
+    }
+}
+
+/// True for a path sync should see at all: a Markdown note or an `assets/**` image, with no
+/// dot-directories and no conflict copies.
 pub fn syncable_rel(rel: &str) -> bool {
+    if !is_sync_file_rel(rel) {
+        return false;
+    }
     let comps: Vec<&str> = rel.split('/').collect();
     if comps
         .iter()
@@ -728,11 +795,16 @@ pub fn decide_sync(
     if local_mtime > remote_mtime { SyncAction::Upload } else { SyncAction::Download }
 }
 
-/// `dir/stem.conflict-YYYYMMDD-HHMMSS.md`
+/// `dir/stem.conflict-YYYYMMDD-HHMMSS.<ext>`; the original extension is kept so an image
+/// attachment stays a readable image (`.md` notes keep `.md`).
 pub fn conflict_rel(rel: &str, stamp: &str) -> String {
     let path = Path::new(rel);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(rel);
-    let name = format!("{stem}.conflict-{stamp}.md");
+    let ext = path.extension().and_then(|s| s.to_str()).filter(|e| !e.is_empty());
+    let name = match ext {
+        Some(ext) => format!("{stem}.conflict-{stamp}.{ext}"),
+        None => format!("{stem}.conflict-{stamp}.md"),
+    };
     match path.parent().and_then(|p| p.to_str()).filter(|p| !p.is_empty()) {
         Some(parent) => format!("{parent}/{name}"),
         None => name,
@@ -755,10 +827,10 @@ pub fn local_files(root: &Path) -> Vec<(NoteMeta, String, i64)> {
 }
 
 /// [`local_files`] with `sync.ignore` applied to every collected path. Both sync engines go
-/// through this one scanner, so S3 and Hub see the same set of local notes.
+/// through this one scanner, so S3 and Hub see the same set of local notes and attachments.
 pub fn local_files_with(root: &Path, ignore: &[String]) -> Vec<(NoteMeta, String, i64)> {
     let mut rels = Vec::new();
-    walk_md(root, root, ignore, &mut rels);
+    walk_syncable(root, root, ignore, &mut rels);
     rels.sort();
     rels.dedup();
     rels.into_iter()
@@ -772,8 +844,9 @@ pub fn local_files_with(root: &Path, ignore: &[String]) -> Vec<(NoteMeta, String
         .collect()
 }
 
-/// Collect local note paths with a case-insensitive `.md` suffix (so `笔记.MD` syncs too).
-fn walk_md(root: &Path, dir: &Path, ignore: &[String], out: &mut Vec<String>) {
+/// Collect local syncable paths: `.md` notes anywhere (case-insensitive suffix, so `笔记.MD`
+/// syncs too) plus whitelisted images under `assets/**` no larger than [`MAX_ASSET_BYTES`].
+fn walk_syncable(root: &Path, dir: &Path, ignore: &[String], out: &mut Vec<String>) {
     let Ok(read) = fs::read_dir(dir) else { return };
     for entry in read.flatten() {
         let path = entry.path();
@@ -782,15 +855,21 @@ fn walk_md(root: &Path, dir: &Path, ignore: &[String], out: &mut Vec<String>) {
             continue;
         }
         if path.is_dir() {
-            walk_md(root, &path, ignore, out);
-        } else if has_md_ext(name) {
-            if let Ok(rel) = path.strip_prefix(root) {
-                let rel = rel.to_string_lossy().replace('\\', "/");
-                if syncable_rel_with(&rel, ignore) {
-                    out.push(rel);
-                }
+            walk_syncable(root, &path, ignore, out);
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else { continue };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if !syncable_rel_with(&rel, ignore) {
+            continue;
+        }
+        if is_asset_rel(&rel) {
+            let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+            if size > MAX_ASSET_BYTES {
+                continue;
             }
         }
+        out.push(rel);
     }
 }
 
@@ -1138,6 +1217,12 @@ pub fn sync_vault_with(
     Ok(report)
 }
 
+/// Attachments over the documented cap are refused on both sides (the hub enforces it on
+/// PUT as well). Notes are never size-limited here.
+fn asset_too_big(rel: &str, len: usize) -> bool {
+    is_asset_rel(rel) && len as u64 > MAX_ASSET_BYTES
+}
+
 /// One file, start to finish. Reads the manifest but never writes it (see [`sync_vault_with`]).
 #[allow(clippy::too_many_arguments)]
 fn process_rel(
@@ -1176,6 +1261,9 @@ fn process_rel(
                 Ok(b) => b,
                 Err(e) => return RelOutcome::Error(e),
             };
+            if asset_too_big(rel, bytes.len()) {
+                return RelOutcome::Error(format!("附件超过 8 MiB: {rel}"));
+            }
             let Some(path) = vault::note_path(root, rel) else {
                 return RelOutcome::Error(format!("非法路径: {rel}"));
             };
@@ -1197,6 +1285,9 @@ fn process_rel(
                 Ok(b) => b,
                 Err(e) => return RelOutcome::Error(e),
             };
+            if asset_too_big(rel, remote_bytes.len()) {
+                return RelOutcome::Error(format!("附件超过 8 MiB: {rel}"));
+            }
             let rsha = sha256_hex(&remote_bytes);
             let action = decide_sync(lsha, *lmt, &rsha, robj.last_modified, manifest.files.get(rel));
             match action {
@@ -1219,6 +1310,9 @@ fn process_rel(
                     let Some(path) = vault::note_path(root, rel) else {
                         return RelOutcome::Error(format!("非法路径: {rel}"));
                     };
+                    if let Some(parent) = path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
                     match fs::write(&path, &remote_bytes) {
                         Ok(()) => RelOutcome::Downloaded {
                             rel: rel.to_string(),
@@ -1304,7 +1398,8 @@ struct SyncCliOptions {
 }
 
 /// Outcome of one headless sync, also the `--json` payload. `ok` is false when the run
-/// produced per-file errors (the process then exits non-zero).
+/// produced per-file errors (the process then exits non-zero). The counters are file totals:
+/// `assets/**` image attachments count exactly like notes.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SyncCliOutput {
     pub ok: bool,
@@ -1331,6 +1426,8 @@ fn sync_cli_help() -> String {
 对已配置的 vault 执行一次同步（无窗口，不开 GUI，不抢单实例锁）：\n\
   - Hub：sync.hub_url 非空且有口令（sync.hub_token 或 RUNENOTE_HUB_TOKEN）\n\
   - S3：sync.endpoint / bucket / access_key / secret_key 齐全\n\
+同步 .md 笔记与 assets/ 下的图片附件（png/jpg/jpeg/gif/webp，≤ 8 MiB）；\n\
+输出计数是文件总数（附件与笔记一样各算一个文件）。\n\
 显式运行不受 sync.enabled 影响；游标与 GUI 共用 app_dir/sync-state.json。\n\n\
 选项：\n\
   --vault <path>   指定 vault（优先于 config.json 的 vault_path）\n\
@@ -2200,7 +2297,263 @@ mod tests {
         let help = String::from_utf8(buf).unwrap();
         assert!(help.contains("--vault"), "{help}");
         assert!(help.contains("--json"), "{help}");
+        assert!(help.contains("assets/"), "help should mention attachments: {help}");
 
         let _ = fs::remove_dir_all(app);
+    }
+
+    // ---- attachment path rules and an in-process S3 mock --------------------
+
+    fn tiny_png() -> Vec<u8> {
+        vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0x80, 0x01]
+    }
+
+    #[test]
+    fn asset_paths_are_whitelisted_under_assets_only() {
+        for ok in ["assets/pic.png", "assets/sub/photo.JPG", "assets/a/b/c.jpeg", "assets/x.gif", "assets/y.webp"] {
+            assert!(is_asset_rel(ok), "should accept {ok:?}");
+            assert!(syncable_rel(ok), "should sync {ok:?}");
+        }
+        for bad in [
+            "pic.png",
+            "other/pic.png",
+            "assets/pic.svg",
+            "assets/pic.txt",
+            "assets/",
+            "assets",
+            "assets//pic.png",
+            "assets/../pic.png",
+            "assets/.hidden/pic.png",
+            "assets/pic.conflict-20261218-120000.png",
+            ".obsidian/pic.png",
+            "assets\\pic.png",
+        ] {
+            assert!(!is_asset_rel(bad), "should reject {bad:?}");
+            assert!(!syncable_rel(bad), "should not sync {bad:?}");
+        }
+        assert!(syncable_rel("notes/hello.md"));
+        assert!(!syncable_rel("notes/hello.txt"), "only .md and assets images sync");
+        assert_eq!(conflict_rel("assets/pic.png", "20261218-101500"), "assets/pic.conflict-20261218-101500.png");
+        assert_eq!(conflict_rel("assets/a/photo.JPG", "20261218-101500"), "assets/a/photo.conflict-20261218-101500.JPG");
+    }
+
+    /// Minimal in-process S3 (ListObjectsV2 / GET / PUT / DELETE, path-style, no auth checks)
+    /// so attachment upload/download runs through the real `S3Client` signing + HTTP path.
+    struct MockS3 {
+        addr: String,
+        objects: Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>>,
+        stop: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockS3 {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let objects = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let objects2 = Arc::clone(&objects);
+            let stop2 = Arc::clone(&stop);
+            let join = std::thread::spawn(move || {
+                while !stop2.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let objects = Arc::clone(&objects2);
+                            std::thread::spawn(move || mock_s3_conn(stream, objects));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5))
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self { addr, objects, stop, join: Some(join) }
+        }
+        fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+        fn keys(&self) -> Vec<String> {
+            self.objects.lock().unwrap().keys().cloned().collect()
+        }
+        fn get(&self, key: &str) -> Option<Vec<u8>> {
+            self.objects.lock().unwrap().get(key).cloned()
+        }
+        fn put(&self, key: &str, bytes: &[u8]) {
+            self.objects.lock().unwrap().insert(key.to_string(), bytes.to_vec());
+        }
+    }
+
+    impl Drop for MockS3 {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    fn mock_s3_conn(stream: std::net::TcpStream, objects: Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let _ = stream.set_nonblocking(false);
+        let mut writer = match stream.try_clone() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("/").to_string();
+        let mut len = 0usize;
+        loop {
+            let mut h = String::new();
+            if reader.read_line(&mut h).unwrap_or(0) == 0 {
+                break;
+            }
+            let h = h.trim_end_matches(['\r', '\n']);
+            if h.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = vec![0u8; len];
+        if len > 0 && reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let (raw_path, _query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+        let path = decode_component(raw_path);
+        let trimmed = path.trim_start_matches('/');
+        let (_bucket, key) = trimmed.split_once('/').unwrap_or((trimmed, ""));
+        let (status, payload, ctype) = if method == "GET" && key.is_empty() {
+            let map = objects.lock().unwrap();
+            let mut xml = String::from(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>",
+            );
+            for (k, v) in map.iter() {
+                xml.push_str(&format!(
+                    "<Contents><Key>{}</Key><LastModified>2026-12-18T00:00:00.000Z</LastModified><Size>{}</Size></Contents>",
+                    k.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"),
+                    v.len()
+                ));
+            }
+            xml.push_str("</ListBucketResult>");
+            ("200 OK", xml.into_bytes(), "application/xml")
+        } else if method == "GET" {
+            match objects.lock().unwrap().get(key) {
+                Some(v) => ("200 OK", v.clone(), "application/octet-stream"),
+                None => ("404 Not Found", b"<Error><Code>NoSuchKey</Code></Error>".to_vec(), "application/xml"),
+            }
+        } else if method == "PUT" {
+            objects.lock().unwrap().insert(key.to_string(), body);
+            ("200 OK", Vec::new(), "application/octet-stream")
+        } else if method == "DELETE" {
+            objects.lock().unwrap().remove(key);
+            ("204 No Content", Vec::new(), "application/octet-stream")
+        } else {
+            ("405 Method Not Allowed", Vec::new(), "text/plain")
+        };
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        let _ = writer.write_all(head.as_bytes());
+        let _ = writer.write_all(&payload);
+        let _ = writer.flush();
+    }
+
+    fn s3_cfg(endpoint: &str) -> SyncConfig {
+        SyncConfig {
+            endpoint: endpoint.to_string(),
+            region: "us-east-1".into(),
+            bucket: "runenote-test".into(),
+            prefix: "runenote/".into(),
+            access_key: "fixture-access-key".into(),
+            secret_key: "fixture-secret-key".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn s3_mock_syncs_assets_images_and_excludes_other_pngs() {
+        let mock = MockS3::start();
+        let root = std::env::temp_dir().join(format!("runenote-s3-assets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join("assets/sub")).unwrap();
+        fs::create_dir_all(vault.join("other")).unwrap();
+        let png = tiny_png();
+        fs::write(vault.join("assets/sub/pic.png"), &png).unwrap();
+        fs::write(vault.join("other/pic.png"), &png).unwrap();
+        fs::write(vault.join("pic.png"), &png).unwrap();
+        fs::write(vault.join("a.md"), "A\n").unwrap();
+
+        let client = S3Client::from_config(&s3_cfg(&mock.url()));
+        let mut manifest = SyncManifest::default();
+        let r = sync_vault(&vault, &client, &mut manifest, "20261218-100000").unwrap();
+        assert!(r.errors.is_empty(), "{r:?}");
+        assert_eq!(r.uploaded, 2, "a.md + assets/sub/pic.png: {r:?}");
+        assert_eq!(mock.keys(), vec!["runenote/a.md".to_string(), "runenote/assets/sub/pic.png".to_string()]);
+        assert_eq!(mock.get("runenote/assets/sub/pic.png").unwrap(), png);
+
+        // A fresh vault downloads both, image included.
+        let vault2 = root.join("vault2");
+        fs::create_dir_all(&vault2).unwrap();
+        let mut m2 = SyncManifest::default();
+        let r2 = sync_vault(&vault2, &client, &mut m2, "20261218-100100").unwrap();
+        assert!(r2.errors.is_empty(), "{r2:?}");
+        assert_eq!(r2.downloaded, 2, "{r2:?}");
+        assert_eq!(fs::read(vault2.join("assets/sub/pic.png")).unwrap(), png);
+        assert_eq!(fs::read_to_string(vault2.join("a.md")).unwrap(), "A\n");
+        assert!(!vault2.join("pic.png").exists());
+        assert!(!vault2.join("other/pic.png").exists());
+
+        // Nothing changed: everything is a skip.
+        let r3 = sync_vault(&vault2, &client, &mut m2, "20261218-100200").unwrap();
+        assert_eq!(r3.skipped, 2, "{r3:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn s3_mock_ignore_filters_assets_in_the_listing_and_local_scan() {
+        let mock = MockS3::start();
+        let png = tiny_png();
+        mock.put("runenote/assets/keep.png", &png);
+        mock.put("runenote/assets/private/secret.png", &png);
+        mock.put("runenote/other/pic.png", &png);
+        mock.put("runenote/pic.png", &png);
+        mock.put("runenote/n.md", b"N\n");
+
+        let root = std::env::temp_dir().join(format!("runenote-s3-ignore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let mut cfg = s3_cfg(&mock.url());
+        cfg.ignore = vec!["assets/private/**".into()];
+        let client = S3Client::from_config(&cfg);
+        let mut manifest = SyncManifest::default();
+        let r = sync_vault(&vault, &client, &mut manifest, "20261218-100000").unwrap();
+        assert!(r.errors.is_empty(), "{r:?}");
+        assert_eq!(r.downloaded, 2, "n.md + assets/keep.png: {r:?}");
+        assert!(vault.join("assets/keep.png").is_file());
+        assert!(!vault.join("assets/private/secret.png").exists());
+        assert!(!vault.join("other/pic.png").exists());
+        assert!(!vault.join("pic.png").exists());
+
+        // A locally ignored attachment is not uploaded either.
+        fs::create_dir_all(vault.join("assets/private")).unwrap();
+        fs::write(vault.join("assets/private/local.png"), &png).unwrap();
+        let r2 = sync_vault(&vault, &client, &mut manifest, "20261218-100100").unwrap();
+        assert_eq!(r2.uploaded, 0, "{r2:?}");
+        assert!(mock.get("runenote/assets/private/local.png").is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 }

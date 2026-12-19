@@ -45,7 +45,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(tab_bar(s, &k))
         .child(main_row(s, &k, window_width, dark))
         .child(status_bar(s, &k));
-    rune_kit::root(body, layer)
+    // With no text field focused, a pasted clipboard image still becomes a vault asset.
+    // Text-only pastes keep their existing behaviour (this handler ignores them).
+    rune_kit::root(body, layer).on_paste_content(
+        |s: &mut AppState, content: &rune::ClipboardContent, _tx: &mut rune::Tx| {
+            if let Some(image) = content.image() {
+                s.paste_image_bytes(image.png());
+            }
+        },
+    )
 }
 
 /// Sidebar + editor + right panel. Focus mode (#82) keeps only the editor.
@@ -792,6 +800,88 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn popup_item_ids(rt: &Runtime<AppState>) -> Vec<String> {
+        rt.popup_menu()
+            .map(|menu| {
+                menu.entries()
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        rune::PopupEntry::Item(item) => Some(item.id().to_string()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    // L1: the editor field menu carries the selection actions and both picks reach AppState.
+    #[test]
+    fn editor_field_menu_selection_actions_drive_state() {
+        use crate::view::editor::{FIELD_MENU_ASK_AI, FIELD_MENU_INSERT_MARGINALIA};
+        let (root, mut rt) = runtime("field-menu");
+        let select = |rt: &mut Runtime<AppState>, needle: &str| {
+            let start = rt.state.editor.text.find(needle).expect(needle);
+            let end = start + needle.len();
+            rt.update(|s, _| {
+                s.editor.focused = true;
+                s.ai.input.focused = false;
+                s.editor.set_selection(start, end);
+            });
+            rt.frame(0.0);
+        };
+        select(&mut rt, "紫水晶");
+
+        // The context menu lists both actions while text is selected.
+        rt.key(rune::KeyEvent::from(rune::Key::ContextMenu));
+        rt.frame(0.0);
+        let ids = popup_item_ids(&rt);
+        assert!(ids.iter().any(|id| id == FIELD_MENU_INSERT_MARGINALIA), "{ids:?}");
+        assert!(ids.iter().any(|id| id == FIELD_MENU_ASK_AI), "{ids:?}");
+
+        // 插入旁注块 replaces the selection with a quote + 旁注： line.
+        rt.resolve_popup(Some(FIELD_MENU_INSERT_MARGINALIA)).unwrap();
+        rt.frame(0.0);
+        assert!(rt.state.editor.text.contains("> 紫水晶\n\n旁注："), "{}", rt.state.editor.text);
+        assert!(rt.state.editor.text.contains("# A"), "original content kept");
+
+        // 问 AI brings the next selection into the AI input.
+        select(&mut rt, "旁注：");
+        rt.key(rune::KeyEvent::from(rune::Key::ContextMenu));
+        rt.frame(0.0);
+        rt.resolve_popup(Some(FIELD_MENU_ASK_AI)).unwrap();
+        rt.frame(0.0);
+        assert!(rt.state.ai.input.text.starts_with("关于以下内容："), "{}", rt.state.ai.input.text);
+        assert!(rt.state.ai.input.text.contains("旁注："));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L1: only non-error, non-empty assistant messages get 追加到笔记; clicking it appends
+    // the answer to the active note and saves without dropping the original text.
+    #[test]
+    fn ai_append_button_renders_only_for_real_answers_and_appends() {
+        let (root, mut rt) = runtime("ai-append");
+        rt.update(|s, _| {
+            s.right_tab = crate::state::RightTab::Ai;
+            s.ai.messages = vec![
+                crate::ai::AiMessage::user("问"),
+                crate::ai::AiMessage::assistant("第一段回答"),
+                crate::ai::AiMessage::assistant(""),
+                crate::ai::AiMessage::error("失败"),
+            ];
+        });
+        rt.frame(0.0);
+        assert!(rt.find("ai-append-1").is_some(), "real answer gets the button");
+        assert!(rt.find("ai-append-2").is_none(), "empty reply has nothing to append");
+        assert!(rt.find("ai-append-3").is_none(), "error bubbles cannot be appended");
+
+        rt.click("ai-append-1");
+        rt.frame(0.0);
+        assert!(rt.state.tabs[0].draft.contains("第一段回答"), "{}", rt.state.tabs[0].draft);
+        assert!(rt.state.tabs[0].draft.contains("# A"), "original content kept");
+        assert!(rt.state.tabs[0].draft.ends_with('\n'), "appended block ends with a newline");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // #77: empty vault 首屏显示「新建第一篇笔记」CTA，点它能新建笔记。
     #[test]
     fn empty_vault_shows_new_first_note_cta() {
@@ -926,6 +1016,134 @@ mod tests {
         rt.pointer_leave();
         rt.frame(0.0);
         assert_eq!(rt.state.link_hover, None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L2: a clipboard image pasted into the editor becomes a vault asset + Markdown link.
+    #[test]
+    fn pasting_an_image_saves_an_asset_and_inserts_markdown() {
+        let (root, mut rt) = runtime("image-paste");
+        rt.update(|s, _| {
+            s.open_note("a.md");
+            s.editor.focused = true;
+            s.editor.set_selection(0, 0);
+        });
+        rt.frame(0.0);
+        let image = rune::ClipboardImage::from_rgba(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]).unwrap();
+        rt.paste_content(rune::ClipboardContent::new("").with_image(image));
+        rt.frame(0.0);
+
+        assert!(rt.state.editor.text.starts_with("![pasted image](assets/pasted-"), "{}", rt.state.editor.text);
+        let tab = rt.state.active_tab().unwrap();
+        assert!(tab.draft.starts_with("![pasted image](assets/pasted-"), "{}", tab.draft);
+        assert!(!tab.dirty, "the paste triggers a save");
+        let files: Vec<_> = fs::read_dir(root.join("vault/assets")).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1, "one asset file");
+        let disk = fs::read_to_string(root.join("vault/a.md")).unwrap();
+        assert!(disk.contains("![pasted image](assets/pasted-"), "{disk}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L2: only images are intercepted; an ordinary text paste still edits the field.
+    #[test]
+    fn pasting_text_keeps_the_editor_insertion() {
+        let (root, mut rt) = runtime("text-paste");
+        rt.update(|s, _| {
+            s.open_note("a.md");
+            s.editor.focused = true;
+            s.editor.set_selection(0, 0);
+        });
+        rt.frame(0.0);
+        rt.paste_content(rune::ClipboardContent::new("hello"));
+        rt.frame(0.0);
+        assert!(rt.state.editor.text.starts_with("hello"), "{}", rt.state.editor.text);
+        assert!(rt.state.active_tab().unwrap().draft.starts_with("hello"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn image_runtime(
+        name: &str,
+        note_rel: &str,
+        body: &str,
+        asset: Option<(&str, &[u8])>,
+    ) -> (PathBuf, Runtime<AppState>) {
+        let root = std::env::temp_dir().join(format!("runenote-view-image-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let note = vault.join(note_rel);
+        fs::create_dir_all(note.parent().unwrap()).unwrap();
+        fs::write(&note, body).unwrap();
+        if let Some((rel, bytes)) = asset {
+            let path = vault.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+        }
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        crate::state::save_config(&app_dir, &Config::default()).unwrap();
+        let mut state = AppState::setup(app_dir, Some(vault));
+        state.open_note(note_rel);
+        state.set_mode(EditorMode::Preview);
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.on_key = Some(crate::app::on_key);
+        rt.frame(0.0);
+        (root, rt)
+    }
+
+    /// Drive frames until the preview shows a decoded picture (not the full-width broken
+    /// row): decoding is asynchronous even for local files.
+    fn frame_until_image(rt: &mut Runtime<AppState>) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if rt
+                .elements()
+                .into_iter()
+                .any(|e| e.role == "image" && e.rect[2] <= 40.0 && e.rect[3] <= 24.0)
+            {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            rt.frame(0.0);
+        }
+    }
+
+    // L2: preview loads a local vault image through Markdown::images (no network).
+    #[test]
+    fn preview_renders_a_local_vault_image() {
+        let rgba: Vec<u8> = (0..32 * 16 * 4).map(|i| (i % 251) as u8).collect();
+        let png = rune::ClipboardImage::from_rgba(32, 16, &rgba).unwrap();
+        let (root, mut rt) = image_runtime(
+            "ready",
+            "sub/note.md",
+            "![pic](../assets/pic.png)\n",
+            Some(("assets/pic.png", png.png())),
+        );
+        assert!(frame_until_image(&mut rt), "the local vault image decodes and renders");
+        let img = rt.elements().into_iter().find(|e| e.role == "image").expect("image element");
+        assert_eq!(img.label.as_deref(), Some("pic"));
+        assert!((img.rect[2] - 32.0).abs() < 0.5 && (img.rect[3] - 16.0).abs() < 0.5, "ready size {:?}", img.rect);
+        assert!(
+            rt.elements().iter().all(|e| e.text.as_deref() != Some("pic")),
+            "a ready image draws no broken-image alt text"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L2: a missing/invalid source falls back to the default missing glyph, no crash.
+    #[test]
+    fn preview_missing_image_keeps_the_default_glyph() {
+        let (root, rt) = image_runtime("missing", "note.md", "![gone](missing.png)\n", None);
+        let img = rt.elements().into_iter().find(|e| e.role == "image").expect("image element");
+        assert_eq!(img.label.as_deref(), Some("gone"));
+        assert!(
+            rt.elements().iter().any(|e| e.text.as_deref() == Some("gone")),
+            "the missing-image glyph is followed by the alt text"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

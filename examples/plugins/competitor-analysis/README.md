@@ -1,14 +1,35 @@
 # competitor-analysis：竞品分析 recipe
 
-`types: ["recipe"]` 的参考插件，**无运行入口（无 `command`）**，只提供模板与 AI 提示词片段。用于把「竞品分析」这个常见场景当插件使用：AI 读目录、套模板、按提示词产出，再对照模板的验收检查表自查。
+`types: ["recipe"]` 的参考插件，**无运行入口（无 `command`，无权限声明，不联网）**，只提供模板与 AI 提示词片段。用于把「竞品分析」这个常见场景当插件使用：AI 读目录、套模板、按提示词产出，再对照模板的验收项自查。
 
 ## 包含内容
 
 | 文件 | 作用 |
 |---|---|
-| `templates/report.md` | `kind: report`、`status: draft` 模板：竞品矩阵 / 证据 / 结论（成果·教训·展望） / 风险 / 后续 |
-| `prompts/competitor.md` | 给 AI 的提示词片段：约束凭空捏造、要求标注证据口径、分项写结论/风险/后续 |
-| `plugin.json` | 清单：声明 `types: ["recipe"]`，无 `command` |
+| `plugin.json` | 清单：声明 `types: ["recipe"]`，无 `command`，无 `permissions` |
+| `templates/competitor.md` | `kind: report`、`status: draft` 模板：一句话结论 / 事实与证据 / 对比表 / 差异与机会 / 待验证 |
+| `prompts/analyze.md` | 给 AI 的提示词片段：约束不捏造、标证据口径、按模板小节产出 |
+| `templates/report.md`、`prompts/competitor.md` | 原有的通用竞品报告模板与提示词（保留兼容） |
+
+## 模板字段（`templates/competitor.md` frontmatter）
+
+| 字段 | 含义 | 填写说明 |
+|---|---|---|
+| `kind` | 笔记类型 | 固定 `report`（core 识别的内置 kind） |
+| `status` | 草稿状态 | 固定 `draft` |
+| `date` | 日期 | `{{date}}` 由模板渲染填充 |
+| `description` | 描述 | 模板说明 |
+| `competitor` | 竞品名 | 填具体竞品，如未知留空 |
+| `category` | 类别 | 所在市场/品类 |
+| `as_of` | 分析基准日期 | 材料截止日期，如 `2026-12-19` |
+| `platforms` | 支持平台 | 字符串列表，无则 `[]` |
+| `pricing` | 定价 | 有则填，未知则留空 |
+| `sources` | 来源列表 | 所有引用出处 |
+| `evidence` | 证据列表 | 正文引用的证据条目 |
+| `last_checked` | 最后核验时间 | 最近一次核实事实的时间 |
+| `our_difference` | 我们的差异 | 本产品相对竞品的差异一句总结 |
+
+正文小节：**一句话结论** / **事实与证据** / **对比表** / **我们的差异与机会** / **待验证**。
 
 ## 如何使用
 
@@ -22,38 +43,54 @@
 
 （或 `$RUNENOTE_APP_DIR/plugins/competitor-analysis/`。）
 
-### 2. 发现模板
+### 2. 验证
 
-模板发现顺序（见 `docs/PLUGIN-FRAMEWORK-PLAN-2026-12-19.md` §2.2）：
+```bash
+runenote plugins validate competitor-analysis
+```
 
-1. `vault/templates/<name>.md` —— 用户自带模板（优先覆盖）
-2. `app_dir/plugins/<id>/templates/<name>.md` —— 插件模板，即本 recipe 提供的 `templates/report.md`
-3. 内置模板（core 兜底）
+### 3. 新建报告笔记
 
-AI 或 CLI 的「从模板新建」会按此顺序列出；选择 `report` 即可得到竞品分析骨架。
+从模板新建（CLI 示例）：
 
-### 3. 让 AI 按 recipe 工作
+```bash
+runenote template new competitor --title "竞品 A vs 本产品" --vault <vault>
+```
 
-把 `prompts/competitor.md` 的内容作为提示词片段发给 AI（或由 AI 面板自动拼进系统提示词），示例：
+得到带 frontmatter 的骨架后，保存为 vault 里的笔记（如 `reports/competitor-2026-12.md`）。
+
+### 4. 让 AI 按 recipe 工作
+
+把 `prompts/analyze.md` 的内容连同收集的材料一起发给 AI（AI 面板可自动拼进系统提示词），例如：
 
 ```
-请按 examples/plugins/competitor-analysis/prompts/competitor.md 的要求，
-使用 templates/report.md 模板，完成对「竞品 A / 竞品 B」的竞品分析。
+请按 examples/plugins/competitor-analysis/prompts/analyze.md 的要求，
+使用 templates/competitor.md 模板，完成对「竞品 A / 竞品 B」的竞品分析。
 已收集材料贴在下方：……
 ```
 
-AI 会输出带 frontmatter 的 Markdown；你再把结果保存为 vault 里的笔记（如 `reports/competitor-2026-12.md`）。
+AI 会输出带 frontmatter 的 Markdown；你再把结果保存为 vault 笔记，并复核证据、补全 `evidence`、`last_checked`、`our_difference` 等字段。
 
-### 4. 检查与验收
+### 5. 检查与验收
 
-- frontmatter 是否包含 `kind: report`、`status: draft`、`date`、`evidence`？
-- 竞品矩阵每行是否都有对应的证据出处？
-- 风险项是否都带了可能性/影响/应对？
-- 后续待办是否用 `- [ ] #编号 ★ 条目` 格式？
+- frontmatter 包含 `kind: report`、`status: draft`、`date`、`description`；
+- `一句话结论` 不超过三句话；
+- 事实与证据每条有来源/时间/口径，未知项用 `—`，无凭空捏造的功能或定价；
+- 对比表同一列只放同维度信息；
+- `我们的差异与机会` 分“差异/机会/风险”写；
+- `待验证` 用 `- [ ] #编号 ★ 条目` 格式。
 
-## 如何改成自己的
+## 无核心依赖
 
-- 改 `templates/report.md` 的小节、表格列、示例占位符，即可得到自己团队的报告模板。
-- 改 `prompts/competitor.md` 的约束，即可改变 AI 的行为（如加「输出英文」、「加 SWOT 小节」）。
-- 改 `plugin.json` 里的 `label`、`tags` 等元数据；不需要改代码，因为 recipe 类插件没有运行入口。
-- 想让该 recipe 能直接发布，可配合 `edgeever-publish` 插件：报告写完后用 `runenote publish edgeever-publish <note-path>` 推到 EdgeEver。
+本 recipe 是纯文本插件：不新增 core 数据模型、不新增同步类型、不修改 `src/`，不联网、不写 vault 以外的文件。vault 始终可被人类与任意 agent 直接读写；模板可放到 `vault/templates/competitor.md` 由用户自行覆盖改成团队自己的格式。
+
+## 可选发布
+
+报告写完后，如需沉进 EdgeEver，可配合 `edgeever-publish` 插件：
+
+```bash
+runenote publish edgeever-publish reports/competitor-<...>.md --dry-run
+runenote publish edgeever-publish reports/competitor-<...>.md
+```
+
+更多细节见 `docs/recipes/competitor-analysis.md` 与 `docs/PLUGIN-FRAMEWORK-PLAN-2026-12-19.md`。

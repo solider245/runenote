@@ -1,10 +1,20 @@
 # Changelog
 
-## 未发布 — 2026-12-20 生产同步落机与安装器 v2
+## v0.3.2 — 2026-12-20
 
-基线：`cargo test` 538 passed / 3 ignored；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（15 场景 + 插件 CLI 冒烟 + secret scan，256 秒）。本次不 bump 版本、不打 tag。
+基线：`cargo test` **591 passed / 3 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（15 场景 + 插件 CLI 冒烟 + secret scan，263 秒）。
 
-### 新增 / 变更
+### 稳定收口与新能力（v0.3.2）
+
+- **AI 写回与选区动作**：AI 面板助手消息可「追加到笔记」（追加到当前 tab draft、标 dirty、保存、toast；无笔记/空回答/错误安全处理）；编辑器右键选区菜单可「问 AI」（预填选区上下文，用户确认后发送）与「插入旁注块」（普通 Markdown 引用块 + `旁注：`）；旁注不新增数据模型/存储/同步类型。
+- **图片粘贴 + 预览**：剪贴板图片粘贴保存到 `vault/assets/pasted-YYYYMMDD-HHMMSS[-n].png`（PNG 校验、≤8 MiB、原子写、短临时名），插入标准相对 Markdown `![pasted image](...)`；预览用 rune-kit `Markdown::images` 渲染本地图片（只允许 vault 内相对路径，拒绝 URL/越界/隐藏目录，缺失走 missing glyph，不联网）。
+- **图片附件同步**：Hub + S3 同步支持 `assets/**` 下 png/jpg/jpeg/gif/webp（≤8 MiB、白名单、拒绝 `..`/隐藏/冲突名）；Hub `GET /api/notes` 默认只返回 `.md`（旧客户端兼容），新客户端带 `include_assets=1`；附件冲突副本本地保留不上传，`hub_delete=false` 删除保守；S3 兼容 R2 端点。
+- **check-note 协议**：`runenote check-note [--vault] [--json] [--all | <rel>...]` 按 frontmatter `kind` 输出证据/回滚/未勾选项等提示，只提示不阻止；未知 `kind` 当 note；文件缺失/参数错非 0，正常 0。
+- **recipe 与文档**：`examples/plugins/competitor-analysis`（竞品分析 recipe：模板+prompt+字段约定）、`examples/plugins/model-tracking`（模型追踪 recipe：model / model-watch 模板 + prompt）、`docs/recipes/marginalia.md`（旁注 Markdown 约定）；`docs/ROADMAP.md`（总路线/三面红旗/非目标）、`docs/PRODUCT-COMPARISON.md`（产品对比）、`docs/ASSETS-REMOTE.md`（R2/S3 同路径镜像方案，不改 Markdown 链接、不实现独立上传命令）、`docs/AI-FIRST-PROTOCOL.md`。
+- **安装器稳定性**：macOS/Linux 的启动器也改为每次读 `bin/current`（与 Windows VBS 一致），自动更新后快捷入口/自启无需重装仍启动当前版本；旧静态路径版本重跑一次安装脚本即可。
+- **运维验证**：生产 Hub 备份恢复演练通过（最新备份恢复到临时目录，54 个文件 sha256 与线上逐一匹配，临时端口恢复 Hub `/health` 正常，不动线上 8787），备份副本上传 R2 `notes-backup/runenote-hub/` 并回读 sha 一致。
+
+### 此前未发布的 2026-12-20 生产同步落机
 
 - **快捷记录 CLI**：`runenote capture [--vault <dir>] [--file <rel>] [--json] [text...]`（无窗口；无 text 时读 stdin；默认追加到 `Inbox/YYYY-MM-DD.md`，原子写、拒绝越界 `--file`、多行缩进、JSON 输出；14 个单测）。
 - **生产 Hub 部署脚本**：`scripts/deploy/hub-nas.sh`（install/upgrade/status；默认 dry-run；备份旧二进制、token 0600 不打印、systemd user unit、健康检查、回滚提示）；`scripts/deploy/hub-backup.sh`（backup/restore/install-timer；cp 快照 + tar 校验 + 保留 N 份 + 原子恢复 + 每日 timer）。

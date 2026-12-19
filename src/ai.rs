@@ -352,6 +352,35 @@ pub fn conversation_markdown(messages: &[AiMessage]) -> String {
     blocks.join("\n\n")
 }
 
+/// Markdown block appended after `existing`: one blank line (when the note is not empty),
+/// an `## AI 回答` heading and the answer, always ending with a newline. `None` for an
+/// empty answer so callers can toast instead of writing a stray heading.
+pub fn ai_answer_block(existing: &str, answer: &str) -> Option<String> {
+    let answer = answer.trim();
+    if answer.is_empty() {
+        return None;
+    }
+    let mut block = String::new();
+    if !existing.is_empty() {
+        // Guarantee a blank line between the note and the new section without
+        // touching what is already there.
+        let trailing_newlines = existing.chars().rev().take_while(|c| *c == '\n').count();
+        for _ in trailing_newlines..2 {
+            block.push('\n');
+        }
+    }
+    block.push_str("## AI 回答\n\n");
+    block.push_str(answer);
+    block.push('\n');
+    Some(block)
+}
+
+/// Prompt used by the editor's 「问 AI」 selection action: the selected text becomes
+/// context the user can add a question to.
+pub fn selection_prompt(text: &str) -> String {
+    format!("关于以下内容：\n\n{}", text.trim())
+}
+
 /// One-line stats under the reply: token usage plus wall-clock duration.
 pub fn stats_line(usage: Option<TokenUsage>, duration_ms: Option<u64>) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -1058,5 +1087,29 @@ mod tests {
         assert!(rewrite_prompt("abc").contains("abc"));
         assert!(summarize_prompt("abc").contains("abc"));
         assert!(translate_prompt("abc").contains("abc"));
+    }
+
+    // L1 写回：空笔记直接以标题开头；已有内容前保证一个空行；结尾恰好一个换行。
+    #[test]
+    fn ai_answer_block_separates_and_ends_with_newline() {
+        assert_eq!(ai_answer_block("", "答").unwrap(), "## AI 回答\n\n答\n");
+        assert_eq!(ai_answer_block("# Note", "答").unwrap(), "\n\n## AI 回答\n\n答\n");
+        assert_eq!(ai_answer_block("# Note\n", "答").unwrap(), "\n## AI 回答\n\n答\n");
+        assert_eq!(ai_answer_block("# Note\n\n", "答").unwrap(), "## AI 回答\n\n答\n");
+        // 空回答不写标题。
+        assert_eq!(ai_answer_block("# Note\n\n", "   "), None);
+        assert_eq!(ai_answer_block("x", "\n"), None);
+        // 回答内部的 Markdown 原样保留，只去掉首尾空白。
+        assert_eq!(
+            ai_answer_block("", "  ## 小标题\n- 项  ").unwrap(),
+            "## AI 回答\n\n## 小标题\n- 项\n"
+        );
+    }
+
+    // L1 选区：选中的文本进入「关于以下内容：…」提示词，供用户补充问题。
+    #[test]
+    fn selection_prompt_quotes_trimmed_text() {
+        assert_eq!(selection_prompt("  let x = 1;\n"), "关于以下内容：\n\nlet x = 1;");
+        assert_eq!(selection_prompt("多行\n第二行"), "关于以下内容：\n\n多行\n第二行");
     }
 }

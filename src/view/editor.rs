@@ -13,6 +13,27 @@ use crate::vault::wikilinks_to_markdown;
 /// behind "查看全文".
 pub const PREVIEW_MAX_BYTES: usize = 200 * 1024;
 
+/// Size in points passed to [`rune::ImageCache::file`] for preview images. Every
+/// allowed preview format is a raster, whose decode ignores this value, so a fixed
+/// size keeps the cache key stable across window resizes (no re-decode per width).
+pub const PREVIEW_IMAGE_SIZE_PT: f32 = 512.0;
+
+/// Field-menu item ids for the editor selection actions (shared with tests).
+pub const FIELD_MENU_ASK_AI: &str = "runenote-ask-ai";
+pub const FIELD_MENU_INSERT_MARGINALIA: &str = "runenote-insert-marginalia";
+
+/// Add RuneNote's selection actions to the editor's built-in field menu. Only a non-empty
+/// selection gets them; the built-in items stay first and untouched.
+pub fn selection_field_menu(selection: (usize, usize), menu: rune::PopupMenu) -> rune::PopupMenu {
+    let (start, end) = selection;
+    if start == end {
+        return menu;
+    }
+    menu.separator()
+        .item(rune::PopupItem::new(FIELD_MENU_ASK_AI, "问 AI"))
+        .item(rune::PopupItem::new(FIELD_MENU_INSERT_MARGINALIA, "插入旁注块"))
+}
+
 /// Text shown in place of a truncated preview.
 pub fn preview_truncated_notice(total_bytes: usize, shown_bytes: usize) -> String {
     format!(
@@ -184,6 +205,33 @@ pub fn build(s: &AppState, k: &Kit, window_width: f32, dark: bool) -> El {
                         .return_inserts_newline(true)
                         .placeholder("开始写 Markdown…")
                         .on_edit(|s: &mut AppState| &mut s.editor)
+                        .field_menu(
+                            |_s: &mut AppState, ctx: &rune::FieldMenuContext, menu: rune::PopupMenu| {
+                                selection_field_menu(ctx.selection(), menu)
+                            },
+                            |s: &mut AppState, id: &str, ctx: &rune::FieldMenuContext, _tx: &mut rune::Tx| {
+                                let (start, end) = ctx.selection();
+                                let selected =
+                                    s.editor.text.get(start..end).unwrap_or_default().to_string();
+                                match id {
+                                    FIELD_MENU_ASK_AI => s.ask_ai_about_selection(&selected),
+                                    FIELD_MENU_INSERT_MARGINALIA => {
+                                        s.insert_marginalia_for_selection(start, end);
+                                    }
+                                    _ => {}
+                                }
+                            },
+                        )
+                        // A pasted image becomes `assets/…` + Markdown; text pastes fall
+                        // through to the editor's normal insertion.
+                        .on_input_paste(
+                            |s: &mut AppState, content: &rune::ClipboardContent, _tx: &mut rune::Tx| {
+                                match content.image() {
+                                    Some(image) => s.paste_image_bytes(image.png()),
+                                    None => false,
+                                }
+                            },
+                        )
                         .build(&ek)
                         .key("editor");
                     pane = pane.child(
@@ -208,11 +256,33 @@ pub fn build(s: &AppState, k: &Kit, window_width: f32, dark: bool) -> El {
                         Some(hit) => hit,
                         None => {
                             let md = wikilinks_to_markdown(source);
+                            // Local images only: the callback resolves inside the vault and
+                            // decodes through the shared cache. Markdown decides at build
+                            // time whether a picture is ready, and the preview tree is
+                            // cached, so waiting here blocks at most once per image and
+                            // never once per frame.
+                            let image_cache = s.image_cache.clone();
+                            let image_root = s.vault.as_ref().map(|v| v.root.clone());
+                            let image_note = tab.note_path.clone();
                             let el = Markdown::new(md)
                                 .on_link(|s: &mut AppState, url| s.handle_link(url))
                                 // #50: remember the hovered external link (click unchanged).
                                 .on_link_hover(|s: &mut AppState, url, _rect, _tx| {
                                     s.set_link_hover(url)
+                                })
+                                .images(move |src| {
+                                    let root = image_root.as_ref()?;
+                                    let path = crate::state::assets::resolve_preview_image(
+                                        root,
+                                        &image_note,
+                                        src,
+                                    )?;
+                                    let image =
+                                        image_cache.file(&path, PREVIEW_IMAGE_SIZE_PT, 1.0);
+                                    // Errors stay with the image: Markdown then draws its
+                                    // missing-image glyph instead of the picture.
+                                    let _ = image.wait();
+                                    Some(image)
                                 })
                                 .build(k)
                                 .key("preview");
@@ -498,6 +568,27 @@ mod tests {
         let (full, truncated) = preview_source(&big, true);
         assert!(!truncated);
         assert_eq!(full.len(), big.len());
+    }
+
+    // L1: the editor field menu only grows selection actions when text is selected.
+    #[test]
+    fn selection_field_menu_only_adds_actions_with_a_selection() {
+        let empty = selection_field_menu((0, 0), rune::PopupMenu::new());
+        assert!(empty.entries().is_empty(), "caret-only menu stays untouched");
+
+        let menu = selection_field_menu(
+            (2, 5),
+            rune::PopupMenu::new().item(rune::PopupItem::new("copy", "复制")),
+        );
+        let ids: Vec<&str> = menu
+            .entries()
+            .iter()
+            .filter_map(|e| match e {
+                rune::PopupEntry::Item(item) => Some(item.id()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["copy", FIELD_MENU_ASK_AI, FIELD_MENU_INSERT_MARGINALIA]);
     }
 
     #[test]

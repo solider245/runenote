@@ -3,6 +3,9 @@
 本文说明三端快捷入口与自启的安装/更新/移除。所有脚本在 `scripts/install/`，**默认 dry-run（只打印将做的动作，不写入任何文件）；传入 `--apply`（macOS/Linux）或 `-Apply`（Windows）才真正写入**。
 脚本不杀进程、不改 OpenSSH、不写凭据/token；快捷入口始终执行 `<app_dir>/bin/current` 所指的版本。
 
+> 启动器说明：macOS 的 `runenote-launcher`、Linux 的 `runenote-launcher`（`.desktop` 的 Exec）和 Windows 的 `runenote-launcher.vbs` 都会在每次启动时读取 `bin/current`，所以自动更新（切换 `bin/current`）后无需重新生成快捷入口；旧版 `Exec` 写死版本的安装需重跑一次安装脚本。
+
+
 ## 1. 应用数据目录与 bin/ 布局
 
 | 平台 | app_dir（可用 `RUNENOTE_APP_DIR` 覆盖） |
@@ -115,6 +118,9 @@ scripts/install/linux.sh --apply --autostart  # 此外写入 systemd 单元
 - README §8「自动更新怎么工作」：`latest.json` manifest、`bin/current|previous|ignored` 指针
 - `docs/serve-hub.md`：`runenote serve` 同步中心与 Hub token 使用
 - `docs/PLAN-v0.3.1-daily-2026-12-19.md` L6/L7：lane 验收与 `runenote sync` CLI（0.3.1+）
+- `docs/ASSETS-REMOTE.md`：图片/附件普通文件与相对路径约定、R2/S3 同路径镜像与外链模式（预留接口，不改 Markdown 链接）
+- `docs/recipes/competitor-analysis.md`、`examples/plugins/competitor-analysis/`：插件 recipe（模板 + 提示词）示例
+- `docs/PLAN-v0.3.2-stabilize-2026-12-20.md`：本批 `runenote check-note`、AI 写回/选区、图片粘贴与附件同步的关键契约与三面红旗
 
 
 ## Windows 控制台行为（v0.3.1+）

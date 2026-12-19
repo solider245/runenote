@@ -1,0 +1,15 @@
+{
+  "id": "model-tracking",
+  "name": "模型追踪",
+  "version": "0.1.0",
+  "api": 1,
+  "description": "模型追踪场景的 recipe 插件：提供 model 报告模板（kind: report）与 model-watch 观察笔记模板（kind: daily），及 AI 提示词，无运行入口（无 command/权限），不改核心",
+  "types": ["recipe"],
+  "templates": [
+    {"name": "model", "file": "templates/model.md", "kind": "report", "label": "模型追踪报告"},
+    {"name": "model-watch", "file": "templates/model-watch.md", "kind": "daily", "label": "模型观察笔记（每日/每次）"}
+  ],
+  "prompts": [
+    {"name": "update", "file": "prompts/update.md", "for": "daily"}
+  ]
+}

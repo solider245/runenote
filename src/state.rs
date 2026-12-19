@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+// Image helpers live in `src/assets.rs`. The explicit path keeps the file at the
+// crate root without touching `src/main.rs`, which this lane does not own.
+#[path = "assets.rs"]
+pub mod assets;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePref {
@@ -2044,6 +2049,8 @@ pub struct AppState {
     /// Rendered Markdown previews keyed by note/mtime/width/theme/source (#63). Interior
     /// mutability because `view` takes `&AppState` but fills the cache on a miss.
     pub preview_cache: std::cell::RefCell<PreviewCache>,
+    /// Shared image cache for Markdown previews (Rune decodes files off-thread).
+    pub image_cache: std::rc::Rc<rune::ImageCache>,
     /// Text queued for the OS clipboard; flushed to `Tx::copy` on the next poll tick.
     pub clipboard_copy: Option<String>,
     /// Set by `⌘⇧V` / the "从剪贴板新建笔记" command; `poll` performs the async
@@ -2199,6 +2206,28 @@ pub fn truncate_title(title: &str, max_chars: usize) -> String {
     title.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…"
 }
 
+/// Turn selected text into an ordinary Markdown blockquote followed by an empty
+/// `旁注：` line: `> 原文` + blank line + `旁注：`. Blank selected lines become a
+/// bare `>` so the quote never breaks. `None` when only whitespace is selected.
+pub fn marginalia_block(selected: &str) -> Option<String> {
+    if selected.trim().is_empty() {
+        return None;
+    }
+    let selected = selected.trim_end_matches(['\r', '\n']);
+    let mut out = String::new();
+    for line in selected.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        out.push('>');
+        if !line.is_empty() {
+            out.push(' ');
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out.push_str("\n旁注：");
+    Some(out)
+}
+
 impl AppState {
     pub fn setup(app_dir: PathBuf, vault_override: Option<PathBuf>) -> Self {
         Self::setup_inner(app_dir, vault_override, false)
@@ -2295,6 +2324,9 @@ impl AppState {
             move_note_target: None,
             body_cache: std::collections::HashMap::new(),
             preview_cache: std::cell::RefCell::new(PreviewCache::new()),
+            // The real runtime replaces this cache with a waker-backed one in `AppSpec::setup`;
+            // headless runs and tests keep the no-op waker.
+            image_cache: std::rc::Rc::new(rune::ImageCache::new(std::sync::Arc::new(|| {}))),
             clipboard_copy: None,
             clipboard_new_pending: false,
             preview_full: false,
@@ -2977,6 +3009,70 @@ impl AppState {
         }
     }
 
+    /// Install the runtime waker on the preview image cache (`AppSpec::setup`). Headless
+    /// runs and tests keep the no-op waker installed by `setup_inner`.
+    pub fn install_image_waker(&mut self, waker: rune::Waker) {
+        self.image_cache = std::rc::Rc::new(rune::ImageCache::new(waker));
+    }
+
+    /// Handle a pasted clipboard image: save its PNG under `<vault>/assets/`, insert a
+    /// relative Markdown image link at the editor caret/selection (or append it to the
+    /// draft when the editor is not showing this note), mark the tab dirty and save it.
+    ///
+    /// Returns true when the image was saved and the link inserted; every failure
+    /// (no note, oversized, write error) only toasts and leaves the app usable.
+    pub fn paste_image_bytes(&mut self, png: &[u8]) -> bool {
+        if png.len() > assets::MAX_PASTED_IMAGE_BYTES {
+            self.set_toast(format!(
+                "图片超过 {} MiB，未粘贴",
+                assets::MAX_PASTED_IMAGE_BYTES / (1024 * 1024)
+            ));
+            return false;
+        }
+        let Some(idx) = self.active_tab else {
+            self.set_toast("没有打开的笔记，无法粘贴图片");
+            return false;
+        };
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            self.set_toast("没有打开的 vault，无法粘贴图片");
+            return false;
+        };
+        let note_rel = self.tabs[idx].note_path.clone();
+        let asset_rel = match assets::save_pasted_png(&root, png, chrono::Local::now()) {
+            Ok(rel) => rel,
+            Err(e) => {
+                self.set_toast(format!("粘贴图片失败: {e}"));
+                return false;
+            }
+        };
+        let link = assets::image_markdown(&note_rel, &asset_rel);
+        let tab_id = self.tabs[idx].id;
+        if self.editor_tab == Some(tab_id) && self.tabs[idx].mode == EditorMode::Edit {
+            // Caret/selection insertion: `TextEdit::insert` replaces a selection.
+            self.editor.insert(&link);
+            self.tabs[idx].draft = self.editor.text.clone();
+        } else {
+            {
+                let draft = &mut self.tabs[idx].draft;
+                if !draft.is_empty() && !draft.ends_with('\n') {
+                    draft.push('\n');
+                }
+                draft.push_str(&link);
+            }
+            if self.editor_tab == Some(tab_id) {
+                let draft = self.tabs[idx].draft.clone();
+                self.editor.replace_text(draft);
+            }
+        }
+        self.tabs[idx].dirty = true;
+        if self.save_tab_if_dirty(idx) {
+            self.set_toast(format!("已粘贴图片 {asset_rel}"));
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn active_tab(&self) -> Option<&Tab> {
         self.active_tab.and_then(|i| self.tabs.get(i))
     }
@@ -3067,6 +3163,41 @@ impl AppState {
     pub fn close_find(&mut self) {
         self.find.reset();
         self.editor.focused = true;
+    }
+
+    /// Replace the editor selection `start..end` with a plain Markdown blockquote plus an
+    /// empty `旁注：` line ([`marginalia_block`]). Surrounding text is untouched; the tab is
+    /// marked dirty and the normal autosave path persists it. Reversed ranges are accepted,
+    /// invalid ranges and empty selections only toast.
+    pub fn insert_marginalia_for_selection(&mut self, start: usize, end: usize) -> bool {
+        let (start, end) = if start <= end { (start, end) } else { (end, start) };
+        let Some(selected) = self.editor.text.get(start..end).map(str::to_string) else {
+            self.set_toast("选区无效，未插入旁注");
+            return false;
+        };
+        let Some(mut block) = marginalia_block(&selected) else {
+            self.set_toast("请先选中要转为旁注的内容");
+            return false;
+        };
+        // The quote keeps the line break that followed the selection, so the text
+        // after it does not end up glued to `旁注：`.
+        let keep_newline = selected.ends_with('\n');
+        if keep_newline {
+            block.push('\n');
+        }
+        self.editor.set_selection(start, end);
+        self.editor.insert(&block);
+        if keep_newline {
+            let caret = start + block.len() - 1;
+            self.editor.set_selection(caret, caret);
+        }
+        if let Some(idx) = self.active_tab {
+            if Some(self.tabs[idx].id) == self.editor_tab {
+                self.tabs[idx].dirty = true;
+            }
+        }
+        self.set_toast("已插入旁注块");
+        true
     }
 
     /// Move to the next/previous match (wrapping around) and select it in the editor.
@@ -3377,6 +3508,74 @@ impl AppState {
         }
         self.clipboard_copy = Some(markdown);
         self.set_toast("已复制当前对话 Markdown");
+    }
+
+    /// Append assistant message `index` to the active tab as a Markdown section
+    /// ([`crate::ai::ai_answer_block`]), mark it dirty and save it through the normal tab
+    /// save path. Errors, empty answers and a missing note are toasted instead of panicking.
+    pub fn append_ai_message_to_note(&mut self, index: usize) -> bool {
+        let Some(message) = self.ai.messages.get(index).cloned() else {
+            self.set_toast("找不到这条 AI 回答");
+            return false;
+        };
+        if message.role != "assistant" || message.error {
+            self.set_toast("只能追加 AI 回答");
+            return false;
+        }
+        let Some(idx) = self.active_tab else {
+            self.set_toast("没有打开的笔记，无法追加");
+            return false;
+        };
+        let tab_id = self.tabs[idx].id;
+        let editing = Some(tab_id) == self.editor_tab && self.tabs[idx].mode == EditorMode::Edit;
+        // While editing, the buffer is a frame ahead of the tab draft.
+        let existing = if editing {
+            self.editor.text.clone()
+        } else {
+            self.tabs[idx].draft.clone()
+        };
+        let Some(block) = crate::ai::ai_answer_block(&existing, &message.content) else {
+            self.set_toast("AI 回答为空，无法追加");
+            return false;
+        };
+        if editing {
+            self.editor.set_caret(self.editor.text.len());
+            self.editor.insert(&block);
+            self.tabs[idx].draft = self.editor.text.clone();
+        } else {
+            self.tabs[idx].draft.push_str(&block);
+        }
+        self.tabs[idx].dirty = true;
+        let title = self.tabs[idx].title.clone();
+        let has_vault = self.vault.is_some();
+        if self.save_tab_if_dirty(idx) {
+            self.set_toast(format!("已追加到 {title}"));
+        } else if !has_vault {
+            self.set_toast(format!("已追加到 {title}（无 vault，未保存）"));
+        }
+        true
+    }
+
+    /// Put selected text into the AI input as context (the user adds the question and
+    /// sends it). Switches to the AI panel and focuses the input; an empty selection only
+    /// toasts. Existing input text is kept.
+    pub fn ask_ai_about_selection(&mut self, selected: &str) {
+        let selected = selected.trim();
+        if selected.is_empty() {
+            self.set_toast("请先选中文本");
+            return;
+        }
+        self.view = View::Notes;
+        self.right_tab = RightTab::Ai;
+        let prompt = crate::ai::selection_prompt(selected);
+        let existing = self.ai.input.text.trim_end().to_string();
+        let text = if existing.is_empty() { prompt } else { format!("{existing}\n\n{prompt}") };
+        self.ai.input = TextEdit::new(&text);
+        let end = self.ai.input.text.len();
+        self.ai.input.set_selection(end, end);
+        self.ai.input.focused = true;
+        self.editor.focused = false;
+        self.set_toast("已把选中内容带入 AI 输入框");
     }
 
     /// 从剪贴板纯文本派生标题：优先第一个 `# ` 标题，否则第一条非空行（剥常见
@@ -6614,6 +6813,124 @@ mod ui_robust_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // L1 写回：回答以 Markdown 小节追加到当前草稿，标 dirty 后立即保存，原内容不丢。
+    #[test]
+    fn append_ai_message_to_note_writes_markdown_and_saves() {
+        let (root, mut s) = state_with_vault("ai-append");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n\n原文\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.ai.messages = vec![AiMessage::user("问"), AiMessage::assistant("## 回答\n\n- 一")];
+        assert!(s.append_ai_message_to_note(1));
+        let tab = s.active_tab().unwrap();
+        assert!(tab.draft.starts_with("# A\n\n原文\n\n## AI 回答\n\n"), "{}", tab.draft);
+        assert!(tab.draft.ends_with("- 一\n"));
+        assert!(!tab.dirty, "append goes through the normal save path");
+        assert!(s.toast.as_deref().unwrap_or("").contains("已追加"));
+        let on_disk = fs::read_to_string(vault_dir.join("a.md")).unwrap();
+        assert_eq!(on_disk, tab.draft);
+
+        // A second append keeps the original text and the first answer.
+        s.ai.messages.push(AiMessage::assistant("第二条"));
+        assert!(s.append_ai_message_to_note(2));
+        let draft = &s.tabs[0].draft;
+        assert!(draft.contains("原文"));
+        assert!(draft.contains("- 一"));
+        assert!(draft.contains("第二条"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L1 写回边界：空回答、错误消息、越界索引、没有打开笔记都安全提示，不改草稿。
+    #[test]
+    fn append_ai_message_handles_empty_error_and_no_note() {
+        let (root, mut s) = state_with_vault("ai-append-edge");
+        s.ai.messages = vec![AiMessage::assistant("答")];
+        assert!(!s.append_ai_message_to_note(0));
+        assert_eq!(s.toast.as_deref(), Some("没有打开的笔记，无法追加"));
+
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.ai.messages = vec![AiMessage::assistant("   "), AiMessage::error("boom")];
+        assert!(!s.append_ai_message_to_note(0));
+        assert!(s.toast.as_deref().unwrap_or("").contains("空"));
+        assert!(!s.append_ai_message_to_note(1));
+        assert!(s.toast.as_deref().unwrap_or("").contains("只能追加"));
+        assert!(!s.append_ai_message_to_note(99));
+        assert_eq!(s.tabs[0].draft, "# A\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L1 选区：问 AI 把选区作为上下文放进输入框（保留已输入的问题），空选区只提示。
+    #[test]
+    fn ask_ai_about_selection_prefills_prompt_and_focuses_input() {
+        let (root, mut s) = state_with_vault("ask-selection");
+        s.ask_ai_about_selection("  选中文本 ");
+        assert_eq!(s.right_tab, RightTab::Ai);
+        assert_eq!(s.ai.input.text, "关于以下内容：\n\n选中文本");
+        assert!(s.ai.input.focused);
+        let end = s.ai.input.text.len();
+        assert_eq!((s.ai.input.anchor, s.ai.input.focus), (end, end));
+
+        s.ai.input = TextEdit::new("我的问题");
+        s.ask_ai_about_selection("第二段");
+        assert!(s.ai.input.text.starts_with("我的问题\n\n关于以下内容："), "{}", s.ai.input.text);
+        assert!(s.ai.input.text.contains("第二段"));
+
+        let before = s.ai.input.text.clone();
+        s.ask_ai_about_selection("   ");
+        assert_eq!(s.ai.input.text, before);
+        assert_eq!(s.toast.as_deref(), Some("请先选中文本"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L1 旁注：选区换成普通引用块 + 空「旁注：」行，前后文不丢。
+    #[test]
+    fn marginalia_block_quotes_and_keeps_original_lines() {
+        assert_eq!(marginalia_block("原文").unwrap(), "> 原文\n\n旁注：");
+        assert_eq!(marginalia_block("a\n\nb\n").unwrap(), "> a\n>\n> b\n\n旁注：");
+        assert_eq!(marginalia_block("  "), None);
+        assert_eq!(marginalia_block(""), None);
+    }
+
+    #[test]
+    fn insert_marginalia_replaces_selection_without_losing_surrounding_text() {
+        let (root, mut s) = state_with_vault("marginalia-insert");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.editor = TextEdit::new("前言\n原文一\n原文二\n后记");
+        let start = s.editor.text.find("原文一").unwrap();
+        let end = start + "原文一\n原文二".len();
+        assert!(s.insert_marginalia_for_selection(start, end));
+        assert!(s.editor.text.starts_with("前言\n"), "{}", s.editor.text);
+        assert!(s.editor.text.ends_with("\n后记"), "{}", s.editor.text);
+        assert!(s.editor.text.contains("> 原文一\n> 原文二\n\n旁注："));
+        assert!(s.tabs[0].dirty);
+        let caret = s.editor.text.find("旁注：").unwrap() + "旁注：".len();
+        assert_eq!(s.editor.range(), (caret, caret));
+
+        // A selection that includes its trailing newline keeps the next line separate,
+        // with the caret left right after `旁注：`.
+        s.editor = TextEdit::new("甲\n乙\n丙");
+        let start = s.editor.text.find("乙\n").unwrap();
+        assert!(s.insert_marginalia_for_selection(start, start + "乙\n".len()));
+        assert!(s.editor.text.contains("> 乙\n\n旁注：\n丙"), "{}", s.editor.text);
+        let caret = s.editor.text.find("旁注：").unwrap() + "旁注：".len();
+        assert_eq!(s.editor.range(), (caret, caret));
+
+        // A reversed range is normalized; a caret-only / invalid range is a safe no-op.
+        let before = s.editor.text.clone();
+        assert!(!s.insert_marginalia_for_selection(3, 3));
+        assert_eq!(s.editor.text, before);
+        assert!(!s.insert_marginalia_for_selection(usize::MAX, usize::MAX));
+        assert_eq!(s.editor.text, before);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn run_command_new_from_clipboard_sets_pending() {
         let (root, mut s) = state_with_vault("clip-cmd");
@@ -7255,4 +7572,106 @@ fn default_setup_empty() -> AppState {
     let s = AppState::setup(dir, Some(root));
     // `setup` opens the vault; the empty vault still yields a valid state.
     s
+}
+
+/// L2 image paste: the handler takes injected PNG bytes, so no real clipboard is needed.
+#[cfg(test)]
+mod image_paste_tests {
+    use super::*;
+
+    fn png_bytes() -> Vec<u8> {
+        rune::ClipboardImage::from_rgba(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255])
+            .unwrap()
+            .png()
+            .to_vec()
+    }
+
+    fn with_note(rel: &str, body: &str) -> AppState {
+        let mut s = default_setup_empty();
+        let root = s.vault.as_ref().unwrap().root.clone();
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, body).unwrap();
+        s.refresh_vault();
+        s.open_note(rel);
+        s
+    }
+
+    fn root(s: &AppState) -> PathBuf {
+        s.vault.as_ref().unwrap().root.clone()
+    }
+
+    #[test]
+    fn paste_inserts_at_the_selection_saves_and_toasts() {
+        let mut s = with_note("sub/note.md", "abc\n");
+        s.editor.set_selection(1, 2); // replace "b"
+        assert!(s.paste_image_bytes(&png_bytes()));
+
+        let tab = s.active_tab().unwrap();
+        assert!(tab.draft.starts_with("a![pasted image](../assets/pasted-"), "{}", tab.draft);
+        assert!(tab.draft.ends_with("c\n"), "{}", tab.draft);
+        assert!(!tab.dirty, "a successful paste saves immediately");
+        assert_eq!(
+            fs::read_to_string(root(&s).join("sub/note.md")).unwrap(),
+            tab.full_text(),
+            "the saved note matches the draft"
+        );
+        let files: Vec<_> = fs::read_dir(root(&s).join("assets")).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].file_name().to_string_lossy().ends_with(".png"));
+        assert!(s.toast.as_deref().unwrap().contains("已粘贴图片 assets/pasted-"));
+    }
+
+    #[test]
+    fn paste_appends_to_the_draft_when_the_editor_is_not_editing() {
+        let mut s = with_note("note.md", "body");
+        let idx = s.active_tab.unwrap();
+        s.tabs[idx].mode = EditorMode::Preview;
+        assert!(s.paste_image_bytes(&png_bytes()));
+        let tab = s.active_tab().unwrap();
+        assert!(tab.draft.starts_with("body\n![pasted image](assets/pasted-"), "{}", tab.draft);
+        assert_eq!(
+            fs::read_to_string(root(&s).join("note.md")).unwrap(),
+            tab.full_text()
+        );
+    }
+
+    #[test]
+    fn paste_without_an_active_note_only_toasts() {
+        let mut s = default_setup_empty();
+        let vault_root = root(&s);
+        assert!(!s.paste_image_bytes(&png_bytes()));
+        assert!(s.toast.as_deref().unwrap().contains("没有打开的笔记"));
+        assert!(!vault_root.join("assets").exists(), "nothing is written without a note");
+    }
+
+    #[test]
+    fn paste_rejects_an_oversized_image() {
+        let mut s = with_note("note.md", "body");
+        let mut big = vec![0u8; assets::MAX_PASTED_IMAGE_BYTES + 1];
+        big[..8].copy_from_slice(assets::PNG_SIGNATURE);
+        assert!(!s.paste_image_bytes(&big));
+        assert!(s.toast.as_deref().unwrap().contains("8 MiB"));
+        assert!(!root(&s).join("assets").exists());
+        assert_eq!(fs::read_to_string(root(&s).join("note.md")).unwrap(), "body");
+    }
+
+    #[test]
+    fn paste_rejects_non_png_bytes() {
+        let mut s = with_note("note.md", "body");
+        assert!(!s.paste_image_bytes(b"GIF89a not a png"));
+        assert!(s.toast.as_deref().unwrap().contains("PNG"));
+        assert!(!root(&s).join("assets").exists());
+    }
+
+    #[test]
+    fn paste_write_failure_toasts_instead_of_panicking() {
+        let mut s = with_note("note.md", "body");
+        fs::write(root(&s).join("assets"), b"a file blocks the directory").unwrap();
+        assert!(!s.paste_image_bytes(&png_bytes()));
+        assert!(s.toast.as_deref().unwrap().contains("粘贴图片失败"), "{:?}", s.toast);
+        assert_eq!(fs::read_to_string(root(&s).join("note.md")).unwrap(), "body");
+    }
 }

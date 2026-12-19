@@ -113,7 +113,7 @@ if [ "$APPLY" -eq 0 ]; then
   say "binary         = $BINARY"
   say "1) 安装 App    = $APP_PATH"
   say "   - 写入 Info.plist         = $INFO_PLIST （CFBundleExecutable=runenote-launcher, 版本=$VERSION）"
-  say "   - 写入启动器              = $LAUNCHER （exec \"$BINARY\" \"\$@\", 0755）"
+  say "   - 写入启动器              = $LAUNCHER （读 bin/current 后 exec 当前版本，0755）"
   if [ "$HAVE_ICON" -eq 1 ]; then
     say "   - 拷贝图标                = $ICON_SRC -> $RESOURCES_DIR/icon.png"
   else
@@ -172,12 +172,18 @@ cat >> "$INFO_PLIST" <<EOF
 EOF
 say "写入 $INFO_PLIST"
 
-# Launcher
+# Launcher（每次启动都读 bin/current，自动更新后无需重装 .app）
 cat > "$LAUNCHER" <<EOF
 #!/bin/sh
 # RuneNote launcher — 执行 bin/current 所指向的当前版本二进制。
 # 由 scripts/install/macos.sh 生成；不要手动修改（升级会覆盖）。
-exec "$BINARY" "\$@"
+bin_dir="$BIN_DIR"
+version="\$(tr -d ' \t\r\n' < "\$bin_dir/current" 2>/dev/null)"
+if [ -z "\$version" ] || [ ! -x "\$bin_dir/runenote-\$version" ]; then
+  echo "RuneNote: 找不到当前版本（\$bin_dir/current）" >&2
+  exit 1
+fi
+exec "\$bin_dir/runenote-\$version" "\$@"
 EOF
 chmod 0755 "$LAUNCHER"
 say "写入 $LAUNCHER（0755）"

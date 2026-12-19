@@ -43,6 +43,9 @@ pub fn spec() -> AppSpec<AppState> {
     AppSpec {
         scenes: SCENES,
         min_size: Some(crate::state::WINDOW_MIN_SIZE),
+        // The preview image cache decodes off-thread; this waker repaints when a
+        // picture is ready. Headless runs never call setup and keep a no-op waker.
+        setup: Some(|s: &mut AppState, waker: rune::Waker| s.install_image_waker(waker)),
         poll: Some(poll),
         on_key: Some(on_key),
         ..AppSpec::new("RuneNote", size, init, view::view)

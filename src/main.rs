@@ -12,6 +12,7 @@ mod acceptance_tests;
 #[cfg(test)]
 mod smoke_tests;
 mod capture;
+mod check;
 mod daily;
 mod git;
 mod init;
@@ -34,9 +35,9 @@ mod view;
 fn help_text() -> String {
     format!(
         "RuneNote {ver} — local-first Markdown notes with AI, MCP and skills\n\n\
-USAGE:\n  runenote [--vault <path>]\n  runenote sync [--vault <path>] [--json]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n  runenote capture [--vault <dir>] [--file <rel>] [--json] [text...]\n\n\
+USAGE:\n  runenote [--vault <path>]\n  runenote sync [--vault <path>] [--json]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n  runenote capture [--vault <dir>] [--file <rel>] [--json] [text...]\n  runenote check-note [--vault <dir>] [--json] [--all | <rel>...]\n\n\
 OPTIONS:\n  --vault <path>   open a vault directory (created only if it is the default vault)\n  -V, --version    print version and exit\n  -h, --help       print this help and exit\n\n\
-SUBCOMMANDS:\n  sync             run one sync now (Hub/S3, no window); see `runenote sync --help`\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  capture          quick-capture text into a vault note (no window); see `runenote capture --help`\n  init             prepare the vault + app dir (idempotent, no secrets); see `runenote init --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
+SUBCOMMANDS:\n  sync             run one sync now (Hub/S3, no window); see `runenote sync --help`\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  capture          quick-capture text into a vault note (no window); see `runenote capture --help`\n  check-note       按 kind 检查笔记的 AI-first 协议提示（只提示不阻止，no window）\n  init             prepare the vault + app dir (idempotent, no secrets); see `runenote init --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
 ENVIRONMENT:\n  RUNENOTE_APP_DIR  app data directory (config.json / mcp.json / skills / bin)\n  RUNENOTE_VAULT    default vault path when --vault is not given\n  RUNENOTE_HUB_TOKEN / RUNENOTE_HUB_DATA  defaults for `runenote serve` and Hub sync\n\n\
 DEV:\n  --scene <name> --snap <png>   render a headless scene (debug builds)\n",
         ver = state::APP_VERSION
@@ -80,6 +81,11 @@ fn capture_cli_requested(args: &[String]) -> bool {
 /// True when the first argument is `sync` (after [`normalize_global_vault`]).
 fn sync_cli_requested(args: &[String]) -> bool {
     args.first().map(String::as_str) == Some("sync")
+}
+
+/// True when the first argument is `check-note` (after [`normalize_global_vault`]).
+fn check_cli_requested(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("check-note")
 }
 
 /// Move leading global `--vault <path>` / `--vault=<path>` flags behind the
@@ -161,6 +167,10 @@ fn main() {
     // `capture …` is a headless quick capture: no window, no single-instance lock, no icon.
     if capture_cli_requested(&args) {
         std::process::exit(capture::cli(&args[1..], &state::app_dir()));
+    }
+    // `check-note …` is headless too: hints only, no window, no single-instance lock.
+    if check_cli_requested(&args) {
+        std::process::exit(check::cli(&args[1..], &state::app_dir()));
     }
     if handle_cli_meta(&args) {
         return;
@@ -318,11 +328,15 @@ mod tests {
         assert!(crate::plugin_cli_requested(&normalized));
         let normalized = crate::normalize_global_vault(&args(&["--vault", "/tmp/v", "init", "--json"]));
         assert!(crate::init_cli_requested(&normalized));
+        let normalized =
+            crate::normalize_global_vault(&args(&["--vault", "/tmp/v", "check-note", "--all"]));
+        assert!(crate::check_cli_requested(&normalized));
 
         // A bare vault flag is not a subcommand request.
         let normalized = crate::normalize_global_vault(&args(&["--vault", "/tmp/v"]));
         assert!(!crate::template_cli_requested(&normalized));
         assert!(!crate::plugin_cli_requested(&normalized));
         assert!(!crate::init_cli_requested(&normalized));
+        assert!(!crate::check_cli_requested(&normalized));
     }
 }

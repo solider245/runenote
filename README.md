@@ -36,7 +36,7 @@ RuneNote 首先是 **[Rune](https://github.com/anomalyco/rune) 的演示应用**
 - Rune（`anomalyco/rune`）：Rust 原生跨平台 UI 框架，`MIT`，2026-10-22 建仓；截至 2026-12-18 约 **11,888 ★ / 539 fork**；本项目钉在 `rev 6751b5f`（见 `Cargo.toml` / `rust-toolchain.toml`）。
 - RuneNote 用它实现了一个完整可用的桌面应用：三栏布局、标签页、Markdown 编辑/预览、命令面板、设置弹窗、主题切换、SSE 流式对话、JSON-RPC stdio 进程管理、系统文件对话框、headless 截图场景（debug）。
 - 形态上的卖点：**纯 Rust 单可执行文件**，没有 Electron / WebView / Node 运行时；三个平台是同一份代码；release 体积 52–68 MB。
-- 定位：**demo / 示例仓**。单 crate（`src/`，v0.1 基线 9,355 行 / 25 个源文件，v0.2 继续在其上增长），**524 个测试**（另有 3 个 `#[ignore]` 真网烟测），用来展示 Rune 能做什么、以及可以怎么快速 fork 改造成自己的应用。
+- 定位：**demo / 示例仓**。单 crate（`src/`，v0.1 基线 9,355 行 / 25 个源文件，v0.2 继续在其上增长），**591 个测试**（另有 3 个 `#[ignore]` 真网烟测），用来展示 Rune 能做什么、以及可以怎么快速 fork 改造成自己的应用。
 
 ## 2. 竞品分析与优劣（带数字）
 
@@ -120,7 +120,7 @@ Claude Code / Codex / opencode 会自动读取 `AGENTS.md`；也可以直接粘�
 
 - **编辑器 / 预览**：Markdown 编辑、预览、自动保存（2 秒防抖）、多标签、文件树（可按最近修改排序）、每日笔记；保存走「临时文件 → rename」原子写；字号 / 行高可调；>200KB 的笔记预览截断并可「查看全文」；`[[标题#小节]]` 直接跳到对应标题。
 - **搜索**：正文多词 AND（命中片段围绕关键词居中）、标题打平按修改时间排序、命中 100 条即停；空结果给出空状态与清空按钮。
-- **AI 面板**：OpenAI 兼容 `/chat/completions`，SSE 流式；可附加当前笔记；启用的 Skill 会拼进系统提示词；`temperature` / `max_tokens` 可配；`reasoning_content` 单独展示；显示 tokens 与耗时；历史自动裁剪（最近 12 条或 24k 字符）；失败重试保留上一条 prompt；`/models` 下拉选模型；AI 不写文件。
+- **AI 面板**：OpenAI 兼容 `/chat/completions`，SSE 流式；可附加当前笔记；启用的 Skill 会拼进系统提示词；`temperature` / `max_tokens` 可配；`reasoning_content` 单独展示；显示 tokens 与耗时；历史自动裁剪（最近 12 条或 24k 字符）；失败重试保留上一条 prompt；`/models` 下拉选模型；助手消息可「追加到当前笔记」（写回当前标签页草稿、标 dirty、触发保存、toast；无当前笔记或空回答安全处理）；编辑器选区可发「问 AI」或插入旁注块（普通 Markdown 引用块）。
 - **MCP 管理器**：管理 `mcp.json`（增删改、支持 `cwd`、粘贴 JSON 批量导入、名称去空格去重），「测试连接」拉起 stdio server 做 `initialize` + `tools/list`，「全部测试」批量测并显示耗时，失败时显示 stderr 尾 5 行。
 - **Skills**：`skills/*.md` 或 `skills/<slug>/SKILL.md`，支持 `>`/`|` 多行 description；可批量导入目录、改 slug、全部启用/停用、预览拼出来的 system prompt，并显示启用数与总字符数（超 20k 截断提示）。
 - **插件与模板**：`runenote template` 内置 9 种 `kind` 模板（`report` / `ledger` / `daily` / `decision` / `checklist` / `handoff` / `runbook` / `lesson` / `glossary`，按 vault → 插件 → 内置发现）；插件目录 + `plugin.json` + 子进程 JSON stdio（`recipe` / `publish` / `command`，权限声明、默认 30s 超时、dry-run、`plugin-data` 配置）；设置页有插件区，CLI 有 `runenote plugins …` / `runenote publish …`。
@@ -128,7 +128,7 @@ Claude Code / Codex / opencode 会自动读取 `AGENTS.md`；也可以直接粘�
 - **稳健性**：首帧先画界面壳、vault 扫描放 `on_ready`；回前台检测外部修改并刷新；`config.json` 原子写；单实例锁；`app_dir/runenote.log`（1MB 滚动，日志与 toast 会脱敏 `api_key` / token）；panic 写日志并在下次启动提示。
 - **自动更新**：启动时后台检查、sha256 校验、状态栏「重启更新」，About 里可切换/回滚已有版本。
 
-> Demo 说明：这是演示性质的项目，不追求十全十美；能跑、能改、能自己换 AI/配置就行。不提供签名、公证或安装器。
+> Demo 说明：这是演示性质的项目，不追求十全十美；能跑、能改、能自己换 AI/配置就行。不提供签名/公证；三端桌面入口与自启由 `scripts/install/` 生成（macOS `.app`、Windows VBS 启动器 + 快捷方式、Linux `.desktop` + systemd timer；默认 dry-run），不提供应用商店分发，见 `docs/INSTALL.md`。
 
 ## 5. 下载与运行
 
@@ -140,7 +140,7 @@ Claude Code / Codex / opencode 会自动读取 `AGENTS.md`；也可以直接粘�
 | macOS arm64 | `runenote-<ver>-macos-arm64` | `chmod +x runenote-* && ./runenote-<ver>-macos-arm64`；被 Gatekeeper 拦时右键打开，或 `xattr -d com.apple.quarantine runenote-*` |
 | Windows x64 | `runenote-<ver>-windows-x64.exe` | 双击运行；SmartScreen 提示时「更多信息 → 仍要运行」 |
 
-> **启动注意**：下载后先按上表给二进制 `chmod +x`（Linux/macOS），本项目不提供安装器；macOS 被 Gatekeeper 拦截时右键「打开」，或 `xattr -d com.apple.quarantine runenote-*`；Windows SmartScreen 提示时选「更多信息 → 仍要运行」。首次启动会在 `~/Documents/RuneVault` 建 vault（含 `欢迎.md`、`使用说明.md`），已有 Obsidian vault 用 `--vault <目录>`；可先用 `runenote init [--vault <目录>] [--json]` 预先初始化（可选）。
+> **启动注意**：下载后先按上表给二进制 `chmod +x`（Linux/macOS）。本项目**不提供签名/公证或安装器**，macOS Gatekeeper / Windows SmartScreen 仍会提示，按上述方式放行即可。三端桌面入口与自启可由 `scripts/install/` 生成：macOS `.app` + LaunchAgent、Windows VBS 启动器 + 快捷方式 + AtLogOn 任务、Linux `.desktop` + systemd timer（脚本默认 dry-run，`--apply` 才写入；详见 `docs/INSTALL.md`）。首次启动会在 `~/Documents/RuneVault` 建 vault（含 `欢迎.md`、`使用说明.md`），已有 Obsidian vault 用 `--vault <目录>`；可先用 `runenote init [--vault <目录>] [--json]` 预先初始化（可选）。
 
 - 首次启动会在 `~/Documents/RuneVault` 建 vault 和 `欢迎.md` / `使用说明.md`。也可以 `--vault <目录>` 指定现有 Obsidian vault。
 - 便携版：把 exe 和 [scripts/portable/](scripts/portable/) 的启动脚本放同一目录，设置 `RUNENOTE_APP_DIR` 让配置跟着文件夹走；「重启更新」会写 `bin/current` 供启动器下次选择版本。
@@ -254,14 +254,15 @@ runenote publish edgeever-publish <vault 内笔记路径> --dry-run
 - 冲突仍然生成 `*.conflict-*` 本地副本并排除同步；删除传播默认保守（`sync.hub_delete` 默认关）。
 - 复用现有同步的进度 / 取消 / 重试 / 最近 5 条日志；不做网页端、多账号或用户体系。
 
-> 协议、数据格式与扩展点见 `docs/serve-hub.md`。
+> 协议、数据格式与扩展点见 `docs/serve-hub.md`。附件/图片的远程模式（R2/S3 同路径镜像、外链 publish/导出）预留见 `docs/ASSETS-REMOTE.md`；Hub 默认只同步 `.md`（旧客户端兼容），新客户端带 `include_assets=1` 同时同步 `assets/` 图片附件；详见 `docs/serve-hub.md`。
 
 ## 10. 已知限制 / 非目标
 
-- 未签名/未公证、无安装器、无 `.app` 壳、无自动应用商店分发。
-- 没有移动端、图谱、Canvas、多人协作、多 vault 窗口、图片/PDF 嵌入。
+- 未签名/未公证，Gatekeeper/SmartScreen 仍需手动放行；不提供签名/公证或应用商店分发。三端桌面入口与自启由 `scripts/install/` 生成（macOS `.app`、Windows VBS 启动器 + 快捷方式、Linux `.desktop` + systemd timer；默认 dry-run，`--apply` 才写入），见 `docs/INSTALL.md`。
+- 没有移动端、图谱、Canvas、多人协作、多 vault 窗口、PDF 嵌入。图片已支持：粘贴保存到 `vault/assets/`（≤8 MiB、png/jpg/jpeg/gif/webp）、插入标准相对 Markdown、本地预览；附件可走 Hub/S3 同步，R2/S3 同路径镜像与外链模式预留，见 `docs/ASSETS-REMOTE.md`。
 - 插件 v1 只支持 `recipe` / `publish` / `command` 子进程：不做 WASM/dylib、自定义 UI 面板、后台 hook 或插件市场；权限只是声明与展示，不是 OS 沙箱；设置页可编辑插件配置并保存到 `plugin-data/<id>/config.json`。
-- MCP 只管理/测试连接，尚不执行工具；AI 不修改文件；AI 不做选区级操作。
+- MCP 只管理/测试连接，尚不执行工具。AI 已支持将面板回复追加到当前笔记（用户触发、写回后标 dirty 并保存）及选区「问 AI」/插入旁注块；不做未经用户确认的文件写入、不做云端 AI 协作。
+- 命令行：新增 `runenote check-note`（按 frontmatter `kind` 输出提示，只提示不阻止；`--json` / `--all`；缺失文件或参数错误返回非 0，正常返回 0，详见 `docs/PLAN-v0.3.2-stabilize-2026-12-20.md` L6）。插件 recipe（模板 + 提示词，零代码可改）参考 `examples/plugins/competitor-analysis` 与 `docs/recipes/competitor-analysis.md`；插件框架见 `docs/PLUGIN-FRAMEWORK-PLAN-2026-12-19.md`。
 - 同步不是双向真源：删除传播默认关闭（可在设置里打开）；冲突生成 `.conflict-*` 副本（本地保留，不同步）。
 - 无 i18n（界面中文）；大 vault 性能未做基准测试（v0.2 补了正文缓存、搜索上限与防抖，仍无基准）；设置里没有侧栏拖拽（宽度改 `config.json`）。
 - Rune 仍在快速迭代：升级 Rune rev 可能需要改 API 调用。
@@ -270,7 +271,7 @@ runenote publish edgeever-publish <vault 内笔记路径> --dry-run
 
 ```bash
 cargo check --bin runenote
-cargo test --bin runenote       # 524 passed（+3 个 #[ignore] 真网烟测）；已装 just 可用 `just test`
+cargo test --bin runenote       # 591 passed（+3 个 #[ignore] 真网烟测）；已装 just 可用 `just test`
 cargo clippy --bin runenote     # 只记录 warning 数（0.2.x 基线 47），CI 不卡
 ./scripts/run-acceptance.sh     # mock 服务器 + 测试 + 15 个场景截图 + 密钥扫描
 ./scripts/gen_third_party_licenses.sh   # 由 cargo metadata 重生成 THIRD_PARTY_LICENSES.md
