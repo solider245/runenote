@@ -1297,6 +1297,181 @@ pub fn spawn_sync(
     slot
 }
 
+/// `runenote sync` options (`--json` only changes the CLI rendering, so it is not stored).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SyncCliOptions {
+    vault: Option<PathBuf>,
+}
+
+/// Outcome of one headless sync, also the `--json` payload. `ok` is false when the run
+/// produced per-file errors (the process then exits non-zero).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SyncCliOutput {
+    pub ok: bool,
+    /// `"hub"` or `"s3"`.
+    pub backend: String,
+    pub vault: String,
+    pub uploaded: usize,
+    pub downloaded: usize,
+    pub skipped: usize,
+    pub conflicts: usize,
+    pub deleted_remote: usize,
+    pub pruned: usize,
+    pub errors: Vec<String>,
+    pub summary: String,
+    pub duration_ms: u64,
+    /// Hub cursor after the run (`sync-state.json` `hub_seq`); omitted for S3.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
+fn sync_cli_help() -> String {
+    format!(
+        "用法：runenote sync [--vault <path>] [--json]\n\n\
+对已配置的 vault 执行一次同步（无窗口，不开 GUI，不抢单实例锁）：\n\
+  - Hub：sync.hub_url 非空且有口令（sync.hub_token 或 RUNENOTE_HUB_TOKEN）\n\
+  - S3：sync.endpoint / bucket / access_key / secret_key 齐全\n\
+显式运行不受 sync.enabled 影响；游标与 GUI 共用 app_dir/sync-state.json。\n\n\
+选项：\n\
+  --vault <path>   指定 vault（优先于 config.json 的 vault_path）\n\
+  --json           输出机器可读 JSON（失败时为 {{\"ok\":false,\"error\":\"...\"}}）\n\
+  -h, --help       显示本帮助\n\n\
+配置目录：RUNENOTE_APP_DIR（默认 {}）\n",
+        crate::state::app_dir().display()
+    )
+}
+
+fn parse_sync_cli_args(args: &[String]) -> Result<SyncCliOptions, String> {
+    let mut options = SyncCliOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--json" {
+            i += 1;
+        } else if arg == "--vault" {
+            match args.get(i + 1) {
+                Some(value) if !value.trim().is_empty() => {
+                    options.vault = Some(PathBuf::from(value));
+                    i += 2;
+                }
+                _ => return Err("--vault 需要一个路径".to_string()),
+            }
+        } else if let Some(value) = arg.strip_prefix("--vault=") {
+            if value.trim().is_empty() {
+                return Err("--vault 需要一个路径".to_string());
+            }
+            options.vault = Some(PathBuf::from(value));
+            i += 1;
+        } else {
+            return Err(format!("未知参数: {arg}"));
+        }
+    }
+    Ok(options)
+}
+
+/// Pure entry point behind `runenote sync`: resolve vault + backend from `app_dir/config.json`,
+/// run the existing Hub/S3 implementation once and persist `sync-state.json`.
+///
+/// An explicit CLI run executes whenever the backend is fully configured, even with
+/// `sync.enabled = false`. A missing vault, an unconfigured backend or a transport error is an
+/// `Err` (the CLI exits non-zero); per-file errors stay in [`SyncCliOutput::errors`].
+pub fn run_sync_cli(app_dir: &Path, args: &[String]) -> Result<SyncCliOutput, String> {
+    let options = parse_sync_cli_args(args)?;
+    let config = crate::state::load_config(app_dir);
+    let vault = options
+        .vault
+        .or_else(|| config.vault_path.as_ref().map(PathBuf::from))
+        .ok_or_else(|| "没有可用的 vault：请传 --vault <dir> 或在 config.json 设置 vault_path".to_string())?;
+    if !vault.is_dir() {
+        return Err(format!("vault 不可用（不存在或不是目录）: {}", vault.display()));
+    }
+    let cfg = config.sync;
+    if !cfg.configured() {
+        let reason = if cfg.hub_mode() {
+            "Hub 同步未配置：需要 sync.hub_url 与 sync.hub_token（或 RUNENOTE_HUB_TOKEN）"
+        } else {
+            "S3 同步未配置：需要 sync.endpoint / bucket / access_key / secret_key"
+        };
+        return Err(reason.to_string());
+    }
+    let backend = if cfg.hub_mode() { "hub" } else { "s3" };
+    let state_path = crate::state::sync_state_path(app_dir);
+    let mut manifest = load_manifest(&state_path);
+    let started = Instant::now();
+    let report = if cfg.hub_mode() {
+        crate::hub::sync_hub_vault(&vault, &cfg, &mut manifest, &now_stamp())?
+    } else {
+        let client = S3Client::from_config(&cfg);
+        let opts = SyncOptions { delete_remote: cfg.delete_remote };
+        sync_vault_with(&vault, &client, &mut manifest, &now_stamp(), &opts, None)?
+    };
+    // Same cursor/summary file as the GUI: a later GUI or CLI run resumes from here.
+    save_manifest(&state_path, &manifest)?;
+    let summary = report.summary();
+    Ok(SyncCliOutput {
+        ok: report.errors.is_empty(),
+        backend: backend.to_string(),
+        vault: vault.display().to_string(),
+        uploaded: report.uploaded,
+        downloaded: report.downloaded,
+        skipped: report.skipped,
+        conflicts: report.conflicts,
+        deleted_remote: report.deleted_remote,
+        pruned: report.pruned,
+        errors: report.errors,
+        summary,
+        duration_ms: started.elapsed().as_millis() as u64,
+        seq: if cfg.hub_mode() { Some(manifest.hub_seq) } else { None },
+    })
+}
+
+/// `runenote sync` entry point: prints the human summary or JSON and returns the exit code.
+pub fn cli(args: &[String], app_dir: &Path) -> i32 {
+    cli_with_writer(args, app_dir, &mut std::io::stdout())
+}
+
+fn cli_with_writer(args: &[String], app_dir: &Path, out: &mut dyn std::io::Write) -> i32 {
+    let json = args.iter().any(|arg| arg == "--json");
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        let _ = writeln!(out, "{}", sync_cli_help());
+        return 0;
+    }
+    match run_sync_cli(app_dir, args) {
+        Ok(output) => {
+            if json {
+                match serde_json::to_string_pretty(&output) {
+                    Ok(text) => {
+                        let _ = writeln!(out, "{text}");
+                    }
+                    Err(error) => {
+                        let _ = writeln!(out, "{}", serde_json::json!({"ok": false, "error": format!("序列化失败: {error}")}));
+                        return 1;
+                    }
+                }
+            } else {
+                let _ = writeln!(out, "同步结果（{}）: {}", output.backend, output.summary);
+                let _ = writeln!(out, "  vault: {}", output.vault);
+                if let Some(seq) = output.seq {
+                    let _ = writeln!(out, "  hub seq: {seq}");
+                }
+                let _ = writeln!(out, "  耗时: {}ms", output.duration_ms);
+                for error in &output.errors {
+                    let _ = writeln!(out, "  错误: {error}");
+                }
+            }
+            if output.ok { 0 } else { 1 }
+        }
+        Err(error) => {
+            if json {
+                let _ = writeln!(out, "{}", serde_json::json!({"ok": false, "error": error}));
+            } else {
+                let _ = writeln!(out, "错误: {error}");
+            }
+            1
+        }
+    }
+}
+
 pub type TestSlot = Arc<std::sync::Mutex<Option<Result<usize, String>>>>;
 /// Rich S3 test result (object count / first key) for the settings page.
 pub type TestDetailSlot = Arc<std::sync::Mutex<Option<Result<ConnectionInfo, String>>>>;
@@ -1870,5 +2045,162 @@ mod tests {
         assert!(more.summary().contains("可能还有更多"), "{}", more.summary());
         assert!(describe_list_error("ListObjectsV2 失败: status code 403".into()).contains("ListBucket"));
         assert_eq!(describe_list_error("timeout".into()), "timeout");
+    }
+
+    // ---- headless `runenote sync` CLI ---------------------------------------
+
+    fn cli_tmp(name: &str) -> PathBuf {
+        static CLI_COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = CLI_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("runenote-sync-cli-{name}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn cli_write(dir: &Path, rel: &str, text: &str) {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, text).unwrap();
+    }
+
+    /// Persist a config for `app_dir`; `hub_url` also fills the token. `sync.enabled` stays
+    /// false on purpose so the tests prove an explicit CLI run ignores it.
+    fn cli_config(app_dir: &Path, vault: &Path, hub_url: Option<&str>) -> crate::state::Config {
+        let mut config = crate::state::Config::default();
+        config.vault_path = Some(vault.to_string_lossy().to_string());
+        if let Some(url) = hub_url {
+            config.sync.hub_url = url.to_string();
+            config.sync.hub_token = "cli-test-token".into();
+            config.sync.enabled = false;
+        }
+        crate::state::save_config(app_dir, &config).unwrap();
+        config
+    }
+
+    fn cli_hub(name: &str) -> (crate::hub::ServerHandle, PathBuf) {
+        let root = cli_tmp(name);
+        let handle = crate::hub::ServerHandle::start("127.0.0.1:0", &root.join("data"), "cli-test-token").unwrap();
+        (handle, root)
+    }
+
+    #[test]
+    fn sync_cli_hub_roundtrip_uploads_then_downloads() {
+        let (mut hub, hub_root) = cli_hub("roundtrip-hub");
+        let vault_a = cli_tmp("roundtrip-vault-a");
+        let vault_b = cli_tmp("roundtrip-vault-b");
+        let app_a = cli_tmp("roundtrip-app-a");
+        let app_b = cli_tmp("roundtrip-app-b");
+        cli_write(&vault_a, "note.md", "hello\n");
+        cli_config(&app_a, &vault_a, Some(&hub.url()));
+        cli_config(&app_b, &vault_b, Some(&hub.url()));
+
+        let a = run_sync_cli(&app_a, &[]).unwrap();
+        assert!(a.ok, "{a:?}");
+        assert_eq!(a.backend, "hub");
+        assert_eq!(a.uploaded, 1, "{a:?}");
+        assert_eq!(a.seq, Some(1));
+
+        let b = run_sync_cli(&app_b, &[]).unwrap();
+        assert!(b.ok, "{b:?}");
+        assert_eq!(b.downloaded, 1, "{b:?}");
+        assert_eq!(fs::read_to_string(vault_b.join("note.md")).unwrap(), "hello\n");
+        assert_eq!(b.seq, Some(1));
+
+        hub.stop();
+        for dir in [hub_root, vault_a, vault_b, app_a, app_b] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn sync_cli_errors_when_backend_not_configured() {
+        let vault = cli_tmp("unconfigured-vault");
+        let app = cli_tmp("unconfigured-app");
+        let config = cli_config(&app, &vault, None);
+        assert!(!config.sync.configured());
+        let error = run_sync_cli(&app, &[]).unwrap_err();
+        assert!(error.contains("未配置"), "{error}");
+
+        // hub_url without a token is still "Hub not configured" (no silent S3 fallback).
+        let mut hub_only = crate::state::Config::default();
+        hub_only.vault_path = Some(vault.to_string_lossy().to_string());
+        hub_only.sync.hub_url = "http://127.0.0.1:1".into();
+        crate::state::save_config(&app, &hub_only).unwrap();
+        let error = run_sync_cli(&app, &[]).unwrap_err();
+        assert!(error.contains("Hub"), "{error}");
+
+        let _ = fs::remove_dir_all(vault);
+        let _ = fs::remove_dir_all(app);
+    }
+
+    #[test]
+    fn sync_cli_errors_when_vault_missing() {
+        let app = cli_tmp("missing-vault-app");
+        crate::state::save_config(&app, &crate::state::Config::default()).unwrap();
+        let error = run_sync_cli(&app, &[]).unwrap_err();
+        assert!(error.contains("vault"), "{error}");
+
+        // A configured but nonexistent vault is rejected too (the GUI would create only the
+        // default vault; the CLI never creates one implicitly).
+        let mut config = crate::state::Config::default();
+        config.vault_path = Some(app.join("does-not-exist").to_string_lossy().to_string());
+        crate::state::save_config(&app, &config).unwrap();
+        let error = run_sync_cli(&app, &[]).unwrap_err();
+        assert!(error.contains("vault"), "{error}");
+
+        let _ = fs::remove_dir_all(app);
+    }
+
+    #[test]
+    fn sync_cli_persists_hub_seq_and_second_run_skips() {
+        let (mut hub, hub_root) = cli_hub("persist-hub");
+        let vault = cli_tmp("persist-vault");
+        let app = cli_tmp("persist-app");
+        cli_write(&vault, "a.md", "A\n");
+        cli_config(&app, &vault, Some(&hub.url()));
+
+        let first = run_sync_cli(&app, &[]).unwrap();
+        assert!(first.ok, "{first:?}");
+        assert_eq!(first.uploaded, 1);
+        let state_path = crate::state::sync_state_path(&app);
+        assert_eq!(load_manifest(&state_path).hub_seq, 1);
+
+        // The cursor came from sync-state.json: nothing to move on the second run.
+        let second = run_sync_cli(&app, &[]).unwrap();
+        assert!(second.ok, "{second:?}");
+        assert_eq!((second.uploaded, second.downloaded, second.conflicts), (0, 0, 0), "{second:?}");
+        assert_eq!(second.skipped, 1);
+        assert_eq!(second.seq, Some(1));
+        assert_eq!(load_manifest(&state_path).hub_seq, 1);
+
+        hub.stop();
+        for dir in [hub_root, vault, app] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn sync_cli_json_errors_are_machine_readable_and_help_is_discoverable() {
+        let app = cli_tmp("json-app");
+        crate::state::save_config(&app, &crate::state::Config::default()).unwrap();
+
+        let mut buf: Vec<u8> = Vec::new();
+        let code = cli_with_writer(&["--json".to_string()], &app, &mut buf);
+        assert_eq!(code, 1);
+        let value: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(value["ok"], false);
+        assert!(value["error"].as_str().unwrap().contains("vault"), "{value}");
+
+        let mut buf: Vec<u8> = Vec::new();
+        let code = cli_with_writer(&["--help".to_string()], &app, &mut buf);
+        assert_eq!(code, 0);
+        let help = String::from_utf8(buf).unwrap();
+        assert!(help.contains("--vault"), "{help}");
+        assert!(help.contains("--json"), "{help}");
+
+        let _ = fs::remove_dir_all(app);
     }
 }
