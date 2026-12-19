@@ -1216,6 +1216,11 @@ fn telegram_e2e_mock_payload_events_and_truncation() {
     assert_eq!(parts.len(), 2, "4000 chars split in two: {parts:?}");
     assert!(parts.iter().all(|p| p.chars().count() <= 3900));
     assert_eq!(parts.concat().chars().filter(|c| *c == 'x').count(), 4000, "no text lost");
+    // #58: the header carries title / path / counts (and never the bot token).
+    let head: String = parts[0].chars().take(60).collect();
+    assert!(parts[0].starts_with("📄 long\n📁 long.md\n"), "header: {head:?}");
+    assert!(parts[0].contains("4000 字符"), "header: {head:?}");
+    assert!(!parts.concat().contains("fixture-bot-token"), "token leaked into the message");
     let chat = msgs["messages"].as_array().unwrap().last().unwrap()["chat_id"].as_str().unwrap().to_string();
     assert_eq!(chat, "10001");
 
@@ -1849,6 +1854,14 @@ fn git_l4_init_template_debounce_history_and_missing_identity() {
     assert_eq!(history.len(), 1, "{history:?}");
     assert_eq!(history[0].subject, subject);
     assert!(rt.find("git-history-sha-0").is_some(), "popup not rendered");
+    // #59: the per-row copy button copies the full 40-char SHA, not the shown short one.
+    assert!(rt.find("git-history-copy-0").is_some(), "#59 copy button missing");
+    rt.click("git-history-copy-0");
+    let copied = rt.take_copy_request().expect("#59 copy must queue a clipboard write");
+    let full = copied.content().text();
+    assert_eq!(full.len(), 40, "full sha: {full}");
+    assert!(full.starts_with(&history[0].sha), "full sha keeps the shown prefix: {full} vs {}", history[0].sha);
+    assert!(full.chars().all(|c| c.is_ascii_hexdigit()), "{full}");
     rt.click("git-history-close");
     rt.frame(0.0);
     assert!(!rt.state.git.history_open);

@@ -46,6 +46,26 @@ pub fn last_commit_short(root: &Path) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+/// Resolve a (possibly short) commit id to the full 40-char SHA. `None` for an empty or
+/// unknown revision, or when `root` is not a repository.
+pub fn full_sha(root: &Path, rev: &str) -> Option<String> {
+    let rev = rev.trim();
+    if rev.is_empty() {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()) { Some(sha) } else { None }
+}
+
 /// Default commit message template; `{note}` and `{time}` are the placeholders.
 pub const DEFAULT_COMMIT_TEMPLATE: &str = "runenote: {note} {time}";
 
@@ -307,6 +327,21 @@ mod tests {
         assert_eq!(commits[4].subject, "runenote: n3 10:03");
         assert!(commits[0].sha.len() >= 7);
         assert!(!commits[0].when.is_empty());
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn full_sha_resolves_the_short_history_id() {
+        let repo = tmp_repo("full-sha");
+        let short = recent_commits(&repo, 1)[0].sha.clone();
+        let full = full_sha(&repo, &short).expect("short sha resolves");
+        assert_eq!(full.len(), 40);
+        assert!(full.starts_with(&short));
+        assert!(full.chars().all(|c| c.is_ascii_hexdigit()));
+        // The full SHA resolves to itself; empty and unknown revisions do not.
+        assert_eq!(full_sha(&repo, &full).as_deref(), Some(full.as_str()));
+        assert_eq!(full_sha(&repo, ""), None);
+        assert_eq!(full_sha(&repo, "deadbeef"), None);
         let _ = fs::remove_dir_all(&repo);
     }
 

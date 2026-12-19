@@ -233,6 +233,12 @@ fn general_section(s: &AppState, k: &Kit) -> El {
             })
             .build(k)
             .key("settings-autosave"), Some("关闭后仍可在 ⌘S 或切换标签页时保存；切换标签页前总会保存 dirty 文档")))
+        .child(field_wrap(k, "搜索命中上限", TextInput::new(&s.edits.search_max_hits)
+            .width(None)
+            .placeholder("100")
+            .on_edit(|s: &mut AppState| &mut s.edits.search_max_hits)
+            .on_change(|s: &mut AppState, _| apply_settings(s))
+            .build(k).key("settings-search-max-hits"), Some("正文搜索最多返回多少条命中（1–1000，越界自动收敛）")))
         .child(field_wrap(k, "界面布局", text(format!("Ribbon 40px · 侧栏 {:.0}px · 右侧栏 {:.0}px · 标签栏 36px · 状态栏 24px（侧栏宽度在 config.json 的 left_width / right_width）", s.left_width, s.right_width)).font(k.ty.ui).color(c.text_base), None))
         .child(settings_reset_button(s, k, SettingsSection::General))
 }
@@ -693,7 +699,16 @@ fn git_history_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             row().w_full().gap(8.0).items_center()
                 .child(text(cm.sha.clone()).font(k.ty.small).color(c.text_accent).key(format!("git-history-sha-{i}")))
                 .child(text(cm.subject.clone()).font(k.ty.small).color(c.text_base).truncate().grow(1.0).min_w(0.0))
-                .child(text(cm.when.clone()).font(k.ty.small).color(c.text_faint)),
+                .child(text(cm.when.clone()).font(k.ty.small).color(c.text_faint))
+                // #59: copy the full (40-char) SHA of this row.
+                .child(
+                    Button::new("复制")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| s.copy_history_sha(i, tx))
+                        .build(k)
+                        .key(format!("git-history-copy-{i}")),
+                ),
         );
     }
     let footer = row().w_full().padding(12.0).gap(8.0).justify_end().child(
@@ -1200,6 +1215,13 @@ pub fn apply_settings(s: &mut AppState) {
         .ok()
         .filter(|v| *v >= 0.5)
         .unwrap_or(2.0);
+    s.config.search.max_hits = e
+        .search_max_hits
+        .text
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(crate::state::DEFAULT_SEARCH_MAX_HITS)
+        .clamp(1, crate::state::SEARCH_MAX_HITS_LIMIT);
     s.config.theme = s.theme;
     s.git.auto_commit = s.config.git.auto_commit && s.git.is_repo;
     s.persist_config();
@@ -1263,6 +1285,30 @@ mod tests {
         // Out-of-range presets still go through the clamp.
         apply_temperature_preset(&mut s, 9.0);
         assert_eq!(s.config.ai.temperature, crate::ai::MAX_TEMPERATURE);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // search.max_hits: roundtrip through SettingsEdits and clamp on apply + persist.
+    #[test]
+    fn search_max_hits_roundtrips_and_clamps() {
+        let (root, mut s) = state_with_vault("search-max-hits");
+        s.edits.search_max_hits = TextEdit::new("250");
+        apply_settings(&mut s);
+        assert_eq!(s.config.search.max_hits, 250);
+        assert_eq!(crate::state::load_config(&s.app_dir).search.max_hits, 250);
+        for (input, want) in [("0", 1), ("5000", 1000), ("abc", 100), ("1", 1), ("1000", 1000)] {
+            s.edits.search_max_hits = TextEdit::new(input);
+            apply_settings(&mut s);
+            assert_eq!(s.config.search.max_hits, want, "input {input}");
+            assert_eq!(
+                crate::state::load_config(&s.app_dir).search.max_hits,
+                want,
+                "persisted {input}"
+            );
+        }
+        // The edit field is seeded from the stored config.
+        s.config.search.max_hits = 42;
+        assert_eq!(crate::state::SettingsEdits::from_config(&s.config).search_max_hits.text, "42");
         let _ = std::fs::remove_dir_all(&root);
     }
 

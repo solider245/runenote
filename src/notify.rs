@@ -47,6 +47,31 @@ pub fn merge_messages(parts: &[String]) -> String {
     parts.join("\n")
 }
 
+/// #58: header for "send current note": title, vault path, word/char counts. An empty
+/// title falls back to the file stem; nothing from the notify config (token, chat id)
+/// is ever included.
+pub fn note_header(title: &str, rel: &str, body: &str) -> String {
+    let fallback = std::path::Path::new(rel)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel);
+    let title = {
+        let t = title.trim();
+        if t.is_empty() { fallback } else { t }
+    };
+    format!(
+        "📄 {title}\n📁 {rel}\n🔤 {} 词 · {} 字符",
+        crate::vault::count_words(body),
+        crate::vault::char_count(body)
+    )
+}
+
+/// #58: header plus the note body. The result goes through [`split_telegram`] like any
+/// other message, so a long note is still chunked, never truncated.
+pub fn note_message(title: &str, rel: &str, body: &str) -> String {
+    format!("{}\n\n{body}", note_header(title, rel, body))
+}
+
 /// Coalesces notifications: the first event of a window is sent immediately, further events
 /// arriving within [`NOTIFY_MERGE_WINDOW_SECS`] of it are queued and sent as one message when
 /// the window closes (or when the queued text would exceed one Telegram message).
@@ -309,6 +334,33 @@ mod tests {
         assert!(merged.starts_with("xxxx"));
         assert!(merged.ends_with("yyyy"));
         assert!(!b.has_pending());
+    }
+
+    // #58: the current-note message carries title / path / counts, nothing else.
+    #[test]
+    fn note_message_has_title_path_and_counts() {
+        let msg = note_message("会议纪要", "notes/会议纪要.md", "hello world");
+        assert!(
+            msg.starts_with("📄 会议纪要\n📁 notes/会议纪要.md\n🔤 2 词 · 11 字符\n\n"),
+            "{msg:?}"
+        );
+        assert!(msg.ends_with("hello world"));
+    }
+
+    #[test]
+    fn note_message_falls_back_to_file_name_for_empty_title() {
+        let msg = note_message("   ", "notes/想法.md", "x");
+        assert!(msg.starts_with("📄 想法\n📁 notes/想法.md\n"), "{msg:?}");
+    }
+
+    #[test]
+    fn note_message_long_body_is_split_not_truncated() {
+        let body = "x".repeat(4000);
+        let msg = note_message("长笔记", "long.md", &body);
+        let parts = split_telegram(&msg);
+        assert_eq!(parts.len(), 2, "header + 4000 chars still fits in two messages");
+        assert!(parts[0].starts_with("📄 长笔记"), "{:?}", &parts[0][..20]);
+        assert_eq!(parts.concat().chars().filter(|c| *c == 'x').count(), 4000);
     }
 
     #[test]

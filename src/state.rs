@@ -477,6 +477,9 @@ pub struct Config {
     pub left_width: f32,
     pub right_width: f32,
     pub autosave: bool,
+    /// 新建笔记自动命名：开启后，首次保存仍叫「未命名…md」的笔记时，按首行 `# 标题`
+    /// 重命名为 slug + `.md`；关闭则保持旧行为（#49）。
+    pub auto_rename_untitled_notes: bool,
     /// Editor font size in points.
     pub editor_font_size: f32,
     /// Editor line height in points.
@@ -513,6 +516,7 @@ impl Default for Config {
             left_width: 260.0,
             right_width: 320.0,
             autosave: true,
+            auto_rename_untitled_notes: false,
             editor_font_size: 13.0,
             editor_line_height: 17.5,
             last_note: None,
@@ -1266,6 +1270,8 @@ pub struct SettingsEdits {
     pub update_url: TextEdit,
     pub git_template: TextEdit,
     pub git_debounce: TextEdit,
+    /// `search.max_hits` (body-search hit cap), clamped on apply.
+    pub search_max_hits: TextEdit,
 }
 
 impl SettingsEdits {
@@ -1291,6 +1297,7 @@ impl SettingsEdits {
             update_url: TextEdit::new(&cfg.update.url),
             git_template: TextEdit::new(&cfg.git.commit_template),
             git_debounce: TextEdit::new(&cfg.git.debounce_secs.to_string()),
+            search_max_hits: TextEdit::new(&cfg.search.max_hits.to_string()),
         }
     }
 }
@@ -1902,6 +1909,9 @@ pub struct AppState {
     pub update: UpdateState,
     pub toast: Option<String>,
     pub toast_until: Option<f64>,
+    /// #50: external link the pointer currently hovers in the Markdown preview
+    /// (`None` when it leaves or hovers an internal wikilink).
+    pub link_hover: Option<String>,
     pub rename_open: bool,
     pub rename_target: Option<String>,
     pub rename_edit: TextEdit,
@@ -1963,6 +1973,105 @@ pub struct AppState {
     /// 设置对话框内「恢复此分区默认」首次点击后置 `true`，由 `poll` 转为
     /// `settings_reset_until`（view 写不出帧时间 t，故拆两步）。
     pub settings_reset_arm: bool,
+}
+
+/// #49: 把笔记首行 `# 标题` 转成一个安全的文件名 slug：保留字母、数字、中日韩
+/// 字符和常见标点；空格/不安全字符折叠成 `-`；去掉首尾 `-`；空结果回落「未命名」。
+pub fn auto_title_slug(title: &str) -> String {
+    let mut out: Vec<char> = Vec::new();
+    let mut prev_dash = false;
+    for c in title.chars() {
+        let keep = c.is_alphanumeric()
+            || matches!(c, '-' | '_' | '。' | '，' | '、' | ' ' | '.');
+        if keep {
+            if c == ' ' || c == '.' {
+                if !prev_dash {
+                    out.push('-');
+                    prev_dash = true;
+                }
+            } else {
+                out.push(c);
+                prev_dash = false;
+            }
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug: String = out.into_iter().collect();
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() { "未命名".to_string() } else { slug.to_string() }
+}
+
+/// 提取 draft 的标题：扫描行，跳过空行和其他级别的标题，取第一个 `# 标题`
+/// （一级标题）；遇到正文行就停止，所以正文里的 `#` 不会被当成标题。
+fn first_hash_heading(draft: &str) -> Option<String> {
+    for line in draft.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            let rest = rest.trim();
+            return if rest.is_empty() { None } else { Some(rest.to_string()) };
+        }
+        if trimmed.starts_with('#') {
+            // 其他级别的标题（## / ### …）不是笔记标题，继续找。
+            continue;
+        }
+        // 第一段正文：标题只能出现在正文之前。
+        return None;
+    }
+    None
+}
+
+impl AppState {
+/// #49: 当前活跃标签仍是自动命名的「未命名…md」，且草稿首行是 `# 标题`，则把它重命名为
+/// `<slug>.md`（不覆盖同名，失败保持原名并 toast）。返回新 rel；未改名返回 None。
+/// 不破坏 tab 路径/内容之外的任何状态：只有 `note_path` / `title` 跟着改。
+pub fn auto_rename_untitled_tab(&mut self) -> Option<String> {
+    if !self.config.auto_rename_untitled_notes {
+        return None;
+    }
+    let Some(idx) = self.active_tab else { return None };
+    let tab = self.tabs.get(idx)?;
+    let rel = tab.note_path.clone();
+    // 只处理「未命名…md」：首次保存后不再二次重命名，也不碰用户自己命名的笔记。
+    if !rel.trim_end_matches(".md").starts_with("未命名") {
+        return None;
+    }
+    let heading = first_hash_heading(&tab.draft)?;
+    let slug = auto_title_slug(&heading);
+    let new_rel = format!("{slug}.md");
+    if new_rel == rel {
+        // 标题就是「未命名」：没有可改的名字，也别每次保存都报冲突。
+        return None;
+    }
+    let root = self.vault.as_ref().map(|v| v.root.clone())?;
+    if root.join(&new_rel).exists() {
+        // 不覆盖同名：失败保持原名并 toast。
+        self.set_toast(format!("自动命名失败：已存在 {new_rel}"));
+        return None;
+    }
+    match vault::rename_note(&root, &rel, &new_rel) {
+        Ok(new_rel) => {
+            let tab = self.tabs.get_mut(idx)?;
+            tab.note_path = new_rel.clone();
+            tab.title = Path::new(&new_rel)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&new_rel)
+                .to_string();
+            self.refresh_vault();
+            self.set_toast(format!("已自动命名为 {new_rel}"));
+            Some(new_rel)
+        }
+        Err(e) => {
+            self.set_toast(format!("自动命名失败：{e}"));
+            None
+        }
+    }
+}
 }
 
 /// #78: truncate a tab title to at most `max_chars` visible characters, keeping whole
@@ -2054,6 +2163,7 @@ impl AppState {
             update: UpdateState::default(),
             toast: None,
             toast_until: None,
+            link_hover: None,
             rename_open: false,
             rename_target: None,
             rename_edit: TextEdit::new(""),
@@ -2594,6 +2704,8 @@ impl AppState {
                     self.last_edit_time = None;
                 }
                 self.after_save(&note_name, &rel);
+                // #49: a first save of an auto-named note takes the title from its heading.
+                self.auto_rename_untitled_tab();
                 true
             }
             Err(e) => {
@@ -2652,6 +2764,19 @@ impl AppState {
         };
         tx.copy(sha.clone());
         self.set_toast(format!("已复制 commit {sha}"));
+    }
+
+    /// #59: copy the full SHA of history row `i` (per-row copy button in the dialog).
+    pub fn copy_history_sha(&mut self, i: usize, tx: &mut rune::Tx) {
+        let Some(cm) = self.git.history.get(i).cloned() else { return };
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        match crate::git::full_sha(&root, &cm.sha) {
+            Some(full) => {
+                tx.copy(full.clone());
+                self.set_toast(format!("已复制 commit {}", crate::ai::truncate_chars(&full, 12)));
+            }
+            None => self.set_toast(format!("无法解析完整 commit {}", cm.sha)),
+        }
     }
 
     /// Save every dirty tab (used on window close).
@@ -2890,6 +3015,22 @@ impl AppState {
                 self.set_toast(format!("已新建笔记 {rel}"));
             }
         }
+    }
+
+    /// #50: whether a preview link points outside the vault (internal wikilinks use the
+    /// `runenote://` scheme and get no hover target).
+    pub fn is_external_link(url: &str) -> bool {
+        let url = url.trim();
+        !url.is_empty() && !url.starts_with("runenote://")
+    }
+
+    /// #50: record the link the pointer hovers in the preview. Leaving the link, an empty
+    /// href or an internal wikilink clears it; the URL is only shown, never opened.
+    pub fn set_link_hover(&mut self, url: Option<&str>) {
+        self.link_hover = url
+            .map(str::trim)
+            .filter(|u| Self::is_external_link(u))
+            .map(str::to_string);
     }
 
     /// Handle a click on a link in the Markdown preview: internal wikilinks open in the
@@ -3597,6 +3738,9 @@ impl AppState {
                 self.config.autosave = def.autosave;
                 self.config.editor_font_size = def.editor_font_size;
                 self.config.editor_line_height = def.editor_line_height;
+                self.config.search = def.search;
+                self.edits.search_max_hits =
+                    TextEdit::new(&self.config.search.max_hits.to_string());
                 self.theme = self.config.theme;
             }
             SettingsSection::Ai => {
@@ -4261,12 +4405,20 @@ impl AppState {
     }
 
     pub fn send_current_note_to_telegram(&mut self) {
-        let body = self.active_body();
+        let Some((title, rel, body)) = self
+            .active_tab()
+            .map(|t| (t.title.clone(), t.note_path.clone(), t.draft.clone()))
+        else {
+            self.set_toast("当前没有笔记内容");
+            return;
+        };
         if body.trim().is_empty() {
             self.set_toast("当前没有笔记内容");
             return;
         }
-        self.send_telegram_text(body);
+        // #58: title / path / counts header; the body keeps the normal Telegram splitter.
+        let msg = crate::notify::note_message(&title, &rel, &body);
+        self.send_telegram_text(msg);
     }
 
     pub fn notify_event(&mut self, event: crate::notify::NotifyEvent, text: String) {
@@ -5292,6 +5444,104 @@ mod ui_robust_tests {
         assert_eq!(fresh.status, McpStatus::Untested);
         assert_eq!(fresh.last_ms, None);
         let _ = fs::remove_dir_all(&root);
+    }
+    // --- #49 新建笔记自动命名 -------------------------------------------------
+
+    #[test]
+    fn auto_title_slug_turns_heading_into_safe_name() {
+        assert_eq!(auto_title_slug("会议纪要"), "会议纪要");
+        assert_eq!(auto_title_slug("My Note 1.0"), "My-Note-1-0");
+        assert_eq!(auto_title_slug("  A/B:C  "), "A-B-C");
+        assert_eq!(auto_title_slug("   "), "未命名");
+        assert_eq!(auto_title_slug(".."), "未命名");
+        assert_eq!(auto_title_slug("a  b"), "a-b");
+    }
+
+    #[test]
+    fn first_hash_heading_extracts_only_first_line() {
+        assert_eq!(first_hash_heading("# 标题\n\n正文"), Some("标题".to_string()));
+        assert_eq!(first_hash_heading("# 标题 尾  \n第二行"), Some("标题 尾".to_string()));
+        assert_eq!(first_hash_heading("### 不一级\n# 对的"), Some("对的".to_string()));
+        assert_eq!(first_hash_heading("纯正文\n# 不算"), None);
+        assert_eq!(first_hash_heading("#   "), None);
+    }
+
+    #[test]
+    fn auto_rename_untitled_tab_renames_on_first_save_heading() {
+        let root = std::env::temp_dir().join(format!("runenote-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let app = root.join("app");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        let mut s = AppState::setup(app, Some(vault));
+        s.config.auto_rename_untitled_notes = true;
+        let rel = s.new_note().expect("note created");
+        assert_eq!(rel, "未命名.md");
+        let idx = s.active_tab.expect("new note is active");
+        // 编辑首行并保存（同步编辑器文本，保存前会 flush）：应重命名为 会议纪要.md。
+        s.tabs[idx].draft = "# 会议纪要\n\n内容\n".into();
+        s.editor.text = s.tabs[idx].draft.clone();
+        s.tabs[idx].dirty = true;
+        s.save_tab_if_dirty(idx);
+        assert!(
+            s.tabs[idx].note_path == "会议纪要.md" || s.tabs[idx].note_path == "会议纪要-2.md",
+            "note_path={:?}",
+            s.tabs[idx].note_path
+        );
+        assert_eq!(
+            s.tabs[idx].title,
+            Path::new(&s.tabs[idx].note_path).file_stem().unwrap().to_str().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_rename_untitled_tab_keeps_original_when_disabled() {
+        let root = std::env::temp_dir().join(format!("runenote-rename2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let app = root.join("app");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        let mut s = AppState::setup(app, Some(vault));
+        // 默认关：保存后仍叫 未命名.md
+        let rel = s.new_note().expect("note created");
+        let idx = s.active_tab.expect("new note is active");
+        s.tabs[idx].draft = "# 标题\n\n内容\n".into();
+        s.editor.text = s.tabs[idx].draft.clone();
+        s.tabs[idx].dirty = true;
+        s.save_tab_if_dirty(idx);
+        assert_eq!(s.tabs[idx].note_path, rel);
+        assert_eq!(s.tabs[idx].title, "未命名");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_rename_untitled_tab_does_not_overwrite_existing() {
+        let root = std::env::temp_dir().join(format!("runenote-rename3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let app = root.join("app");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        // 预先建一个 会议纪要.md，自动命名应失败保持原名并 toast。
+        std::fs::write(vault.join("会议纪要.md"), "# 既有\n").unwrap();
+        let mut s = AppState::setup(app, Some(vault));
+        s.config.auto_rename_untitled_notes = true;
+        let rel = s.new_note().expect("note created");
+        let idx = s.active_tab.expect("new note is active");
+        s.tabs[idx].draft = "# 会议纪要\n\n内容\n".into();
+        s.editor.text = s.tabs[idx].draft.clone();
+        s.tabs[idx].dirty = true;
+        s.save_tab_if_dirty(idx);
+        assert_eq!(s.tabs[idx].note_path, rel, "冲突时保持原名");
+        assert!(
+            s.toast.as_deref().unwrap_or_default().contains("自动命名失败"),
+            "应 toast 失败原因：{:?}",
+            s.toast
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // #31 a finished test is written back; a corrupt cache is ignored and later rebuilt; deleted
