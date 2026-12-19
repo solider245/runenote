@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.4 — 2026-12-20
+
+基线：`cargo test` **609 passed / 3 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（15 场景 + 插件 CLI 冒烟 + secret scan，336 秒）。
+
+### 真实使用 / 规模 / 插件实战
+
+- **大 vault 基准**：`scripts/bench-vault.py` + `docs/BENCH-v0.3.4.md`（8,000 篇 / 86.8MB 合成 vault 实测）：headless home 首帧 7.6–9.4s、search 首帧 9.6–12.7s / 峰值 RSS 361MB（搜索 body 克隆偏重）、`check-note --all` 6.36s；本地 Hub 500 篇首推 29.7–38.1s（`state.json` 每篇重写呈超线性）、no-op 2.1s；8000 篇 Hub 同步按成本外推 8–10min 已诚实标 skipped。这些是下一轮优化候选，本批不改核心。
+- **AI-first 协议接入 AI 面板**：按当前笔记 frontmatter `kind` 自动追加对应 AI 指令（report/ledger/checklist 等，未知/note 不加）；AI 面板新增「检查笔记」（调用 `check::check_text` 规则生成检查/补全 prompt）与「导出对话」（写普通 Markdown `AI对话/<stem>.md`，同名加时间后缀不覆盖，可同步/可带走）。
+- **插件安装 + 真实发布**：新增 `runenote plugins add <dir> [--dry-run] [--enable] [--force] [--json]`（校验 plugin.json、安全复制、拒绝符号链接/覆盖，--force 原子替换、保留 plugin-data）；`edgeever-publish` 升级 0.2.0（参数校验、--dry-run/--version、tags 修正、错误 JSON）并真实发布验证：`runenote plugins add` + `publish` 成功写入 EdgeEver `05-模型与网关`（memo `memo_74d5b521452746ada6051a5c49085e29`），重复发布按标题幂等跳过。
+- **R2/S3 图片镜像脚本**：`scripts/deploy/assets-mirror.py`（Python 标准库、自写 SigV4、`push/pull`、dry-run、白名单/8MiB/路径安全、size/sha 跳过、pull 冲突不静默覆盖；manifest 只在 app_dir/plugin-data）+ 34 个本地 mock 单测；`docs/ASSETS-REMOTE.md` 用法/回滚/限制。不修改 Markdown，不真实写 R2。
+- **备份/恢复自动化**：`scripts/deploy/hub-offsite.sh`（从 fnos-02 取最新备份 → R2 `notes-backup/runenote-hub/` → 回读 sha 校验；`install-timer` 每日 03:40）已 --apply 验证并安装 timer；`scripts/deploy/hub-restore-drill.sh` 在 NAS 经 ssh 恢复最新备份、65 个文件 sha256 与线上逐一一致、临时端口 `/health` 与线上一致（notes15/seq24/0.3.3）。
+
 ## v0.3.3 — 2026-12-20
 
 图片粘贴修复版（真实剪贴板验证发现）：同一张剪贴板图片可能被平台重复投递两次，导致生成两个 `assets/pasted-*.png` 并把两个 Markdown 链接嵌套写坏。

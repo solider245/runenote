@@ -891,6 +891,47 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // L2: the AI panel offers 检查笔记 / 导出对话 and both drive AppState for real.
+    #[test]
+    fn ai_panel_check_note_and_export_actions_work() {
+        let (root, mut rt) = runtime("ai-first-actions");
+        rt.update(|s, _| s.right_tab = crate::state::RightTab::Ai);
+        rt.frame(0.0);
+        assert!(rt.find("ai-check-note").is_some(), "检查笔记 action is rendered");
+        assert!(rt.find("ai-export-chat").is_some(), "导出对话 action is rendered");
+
+        // Empty conversation: export only toasts and writes nothing.
+        rt.click("ai-export-chat");
+        rt.frame(0.0);
+        assert_eq!(rt.state.toast.as_deref(), Some("当前对话为空，无法导出"));
+
+        // A report note makes 检查笔记 send the kind + hints prompt (no API key keeps
+        // the existing error path instead of hitting the network).
+        rt.update(|s, _| {
+            s.tabs[0].frontmatter = "---\nkind: report\n---\n".into();
+            s.tabs[0].draft = "# A\n".into();
+            s.load_editor_for_active();
+        });
+        rt.frame(0.0);
+        rt.click("ai-check-note");
+        rt.frame(0.0);
+        let prompt = rt.state.ai.messages[0].content.clone();
+        assert!(prompt.contains("kind: report"), "{prompt}");
+        assert!(prompt.contains("一句话结论"), "{prompt}");
+        assert!(rt.state.ai.messages.iter().any(|m| m.error), "missing AI config stays an error bubble");
+
+        // With a conversation present, export writes the plain Markdown note.
+        rt.click("ai-export-chat");
+        rt.frame(0.0);
+        let exported = root.join("vault/AI对话/a.md");
+        assert!(exported.exists(), "export wrote {}", exported.display());
+        let content = fs::read_to_string(&exported).unwrap();
+        assert!(content.starts_with("# AI 对话 · a\n\n"), "{content}");
+        assert!(content.contains("## User"), "{content}");
+        assert!(content.contains("kind: report"), "{content}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // #77: empty vault 首屏显示「新建第一篇笔记」CTA，点它能新建笔记。
     #[test]
     fn empty_vault_shows_new_first_note_cta() {

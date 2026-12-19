@@ -28,48 +28,30 @@ RuneNote `publish` 类型参考插件。读取 stdin 上的笔记 JSON，通过 
 1. 环境变量 `EDGEEVER_TOKEN`
 2. 文件 `~/.config/alma/secrets/edgeever.env`（宽松解析 `KEY=VALUE` / `export KEY=VALUE` 行，值可用引号包裹）
 
-插件只读取 token，**不打印、不写入日志**。dry-run 模式完全不需要 token。
+插件只读取 token，**不打印、不写入日志**。dry-run 模式完全不需要 token，也不联网。
 
-## 用法示例
+## 安装
 
-### dry-run（不联网、不写入，可在任意机器上跑）
+### 推荐：`runenote plugins add`
 
-```bash
-printf '%s' '{"action":"publish","note":{"path":"reports/competitor.md","title":"竞品分析","content":"# 竞品分析\n","frontmatter":{"kind":"report"}},"config":{"notebook":"03"},"dry_run":true}' | python3 main.py
-```
-
-预期输出：
-
-```json
-{"ok":true,"message":"dry-run: 将发布 竞品分析 到 notebook 03","detail":{"action":"publish","note":{"path":"reports/competitor.md","title":"竞品分析"},"notebook":"03","dry_run":true,"content_chars":13}}
-```
-
-### 真实发布
+插件目录在仓库里是 `examples/plugins/edgeever-publish/`。先看计划（不写入），再安装：
 
 ```bash
-export EDGEEVER_TOKEN=...   # 或者把 EDGEEVER_TOKEN=... 写入 ~/.config/alma/secrets/edgeever.env
-printf '%s' '{"action":"publish","note":{"path":"reports/change-ledger.md","title":"Q4 变更回滚","content":"# 变更回滚\n","frontmatter":{"kind":"ledger"}},"config":{"notebook":"03"}}' | python3 main.py
+# 只预览：校验 plugin.json、列出将复制的文件与目标目录
+runenote plugins add examples/plugins/edgeever-publish --dry-run
+
+# 安装到 app_dir/plugins/edgeever-publish/ 并启用
+runenote plugins add examples/plugins/edgeever-publish --enable
+
+# 升级/覆盖已有安装（plugin-data 里的配置不会被删除）
+runenote plugins add examples/plugins/edgeever-publish --force --enable
 ```
 
-预期输出：
+`plugins add` 会复用 `plugins validate` 的校验：源目录必须存在且含 `plugin.json`，id 必须是安全的单段目录名；
+目标已存在时默认拒绝（需 `--force`）；源目录中的符号链接会被拒绝，不会复制到 `app_dir` 之外。
+`--dry-run` 只做检查并打印计划，不写文件、不启用。
 
-```json
-{"ok":true,"message":"已写入 EdgeEver 03-变更与事故","url":"","detail":{"notebook":"nb_79fd363d3a1645bb80f7e1ede7692114","notebook_name":"03-变更与事故","title":"Q4 变更回滚","skipped":false,"result":{}}}
-```
-
-若同标题笔记已存在：
-
-```json
-{"ok":true,"message":"已存在同标题笔记，未重复写入：Q4 变更回滚","url":"","detail":{"notebook":"...","notebook_name":"03-变更与事故","title":"Q4 变更回滚","skipped":true}}
-```
-
-出错示例：
-
-```json
-{"ok":false,"error":"缺少 EdgeEver token：请设置环境变量 EDGEEVER_TOKEN，或写入 ~/.config/alma/secrets/edgeever.env"}
-```
-
-## 安装：复制到 app_dir/plugins
+### 手动复制（等价做法）
 
 把本目录（`plugin.json`、`main.py`、`README.md`）完整复制到应用数据目录的插件目录，目录名即插件 id：
 
@@ -79,14 +61,67 @@ printf '%s' '{"action":"publish","note":{"path":"reports/change-ledger.md","titl
 
 若设置了 `RUNENOTE_APP_DIR`，则用 `$RUNENOTE_APP_DIR/plugins/edgeever-publish/`。
 
-复制后：
+安装后验证：
 
 ```bash
 runenote plugins validate edgeever-publish
 runenote plugins test edgeever-publish --dry-run   # 用 fixture 走干跑，不联网
 ```
 
-用户确认 `vault.read` / `net` 权限后，在设置 → 插件 中启用即可；再用 `runenote publish edgeever-publish <note-path>` 发布笔记。
+`vault.read` / `net` 权限需用户确认；`plugins add --enable` 或设置 → 插件 中启用。
+
+## 发布笔记
+
+### dry-run（不联网、不写入、不需要 token）
+
+先确认标题、目标 notebook 与内容长度：
+
+```bash
+runenote publish edgeever-publish reports/competitor.md --dry-run
+runenote publish edgeever-publish reports/competitor.md --dry-run --json   # 完整 detail
+```
+
+预期输出（`--json` 时）：
+
+```json
+{"ok":true,"message":"dry-run: 将发布 竞品分析 到 notebook 03","detail":{"action":"publish","note":{"path":"reports/competitor.md","title":"竞品分析"},"notebook":"03","dry_run":true,"content_chars":13}}
+```
+
+### 真实发布
+
+确认 token 已就位（只设置变量或写文件，不要把 token 贴进命令历史/笔记）：
+
+```bash
+export EDGEEVER_TOKEN=...   # 或者把 EDGEEVER_TOKEN=... 写入 ~/.config/alma/secrets/edgeever.env
+runenote publish edgeever-publish reports/change-ledger.md
+```
+
+预期输出：
+
+```json
+{"ok":true,"message":"已写入 EdgeEver 03-变更与事故","url":"","detail":{"notebook":"nb_...","notebook_name":"03-变更与事故","title":"Q4 变更回滚","skipped":false,"result":{}}}
+```
+
+若同标题笔记已存在：
+
+```json
+{"ok":true,"message":"已存在同标题笔记，未重复写入：Q4 变更回滚","url":"","detail":{"notebook":"...","notebook_name":"03-变更与事故","title":"Q4 变更回滚","skipped":true}}
+```
+
+出错时 stdout 仍是单行 JSON，进程退出码非 0：
+
+```json
+{"ok":false,"error":"缺少 EdgeEver token：请设置环境变量 EDGEEVER_TOKEN，或写入 ~/.config/alma/secrets/edgeever.env"}
+```
+
+### 直接调试插件（不经过 RuneNote）
+
+```bash
+cd examples/plugins/edgeever-publish
+python3 main.py --help
+printf '%s' '{"note":{"path":"reports/x.md","title":"竞品分析","content":"# 竞品分析\n","frontmatter":{"tags":"[competitor, ai]"}},"config":{"notebook":"03"},"dry_run":true}' | python3 main.py
+printf '%s' '{"note":{"title":"标题","content":"# 内容\n"},"dry_run":true}' | python3 main.py --dry-run   # --dry-run 强制干跑
+```
 
 ## 如何停用
 

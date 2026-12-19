@@ -164,14 +164,23 @@ core 调用插件时：
 ### 3.4 发现、安装、验证
 
 - 扫描 `app_dir/plugins/*/plugin.json`（启动 + 窗口回前台自动重扫，配合外部改动重载）。
-- 手动安装 = 把插件目录复制进 `app_dir/plugins/<id>/`；后续可选 `runenote plugins add <git-url|dir>`。
+- 安装 = 把插件目录复制进 `app_dir/plugins/<id>/`；CLI 用 `runenote plugins add <dir>`（也仍可手动复制）。
 - CLI（全部支持 `--json`）：
   - `runenote plugins list [--json]`
   - `runenote plugins validate <dir|id>`
+  - `runenote plugins add <dir> [--dry-run] [--enable] [--force]`（校验源目录 `plugin.json`，按 manifest `id` 复制到 `app_dir/plugins/<id>/`，源目录名不必与 id 相同；跳过 `.git`/`plugin-data`/缓存；默认拒绝覆盖，`--force` 才替换；`--dry-run` 只打印计划不写入；`--enable` 复制成功后写 `plugins.json` 启用。源目录符号链接会被拒绝，目标永远在 `app_dir/plugins/` 内）
   - `runenote plugins test <id> [--dry-run]`（用 fixture 输入跑协议、校验输出）
   - `runenote plugins enable|disable <id>`
   - `runenote publish <id> <note-path> [--dry-run]`
   - `runenote template list|new <name> [--vault ...]`
+
+安装示例（参考插件）：
+
+```bash
+runenote plugins add examples/plugins/edgeever-publish --dry-run   # 先看计划
+runenote plugins add examples/plugins/edgeever-publish --enable    # 安装并启用
+runenote publish edgeever-publish reports/x.md --dry-run            # 发布前干跑
+```
 - 设置页新增 **插件** 分区：列出插件、启停、权限、config 表单、最近一次错误（复用设置页样式）。
 
 ---

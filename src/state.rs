@@ -592,6 +592,9 @@ pub const AI_CHAT_MAX_MESSAGES: usize = 200;
 /// so this cannot collide with a real note and the chat is not lost when all tabs close.
 pub const AI_CHAT_UNBOUND_KEY: &str = "";
 
+/// Vault folder 「导出对话到笔记」 writes plain Markdown into (synced like any note).
+pub const AI_CHAT_EXPORT_DIR: &str = "AI对话";
+
 /// Reveal `target` in the OS file manager (`open` / `explorer` / `xdg-open`). The spawn is
 /// fire-and-forget; only a failure to launch the launcher itself is reported.
 pub fn open_in_file_manager(target: &Path) -> Result<(), String> {
@@ -747,6 +750,28 @@ pub fn save_ai_chats(dir: &Path, chats: &BTreeMap<String, Vec<AiMessage>>) -> Re
         .collect();
     let text = serde_json::to_string_pretty(&cleaned).map_err(|e| e.to_string())?;
     write_private_file(&ai_chats_path(dir), text.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// First free name for an exported conversation: `AI对话/<stem>.md`, else
+/// `AI对话/<stem>-<YYYYMMDD-HHMMSS>.md`, then a `-2`, `-3`, … counter. Only checked
+/// against the vault root; the caller still writes through [`vault::write_note`].
+fn unique_ai_export_rel(root: &Path, stem: &str) -> String {
+    let base = format!("{AI_CHAT_EXPORT_DIR}/{stem}.md");
+    if !root.join(&base).exists() {
+        return base;
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let stamped = format!("{AI_CHAT_EXPORT_DIR}/{stem}-{stamp}.md");
+    if !root.join(&stamped).exists() {
+        return stamped;
+    }
+    for n in 2..1000 {
+        let rel = format!("{AI_CHAT_EXPORT_DIR}/{stem}-{stamp}-{n}.md");
+        if !root.join(&rel).exists() {
+            return rel;
+        }
+    }
+    format!("{AI_CHAT_EXPORT_DIR}/{stem}-{}-{stamp}.md", std::process::id())
 }
 
 #[cfg(test)]
@@ -3107,6 +3132,20 @@ impl AppState {
         }
     }
 
+    /// Frontmatter `kind` of the active note (`note` when none / unknown), used to adapt the
+    /// AI system prompt to the note's protocol kind.
+    pub fn active_kind(&self) -> String {
+        self.active_tab()
+            .map(|t| crate::templates::parse_kind(&t.full_text()))
+            .unwrap_or_else(|| crate::templates::NOTE_KIND.to_string())
+    }
+
+    /// System prompt for the next AI request: skills + optional note + the active note's
+    /// kind guidance (empty for plain notes).
+    pub fn ai_system_prompt(&self, note: Option<&str>) -> String {
+        crate::ai::build_system_prompt_for_kind(&self.skills, note, &self.active_kind())
+    }
+
     /// Modification time of a note as recorded by the last vault scan (0 when unknown).
     /// Part of the preview cache key, so external edits invalidate a rendered preview.
     pub fn note_mtime(&self, rel: &str) -> u128 {
@@ -3531,6 +3570,44 @@ impl AppState {
         }
         self.clipboard_copy = Some(markdown);
         self.set_toast("已复制当前对话 Markdown");
+    }
+
+    /// Export the active note's AI conversation as a plain Markdown note under
+    /// `<vault>/AI对话/<note stem>.md`. An existing file is never overwritten: a timestamp
+    /// (and a counter) is appended instead. Returns the written vault-relative path.
+    /// Missing vault/note, an empty conversation and write errors only toast.
+    pub fn export_ai_conversation_to_note(&mut self) -> Option<String> {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            self.set_toast("没有打开的 vault，无法导出对话");
+            return None;
+        };
+        let Some(tab) = self.active_tab() else {
+            self.set_toast("没有打开的笔记，无法导出对话");
+            return None;
+        };
+        let title = tab.title.clone();
+        let stem = vault::sanitize_file_name(
+            Path::new(&tab.note_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("对话"),
+        );
+        let Some(content) = crate::ai::conversation_note(&title, &self.ai.messages) else {
+            self.set_toast("当前对话为空，无法导出");
+            return None;
+        };
+        let rel = unique_ai_export_rel(&root, &stem);
+        match vault::write_note(&root, &rel, &content) {
+            Ok(_) => {
+                self.refresh_vault();
+                self.set_toast(format!("已导出对话到 {rel}"));
+                Some(rel)
+            }
+            Err(e) => {
+                self.set_toast(format!("导出对话失败: {e}"));
+                None
+            }
+        }
     }
 
     /// Append assistant message `index` to the active tab as a Markdown section
@@ -5004,6 +5081,16 @@ impl AppState {
     }
 
     pub fn send_ai(&mut self, prompt: String) {
+        self.send_ai_inner(prompt, false);
+    }
+
+    /// Like [`Self::send_ai`], but always attaches the active note. Used by
+    /// 「检查当前笔记」, which must see the note even when 附加当前笔记 is off.
+    pub fn send_ai_with_note(&mut self, prompt: String) {
+        self.send_ai_inner(prompt, true);
+    }
+
+    fn send_ai_inner(&mut self, prompt: String, force_note: bool) {
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() || self.ai.streaming {
             return;
@@ -5012,14 +5099,14 @@ impl AppState {
         self.ai.reasoning_open.retain(|&i| i < self.ai.messages.len());
         self.ai.messages.push(AiMessage::user(prompt.clone()));
         self.ai.last_prompt = Some(prompt.clone());
-        let note = if self.ai.include_note { Some(self.active_body()) } else { None };
+        let note = if force_note || self.ai.include_note { Some(self.active_body()) } else { None };
         if note.as_deref().is_some_and(crate::ai::note_truncated) {
             self.set_toast(format!(
                 "当前笔记超过 {} 字符，已截断后附加",
                 crate::ai::NOTE_CHAR_LIMIT
             ));
         }
-        let system = crate::ai::build_system_prompt(&self.skills, note.as_deref());
+        let system = self.ai_system_prompt(note.as_deref());
         let history: Vec<AiMessage> = self.ai.messages[..self.ai.messages.len() - 1].to_vec();
         let body = crate::ai::build_request(
             &self.config.ai.model,
@@ -5050,6 +5137,37 @@ impl AppState {
         self.ai.usage = None;
         self.ai.duration_ms = None;
         self.flush_ai_chat();
+    }
+
+    /// AI panel 「检查当前笔记」: run the `check-note` rules on the active note and send
+    /// their kind + hints to the AI as a check/complete prompt. The note is always
+    /// attached so the AI can actually fill the gaps; a missing note only toasts and a
+    /// missing AI config goes through the normal error path in [`Self::send_ai`].
+    pub fn send_ai_check_note(&mut self) {
+        let Some(idx) = self.active_tab else {
+            self.set_toast("没有打开的笔记");
+            return;
+        };
+        let (rel, content) = {
+            let tab = &self.tabs[idx];
+            // While editing, the live buffer is a frame ahead of the tab draft.
+            let editing =
+                Some(tab.id) == self.editor_tab && tab.mode == EditorMode::Edit;
+            let content = if editing {
+                format!("{}{}", tab.frontmatter, self.editor.text)
+            } else {
+                tab.full_text()
+            };
+            (tab.note_path.clone(), content)
+        };
+        let checked = crate::check::check_text(&rel, &content);
+        let hints: Vec<String> = checked
+            .hints
+            .iter()
+            .map(|hint| format!("{} [{}]", hint.message, hint.rule))
+            .collect();
+        let prompt = crate::ai::check_note_prompt(&checked.kind, &hints);
+        self.send_ai_with_note(prompt);
     }
 
     pub fn stop_ai(&mut self) {
@@ -6883,6 +7001,102 @@ mod ui_robust_tests {
         assert!(s.toast.as_deref().unwrap_or("").contains("只能追加"));
         assert!(!s.append_ai_message_to_note(99));
         assert_eq!(s.tabs[0].draft, "# A\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L2 kind：当前笔记的 frontmatter kind 进入 AI system prompt，普通笔记不追加。
+    #[test]
+    fn ai_system_prompt_follows_active_note_kind() {
+        let (root, mut s) = state_with_vault("ai-kind");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("r.md"), "---\nkind: report\n---\n# R\n").unwrap();
+        fs::write(vault_dir.join("p.md"), "# P\n").unwrap();
+        s.refresh_vault();
+        s.open_note("r.md");
+        assert_eq!(s.active_kind(), "report");
+        let report = s.ai_system_prompt(Some("# R"));
+        assert!(report.contains("# Note Kind: report"), "{report}");
+        assert!(report.contains("证据"), "{report}");
+
+        s.open_note("p.md");
+        assert_eq!(s.active_kind(), "note");
+        let plain = s.ai_system_prompt(Some("# P"));
+        assert!(!plain.contains("# Note Kind"), "{plain}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L2 检查：无笔记只 toast；有笔记时把 check-note 的 kind + hints 发成 AI 请求
+    // （无 API Key 时走现有错误气泡，不触网）。
+    #[test]
+    fn send_ai_check_note_uses_kind_and_hints() {
+        let (root, mut s) = state_with_vault("ai-check");
+        s.send_ai_check_note();
+        assert_eq!(s.toast.as_deref(), Some("没有打开的笔记"));
+        assert!(s.ai.messages.is_empty());
+
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("r.md"), "---\nkind: report\n---\n# R\n").unwrap();
+        s.refresh_vault();
+        s.open_note("r.md");
+        s.send_ai_check_note();
+        let sent = &s.ai.messages[0];
+        assert_eq!(sent.role, "user");
+        assert!(sent.content.contains("kind: report"), "{}", sent.content);
+        assert!(sent.content.contains("一句话结论"), "{}", sent.content);
+        assert!(sent.content.contains("report.evidence"), "{}", sent.content);
+        assert!(
+            s.ai.messages.iter().any(|m| m.error && m.content.contains("API Key")),
+            "empty AI config keeps the existing error path: {:?}",
+            s.ai.messages
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L2 导出：对话写成普通 Markdown 笔记；同名文件绝不覆盖（加时间后缀）。
+    #[test]
+    fn export_ai_conversation_writes_markdown_without_overwriting() {
+        let (root, mut s) = state_with_vault("ai-export");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("周报.md"), "---\nkind: report\n---\n# 周报\n").unwrap();
+        s.refresh_vault();
+        s.open_note("周报.md");
+        s.ai.messages = vec![
+            AiMessage::user("问题"),
+            AiMessage::assistant("回答").with_reasoning("推理原文"),
+        ];
+        let rel = s.export_ai_conversation_to_note().unwrap();
+        assert_eq!(rel, "AI对话/周报.md");
+        let content = fs::read_to_string(vault_dir.join(&rel)).unwrap();
+        assert!(content.starts_with("# AI 对话 · 周报\n\n"), "{content}");
+        assert!(content.contains("## User\n\n问题"), "{content}");
+        assert!(content.contains("## Assistant\n\n回答"), "{content}");
+        assert!(!content.contains("推理原文"), "{content}");
+        assert!(s.toast.as_deref().unwrap_or("").contains("已导出"));
+
+        // Second export gets a fresh timestamped name; the first file is untouched.
+        let rel2 = s.export_ai_conversation_to_note().unwrap();
+        assert_ne!(rel, rel2);
+        assert!(rel2.starts_with("AI对话/周报-"), "{rel2}");
+        assert_eq!(fs::read_to_string(vault_dir.join(&rel)).unwrap(), content);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L2 导出边界：没有笔记或对话为空只 toast，不写文件、不崩溃。
+    #[test]
+    fn export_ai_conversation_without_note_or_chat_is_safe() {
+        let (root, mut s) = state_with_vault("ai-export-edge");
+        s.ai.messages = vec![AiMessage::user("没有笔记")];
+        assert_eq!(s.export_ai_conversation_to_note(), None);
+        assert_eq!(s.toast.as_deref(), Some("没有打开的笔记，无法导出对话"));
+
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.ai.messages.clear();
+        assert_eq!(s.export_ai_conversation_to_note(), None);
+        assert_eq!(s.toast.as_deref(), Some("当前对话为空，无法导出"));
+        assert!(!vault_dir.join(AI_CHAT_EXPORT_DIR).exists(), "nothing was written");
         let _ = fs::remove_dir_all(&root);
     }
 

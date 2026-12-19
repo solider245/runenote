@@ -169,6 +169,63 @@ pub fn build_system_prompt(skills: &[Skill], current_note: Option<&str>) -> Stri
     s
 }
 
+/// Short protocol instruction for a note's frontmatter `kind` (see
+/// [`crate::templates::parse_kind`]). `note` and unknown kinds deliberately add nothing.
+pub fn kind_guidance(kind: &str) -> Option<&'static str> {
+    match kind {
+        "report" => Some("这是 report（报告）：结论先行，并给出可复核的证据；缺少结论或证据时主动补全。"),
+        "ledger" => Some("这是 ledger（变更台账）：写清机器、改了什么、影响与回滚方式。"),
+        "daily" => Some("这是 daily（日笔记）：按结论、动了什么、验证了什么、没做什么、遗留入口组织。"),
+        "decision" => Some("这是 decision（决策记录）：交代背景、选项、取舍、决定与复盘条件。"),
+        "checklist" => Some("这是 checklist（清单）：逐项核对，并提醒仍未勾选的条目。"),
+        "handoff" => Some("这是 handoff（交接单）：覆盖目标、边界、验收、红线与文件所有权。"),
+        "runbook" => Some("这是 runbook（操作手册）：步骤可执行，命令精确，并写明期望输出。"),
+        "lesson" => Some("这是 lesson（教训）：按现象、根因、修法、下次避坑总结。"),
+        "glossary" => Some("这是 glossary（术语表）：术语与定义成对，并注明口径来源。"),
+        _ => None,
+    }
+}
+
+/// [`kind_guidance`] as a system-prompt suffix; empty for `note` and unknown kinds so the
+/// prompt is byte-identical to [`build_system_prompt`] in that case.
+pub fn kind_system_suffix(kind: &str) -> String {
+    match kind_guidance(kind) {
+        Some(guidance) => format!("\n\n# Note Kind: {kind}\n{guidance}"),
+        None => String::new(),
+    }
+}
+
+/// [`build_system_prompt`] plus the current note's kind guidance.
+pub fn build_system_prompt_for_kind(
+    skills: &[Skill],
+    current_note: Option<&str>,
+    kind: &str,
+) -> String {
+    let mut prompt = build_system_prompt(skills, current_note);
+    prompt.push_str(&kind_system_suffix(kind));
+    prompt
+}
+
+/// Prompt for the AI panel's 「检查当前笔记」 action: the note's kind plus the
+/// `check-note` findings (message + rule) to verify or complete.
+pub fn check_note_prompt(kind: &str, hints: &[String]) -> String {
+    let mut prompt = format!("请检查当前笔记（kind: {kind}）并按 AI-first 协议补全。");
+    if let Some(guidance) = kind_guidance(kind) {
+        prompt.push('\n');
+        prompt.push_str(guidance);
+    }
+    if hints.is_empty() {
+        prompt.push_str("\n协议检查没有发现缺失项：请通读全文，确认结构完整、内容准确，并给出具体改进建议。");
+    } else {
+        prompt.push_str("\n协议检查发现以下问题，请逐条确认并给出补全后的内容：");
+        for hint in hints {
+            prompt.push_str("\n- ");
+            prompt.push_str(hint);
+        }
+    }
+    prompt
+}
+
 /// `(messages, characters)` the next request would replay after [`trim_history`] — the
 /// history budget shown next to the AI input.
 pub fn history_budget(history: &[AiMessage]) -> (usize, usize) {
@@ -350,6 +407,22 @@ pub fn conversation_markdown(messages: &[AiMessage]) -> String {
         blocks.push(format!("## {role}\n\n{body}"));
     }
     blocks.join("\n\n")
+}
+
+/// Plain Markdown note for an exported conversation: a title heading plus the role-headed
+/// messages from [`conversation_markdown`]. `None` for an empty conversation.
+pub fn conversation_note(title: &str, messages: &[AiMessage]) -> Option<String> {
+    let markdown = conversation_markdown(messages);
+    if markdown.trim().is_empty() {
+        return None;
+    }
+    let title = title.trim();
+    let heading = if title.is_empty() {
+        "# AI 对话".to_string()
+    } else {
+        format!("# AI 对话 · {title}")
+    };
+    Some(format!("{heading}\n\n{markdown}\n"))
 }
 
 /// Markdown block appended after `existing`: one blank line (when the note is not empty),
@@ -808,6 +881,70 @@ mod tests {
         assert!(!conversation_markdown(&msgs).contains("推理原文"));
         assert!(!conversation_markdown(&msgs).contains("只有推理"));
         assert_eq!(conversation_markdown(&[]), "");
+    }
+
+    // L2 导出：标题 + User/Assistant 小节，空对话不生成笔记。
+    #[test]
+    fn conversation_note_wraps_markdown_with_a_title() {
+        let msgs = vec![AiMessage::user("问"), AiMessage::assistant("答").with_reasoning("推理")];
+        let note = conversation_note("周报", &msgs).unwrap();
+        assert!(note.starts_with("# AI 对话 · 周报\n\n"), "{note}");
+        assert!(note.contains("## User\n\n问"), "{note}");
+        assert!(note.contains("## Assistant\n\n答"), "{note}");
+        assert!(note.ends_with('\n'), "{note}");
+        assert!(!note.contains("推理"), "reasoning is never exported");
+        assert_eq!(conversation_note("x", &[]), None);
+        assert_eq!(conversation_note("x", &[AiMessage::assistant("  ")]), None);
+        assert!(conversation_note("", &msgs).unwrap().starts_with("# AI 对话\n"));
+    }
+
+    // L2 kind 提示：协议里的 kind 各有简短指令，note/未知 kind 不追加。
+    #[test]
+    fn kind_guidance_covers_protocol_kinds_and_silences_note() {
+        let report = kind_guidance("report").unwrap();
+        assert!(report.contains("结论") && report.contains("证据"), "{report}");
+        let ledger = kind_guidance("ledger").unwrap();
+        assert!(ledger.contains("机器") && ledger.contains("回滚"), "{ledger}");
+        assert!(kind_guidance("checklist").unwrap().contains("未勾选"));
+        for kind in ["note", "frobnicate", ""] {
+            assert_eq!(kind_guidance(kind), None, "{kind:?}");
+            assert_eq!(kind_system_suffix(kind), "", "{kind:?}");
+        }
+        assert!(kind_system_suffix("report").contains("# Note Kind: report"));
+    }
+
+    // L2 注入：kind 指令追加在原有 system prompt 之后，不丢 skills / 当前笔记。
+    #[test]
+    fn system_prompt_appends_kind_guidance() {
+        let skills = vec![skill("Writer", "WRITE-SHORT", true)];
+        let base = build_system_prompt(&skills, Some("NOTE-BODY"));
+        let typed = build_system_prompt_for_kind(&skills, Some("NOTE-BODY"), "ledger");
+        assert!(typed.starts_with(&base), "existing prompt is kept intact");
+        assert!(typed.contains("WRITE-SHORT"));
+        assert!(typed.contains("NOTE-BODY"));
+        assert!(typed.contains("# Note Kind: ledger"));
+        assert!(typed.contains("回滚"));
+        assert_eq!(
+            build_system_prompt_for_kind(&skills, Some("NOTE-BODY"), "note"),
+            base,
+            "note kind adds nothing"
+        );
+    }
+
+    // L2 检查：提示词带上 kind 与每条 hint（含规则 id），无 hint 时给出通读建议。
+    #[test]
+    fn check_note_prompt_lists_kind_and_hints() {
+        let hints = vec![
+            "缺少「一句话结论」 [report.conclusion]".to_string(),
+            "缺少「证据」（小节或 frontmatter evidence） [report.evidence]".to_string(),
+        ];
+        let prompt = check_note_prompt("report", &hints);
+        assert!(prompt.contains("kind: report"), "{prompt}");
+        assert!(prompt.contains("一句话结论"), "{prompt}");
+        assert!(prompt.contains("report.evidence"), "{prompt}");
+        let clean = check_note_prompt("daily", &[]);
+        assert!(clean.contains("没有发现缺失项"), "{clean}");
+        assert!(clean.contains("daily"), "{clean}");
     }
 
     #[test]

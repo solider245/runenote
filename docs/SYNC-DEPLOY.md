@@ -32,6 +32,8 @@
 | 触发 | 每日 03:20（系统定时器/cron，由 NAS 侧自行调度） |
 | 保留 | 最近 14 份，超期自动清理 |
 | 脚本 | `scripts/deploy/hub-backup.sh`（`install-timer` 子命令安装每日定时器） |
+| 异地备份 | `scripts/deploy/hub-offsite.sh`：最新备份上传 R2 `notes-backup/runenote-hub/` 并 sha256 回读比对（第 9.1 节） |
+| 恢复演练 | `scripts/deploy/hub-restore-drill.sh`：最新备份恢复到临时目录、全文件 sha256 对比、临时端口 /health 验证（第 9.2 节） |
 
 ### 1.3 三端客户端位置
 
@@ -232,6 +234,80 @@ runenote sync --json
 
 ---
 
+## 9. 自动化运维脚本（2026-12-20 新增）
+
+本节描述 L5 `backup-ops-automation` 新增的两条运维脚本。本 lane **只写脚本并做本地 dry-run/参数/伪 wrangler 测试；不真实写 R2、不在 NAS/omarchy 上装定时器、不改线上数据**。真实落机（在 fnos-02 装定时器、首次上传 R2）由主线另行安排并记入 EdgeEver 台账。
+
+### 9.1 hub-offsite.sh：Hub 备份异地到 R2
+
+位置：`scripts/deploy/hub-offsite.sh`（在 omarchy 上运行）。
+
+从 fnos-02 取最新 `/vol2/1000/runenote-hub-backups/runenote-hub-*.tar.gz`，scp 到本地临时目录，`tar -tzf` 校验；用 wrangler 上传到 R2 已有 bucket `notes-backup` 前缀 `runenote-hub/`；上传后 `wrangler r2 object get` 回读并用 sha256 与本地比对，一致才算成功。
+
+用法：
+
+```
+hub-offsite.sh [--ssh-host HOST] [--backup-dir DIR] [--latest-file FILE]
+               [--bucket BUCKET] [--prefix PREFIX] [--keep-local N]
+               [--wrangler CMD] [--cf-env FILE] [--temp-dir DIR] [--apply]
+hub-offsite.sh install-timer [--time HH:MM] [--workdir DIR] [--apply]
+```
+
+默认 dry-run：只打印计划并找出最新文件，不 scp、不上传、不写定时器；`--apply` 才真正传输。
+
+CF 凭据仅从 `~/.config/alma/secrets/cf-ops.env` 读取（`set -a` 进环境），**不写入仓库、不打印日志**；wrangler 需已登录（`wrangler whoami` 可用）。
+
+前提：
+- omarchy 能 `ssh fnos-02`（BatchMode，只读列目录与 scp 拷回，不改动 NAS）；
+- `~/.config/alma/secrets/cf-ops.env` 存在并含 `CLOUDFLARE_API_TOKEN`；
+- `wrangler` 已安装并 authenticated。
+
+`install-timer`（`--apply` 才写）：在 `~/.config/systemd/user/` 写
+`runenote-hub-offsite.service` 与 `.timer`，
+`OnCalendar=*-*-* 03:40:00`，`Persistent=true`，
+`ExecStart` 指向脚本 `--apply`（带上同等的 --bucket/--prefix 等参数），
+`WorkingDirectory` 为脚本所在目录（可 `--workdir` 改写）；随后
+`systemctl --user daemon-reload && systemctl --user enable --now runenote-hub-offsite.timer`。
+
+回退：上传失败则非零退出并保留临时目录用于诊断；已上传对象可用
+`wrangler r2 object delete notes-backup/runenote-hub/<name>` 回退；定时器可用
+`systemctl --user disable --now runenote-hub-offsite.timer` 停用。
+
+`--latest-file` 为测试/离线用：指定已下载到本地的归档，跳过 ssh/scp。
+
+### 9.2 hub-restore-drill.sh：Hub 恢复演练
+
+位置：`scripts/deploy/hub-restore-drill.sh`（在 fnos-02 上运行，或从 omarchy 经 ssh 执行，`--host fnos-02` 为默认）。
+
+取最新备份（`--archive PATH` 指定，或备份目录下最新），用 `hub-backup.sh restore` 到
+`/vol2/1000/runenote-restore-drill-<timestamp>/hub`，与线上
+`/vol2/1000/runenote-hub/hub` 逐文件 sha256 对比；完全一致后用 prod binary
+`runenote serve --bind 127.0.0.1:<临时端口> --data <restored> --token-file <临时token>`
+起临时 Hub（只绑 127.0.0.1，**不碰线上 8787/数据**），`curl /health` 检查
+notes/seq/version 并与线上 `/health` 输出对比；最后杀掉临时进程并删除临时目录。
+
+用法：
+
+```
+hub-restore-drill.sh [--host HOST|--local] [--archive PATH] [--backup-dir DIR]
+                     [--data LIVE_DIR] [--binary PATH] [--port N] [--token-file PATH]
+                     [--live-url URL] [--hub-backup-script PATH] [--drill-dir DIR]
+                     [--keep] [--apply]
+```
+
+默认 dry-run：只打印计划，不创建目录，不改动线上数据；`--apply` 才执行演练。
+
+失败时非零退出并**保留临时目录用于诊断**；`--keep` 在成功后也保留目录。
+
+前提：fnos-02 上 `hub-backup.sh` 可用（同目录、PATH 或
+`/vol2/1000/runenote-hub/bin/hub-backup.sh`）；经 ssh 执行时 omarchy 需能 `ssh fnos-02`；
+临时端口默认 18787，避开线上 8787。
+
+验证边界（本 lane）：只写脚本，并在本地做干跑/参数/伪 wrangler/伪 prod-binary 测试；
+不真实连 R2，不修改 NAS timer / R2 bucket，不改动 omarchy 定时器。
+
+---
+
 ## 相关文档
 
 - `docs/serve-hub.md` — `runenote serve` 协议、API、客户端 Hub 模式、冲突策略（本文的技术基础）
@@ -240,6 +316,8 @@ runenote sync --json
 - `docs/PLAN-v0.3.1-daily-2026-12-19.md` — `runenote sync` CLI 与定时同步计划
 - `scripts/deploy/hub-backup.sh` — Hub 备份/恢复/定时脚本
 - `scripts/deploy/hub-nas.sh` — Hub 安装/升级/状态脚本
+- `scripts/deploy/hub-offsite.sh` — Hub 备份异地到 R2（第 9.1 节）
+- `scripts/deploy/hub-restore-drill.sh` — Hub 恢复演练（第 9.2 节）
 
 
 ---
@@ -296,3 +374,11 @@ runenote sync --json
 - **异地备份**：最新含图片附件备份 `runenote-hub-20261220-041319.tar.gz` 已上传 `notes-backup/runenote-hub/`，回读 sha256 `e9195dfa7a7cafb8accdd2085901e4857f1f41a81d14531d6e25f33e9e16fcc6` 一致；此前 `031021`（sha `d31d1df2…`）、`014039` 也在该前缀下。
 - **真实剪贴板验证**：mac 隔离实例（官方 0.3.3）系统剪贴板 PNG 粘贴后只生成 1 个 `assets/pasted-20261220-041147.png`，笔记为完整 `![pasted image](assets/pasted-20261220-041147.png)`；预览截图 `out/gui/v0.3.3-paste-mac/01-preview.png`。早期 0.3.2 曾发现重复投递双文件 bug，已在 v0.3.3 修复（root 跳过编辑态 + 同图 6s 幂等）。
 - **遗留**：P16 本地仍保留 4 个历史 `.conflict-*` 副本（Hub 无 conflict 文件）；未删除（遵循不擅自删用户数据）。
+
+
+### 9.1 2026-12-20 自动化脚本实际验证
+
+- `hub-offsite.sh --apply` 从 fnos-02 拉取 `runenote-hub-20261220-041319.tar.gz`，上传 `notes-backup/runenote-hub/` 并 `wrangler r2 object get --remote --file` 回读，sha256 `e9195dfa7a7cafb8accdd2085901e4857f1f41a81d14531d6e25f33e9e16fcc6` 一致。
+- `hub-offsite.sh install-timer --apply` 已安装 `~/.config/systemd/user/runenote-hub-offsite.{service,timer}`（每日 03:40，Persistent=true），`systemctl --user list-timers` 可见下一次 2026-12-21 03:40。
+- `hub-restore-drill.sh --host fnos-02 --apply` 恢复最新备份到临时目录，65 个文件 sha256 与线上逐一一致；临时端口 18787 `/health` = `notes:15, seq:24, version:0.3.3` 与线上一致；成功后临时目录/临时 Hub 已清理。
+- 本批未真实写 R2 图片镜像（`assets-mirror.py` 仅 mock/dry-run 测试，34 单测通过）。

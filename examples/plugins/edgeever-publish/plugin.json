@@ -1,7 +1,7 @@
 {
   "id": "edgeever-publish",
   "name": "发布到 EdgeEver",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "api": 1,
   "description": "把当前笔记通过 EdgeEver MCP 写入指定 notebook（按标题幂等；dry-run 只预览，不联网）",
   "types": ["publish"],

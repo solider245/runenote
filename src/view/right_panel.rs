@@ -92,6 +92,14 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                 })
                 .build(k)
                 .key("ai-translate"),
+        )
+        .child(
+            Button::new("检查笔记")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.send_ai_check_note())
+                .build(k)
+                .key("ai-check-note"),
         );
     let mut messages = col()
         .key("ai-messages")
@@ -332,6 +340,16 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                         .on_press(|s: &mut AppState| s.copy_ai_conversation())
                         .build(k)
                         .key("ai-copy-chat"),
+                )
+                .child(
+                    Button::new("导出对话")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press(|s: &mut AppState| {
+                            s.export_ai_conversation_to_note();
+                        })
+                        .build(k)
+                        .key("ai-export-chat"),
                 )
                 .child(
                     Button::new("清空")

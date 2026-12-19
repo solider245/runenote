@@ -1029,8 +1029,8 @@ fn test_recipe(dir: &Path, manifest: &PluginManifest) -> Result<serde_json::Valu
 fn plugins_help() -> String {
     format!(
         "RuneNote 插件命令\n\n\
-USAGE:\n  runenote plugins list [--json]\n  runenote plugins validate <dir|id> [--json]\n  runenote plugins test <id> [--dry-run] [--json]\n  runenote plugins enable <id>\n  runenote plugins disable <id>\n  runenote plugins run <id> [--json] [-- <插件参数...>]\n  runenote plugins config get <id> [key] [--json]\n  runenote plugins config set <id> <key> <value> [--json]\n  runenote publish <id> <note-path> [--dry-run] [--json]\n\n\
-OPTIONS:\n  --vault <path>   指定 vault（也可用 RUNENOTE_VAULT，默认 {}）\n  --json           输出 JSON\n  --dry-run        只预览，不真正发布\n",
+USAGE:\n  runenote plugins list [--json]\n  runenote plugins validate <dir|id> [--json]\n  runenote plugins add <dir> [--dry-run] [--enable] [--force] [--json]\n  runenote plugins test <id> [--dry-run] [--json]\n  runenote plugins enable <id>\n  runenote plugins disable <id>\n  runenote plugins run <id> [--json] [-- <插件参数...>]\n  runenote plugins config get <id> [key] [--json]\n  runenote plugins config set <id> <key> <value> [--json]\n  runenote publish <id> <note-path> [--dry-run] [--json]\n\n\
+OPTIONS:\n  --vault <path>   指定 vault（也可用 RUNENOTE_VAULT，默认 {}）\n  --json           输出 JSON\n  --dry-run        只预览（add / test / publish），不写入\n  --enable         add 复制成功后启用插件\n  --force          add 覆盖已存在的同名插件\n",
         crate::state::default_vault_path().display()
     )
 }
@@ -1118,6 +1118,242 @@ fn plugin_target_dir(app_dir: &Path, target: &str) -> PathBuf {
     }
 }
 
+/// Names never copied by `plugins add`: VCS metadata and runtime caches/state are
+/// machine-local (or plain noise) and can be large. `plugin-data` belongs in
+/// `app_dir/plugin-data/<id>`, never inside the plugin source.
+fn skip_install_entry(name: &str) -> bool {
+    const SKIPPED: [&str; 7] = [
+        ".git",
+        "plugin-data",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".DS_Store",
+    ];
+    SKIPPED.contains(&name) || name.ends_with(".pyc") || name.ends_with(".tmp")
+}
+
+/// Walk a plugin source directory and return the relative paths of the regular
+/// files `plugins add` would copy (sorted). Symbolic links are rejected instead
+/// of followed, so an install can never read or write outside the plugin tree;
+/// sockets/FIFOs/devices are skipped.
+fn collect_plugin_files(source: &Path) -> Result<Vec<PathBuf>, String> {
+    fn walk(dir: &Path, rel: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+        let read =
+            fs::read_dir(dir).map_err(|e| format!("无法读取源目录 {}: {e}", dir.display()))?;
+        let mut entries: Vec<fs::DirEntry> = read.flatten().collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let name = entry.file_name();
+            if skip_install_entry(&name.to_string_lossy()) {
+                continue;
+            }
+            let path = entry.path();
+            let rel_path = rel.join(&name);
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("无法读取源文件 {}: {e}", path.display()))?;
+            let kind = meta.file_type();
+            if kind.is_symlink() {
+                return Err(format!("源目录包含符号链接，拒绝安装: {}", path.display()));
+            }
+            if kind.is_dir() {
+                walk(&path, &rel_path, files)?;
+            } else if kind.is_file() {
+                files.push(rel_path);
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    walk(source, Path::new(""), &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+/// Remove a staging/backup path whatever it is (directory, file or dangling link).
+fn remove_any(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            let _ = fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
+/// `plugins add <dir>`: validate `<dir>/plugin.json` and copy the plugin into
+/// `app_dir/plugins/<id>`.
+///
+/// Safety rules:
+/// - the id comes from the validated manifest and must be one safe path segment
+///   (letters/digits/`.`/`_`/`-`, not starting with `.`), so the target can never
+///   leave `app_dir/plugins`;
+/// - an existing target is only replaced with `force`;
+/// - source symlinks are rejected and a symlink at the target is removed, never
+///   followed, so nothing is written outside the plugins directory;
+/// - `dry_run` performs every check but writes nothing;
+/// - `enable` turns the plugin on after a successful copy via [`set_enabled`].
+pub fn add_plugin(
+    app_dir: &Path,
+    source: &Path,
+    dry_run: bool,
+    enable: bool,
+    force: bool,
+) -> Result<serde_json::Value, String> {
+    let meta = fs::symlink_metadata(source)
+        .map_err(|e| format!("源目录不存在或无法访问 {}: {e}", source.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("源路径不是目录: {}", source.display()));
+    }
+    let source = source
+        .canonicalize()
+        .map_err(|e| format!("无法解析源目录 {}: {e}", source.display()))?;
+    // Reuse the normal manifest validator (missing file, bad JSON, unsafe id,
+    // unknown type/permission, timeout range, …).
+    let manifest = validate_plugin_dir(&source).map_err(|errors| {
+        format!(
+            "插件清单无效（{}）: {}",
+            source.display(),
+            errors.join("; ")
+        )
+    })?;
+    let id = manifest.id.trim().to_string();
+    // validate_manifest already checks this; keep the guard next to the path
+    // construction so a future validator change cannot weaken install safety.
+    if !valid_plugin_id(&id) {
+        return Err(format!("id 不安全，拒绝安装: {id:?}"));
+    }
+
+    let root = plugins_dir(app_dir);
+    let root = if root.exists() {
+        root.canonicalize()
+            .map_err(|e| format!("无法解析插件目录 {}: {e}", root.display()))?
+    } else if dry_run {
+        // Dry-run must not create anything: resolve the parent if possible and
+        // keep the plain join otherwise.
+        match app_dir.canonicalize() {
+            Ok(base) => base.join("plugins"),
+            Err(_) => root,
+        }
+    } else {
+        fs::create_dir_all(&root)
+            .map_err(|e| format!("无法创建插件目录 {}: {e}", root.display()))?;
+        root.canonicalize()
+            .map_err(|e| format!("无法解析插件目录 {}: {e}", root.display()))?
+    };
+    let target = root.join(&id);
+    if !target.starts_with(&root) {
+        return Err(format!("目标目录越界，拒绝安装: {}", target.display()));
+    }
+    // Installing a plugin over itself would delete the source mid-copy.
+    if target == source || target.starts_with(&source) || source.starts_with(&target) {
+        return Err(format!(
+            "源目录与目标目录重叠，拒绝安装: {} → {}",
+            source.display(),
+            target.display()
+        ));
+    }
+
+    let existing = fs::symlink_metadata(&target).ok();
+    if existing.is_some() && !force {
+        return Err(format!(
+            "目标已存在: {}（使用 --force 覆盖）",
+            target.display()
+        ));
+    }
+    if let Some(meta) = &existing {
+        let kind = meta.file_type();
+        if !kind.is_symlink() && !meta.is_dir() && !meta.is_file() {
+            return Err(format!("目标不是普通文件或目录: {}", target.display()));
+        }
+    }
+
+    let files = collect_plugin_files(&source)?;
+    if files.is_empty() {
+        return Err(format!("源目录没有可安装的文件: {}", source.display()));
+    }
+
+    let mut overwritten = existing.is_some();
+    if !dry_run {
+        let staging = root.join(format!(".{id}.add-{}.tmp", std::process::id()));
+        remove_any(&staging);
+        fs::create_dir_all(&staging)
+            .map_err(|e| format!("无法创建暂存目录 {}: {e}", staging.display()))?;
+        for rel in &files {
+            let from = source.join(rel);
+            let to = staging.join(rel);
+            let copy = (|| -> Result<(), String> {
+                if let Some(parent) = to.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("无法创建目录 {}: {e}", parent.display()))?;
+                }
+                fs::copy(&from, &to)
+                    .map_err(|e| format!("复制 {} → {} 失败: {e}", from.display(), to.display()))?;
+                Ok(())
+            })();
+            if let Err(error) = copy {
+                remove_any(&staging);
+                return Err(error);
+            }
+        }
+
+        // Re-check right before swapping: the target may have appeared while
+        // copying (another install, the app writing state, …).
+        let current = fs::symlink_metadata(&target).ok();
+        if current.is_some() && !force {
+            remove_any(&staging);
+            return Err(format!(
+                "目标已存在: {}（使用 --force 覆盖）",
+                target.display()
+            ));
+        }
+        overwritten = current.is_some();
+        let backup = root.join(format!(".{id}.old-{}.tmp", std::process::id()));
+        remove_any(&backup);
+        let had_target = current.is_some();
+        if had_target {
+            // rename() moves a directory, file or symlink itself; it never
+            // follows the link, so an outside target is left untouched.
+            fs::rename(&target, &backup).map_err(|e| {
+                remove_any(&staging);
+                format!("无法移走旧插件 {}: {e}", target.display())
+            })?;
+        }
+        if let Err(e) = fs::rename(&staging, &target) {
+            if had_target {
+                let _ = fs::rename(&backup, &target);
+            }
+            remove_any(&staging);
+            return Err(format!("无法安装到 {}: {e}", target.display()));
+        }
+        if had_target {
+            remove_any(&backup);
+        }
+    }
+
+    if enable && !dry_run {
+        set_enabled(app_dir, &id, true)?;
+    }
+    let enabled = load_plugins_state(app_dir)
+        .map(|state| plugin_enabled(&state, &id))
+        .unwrap_or(false);
+    Ok(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "source": source.to_string_lossy(),
+        "target": target.to_string_lossy(),
+        "files": files.len(),
+        "dry_run": dry_run,
+        "overwritten": overwritten,
+        "enable_requested": enable,
+        "enabled": enabled,
+    }))
+}
+
 /// CLI entry for `runenote plugins …` and `runenote publish …`. `args` starts
 /// with the subcommand (`plugins` / `publish`); returns the process exit code.
 pub fn cli(args: &[String], app_dir: &Path) -> i32 {
@@ -1162,6 +1398,7 @@ fn cmd_plugins(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
     match sub {
         "list" => cmd_list(rest, app_dir),
         "validate" => cmd_validate(rest, app_dir),
+        "add" => cmd_add(rest, app_dir),
         "test" => cmd_test(rest, app_dir, vault),
         "enable" => cmd_toggle(rest, app_dir, true),
         "disable" => cmd_toggle(rest, app_dir, false),
@@ -1293,6 +1530,51 @@ fn cmd_validate(args: &[String], app_dir: &Path) -> i32 {
             }
             1
         }
+    }
+}
+
+fn cmd_add(args: &[String], app_dir: &Path) -> i32 {
+    let json = has_flag(args, "--json");
+    let dry_run = has_flag(args, "--dry-run");
+    let enable = has_flag(args, "--enable");
+    let force = has_flag(args, "--force");
+    let Some(source) = positionals(args).first().copied() else {
+        return usage_error(
+            json,
+            "用法: runenote plugins add <dir> [--dry-run] [--enable] [--force] [--json]",
+        );
+    };
+    match add_plugin(app_dir, Path::new(source), dry_run, enable, force) {
+        Ok(value) => {
+            if json {
+                print_json(&value);
+            } else {
+                let id = value["id"].as_str().unwrap_or("plugin");
+                let target = value["target"].as_str().unwrap_or("");
+                let files = value["files"].as_u64().unwrap_or(0);
+                let overwritten = value["overwritten"].as_bool().unwrap_or(false);
+                if dry_run {
+                    println!("dry-run: 将安装 {id} → {target}");
+                    println!("  来源: {}", value["source"].as_str().unwrap_or(""));
+                    println!("  文件: {files}");
+                    println!("  覆盖: {}", if overwritten { "是" } else { "否" });
+                    println!("  启用: {}", if enable { "是" } else { "否" });
+                    println!("（dry-run，未写入）");
+                } else {
+                    let suffix = if overwritten {
+                        format!("（覆盖已有安装，{files} 个文件）")
+                    } else {
+                        format!("（{files} 个文件）")
+                    };
+                    println!("✓ 已安装 {id} → {target}{suffix}");
+                    if enable {
+                        println!("已启用 {id}");
+                    }
+                }
+            }
+            0
+        }
+        Err(error) => error_exit(json, &error),
     }
 }
 
@@ -2410,5 +2692,217 @@ print(json.dumps({"ok": False, "error": "token=SUPERSECRET failed"}))
             0
         );
         assert_eq!(cmd_config(&args(&["bogus"]), &app), 2);
+    }
+
+    // --- plugins add (install) ---------------------------------------------------
+
+    /// A valid recipe plugin source with three installable files.
+    fn add_source(name: &str, id: &str) -> PathBuf {
+        let source = tmp(name);
+        write(
+            &source.join("plugin.json"),
+            &format!(
+                r#"{{"id":"{id}","name":"{id}","version":"0.1.0","api":1,"types":["recipe"]}}"#
+            ),
+        );
+        write(&source.join("README.md"), "# Demo\n");
+        write(&source.join("templates/a.md"), "# A\n");
+        source
+    }
+
+    #[test]
+    fn add_plugin_copies_valid_plugin_and_skips_runtime_noise() {
+        let app = tmp("add-ok");
+        let source = add_source("add-ok-source", "demo-add");
+        write(&source.join(".git/config"), "ignored");
+        write(&source.join("__pycache__/x.pyc"), "ignored");
+        write(&source.join("plugin-data/config.json"), "{}");
+        write(&source.join("notes.tmp"), "ignored");
+
+        let value = add_plugin(&app, &source, false, false, false).unwrap();
+        let target = plugins_dir(&app).join("demo-add");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["id"], "demo-add");
+        assert_eq!(value["files"], 3);
+        assert_eq!(value["overwritten"], false);
+        assert_eq!(value["enabled"], false);
+        assert!(target.join("plugin.json").is_file());
+        assert!(target.join("README.md").is_file());
+        assert!(target.join("templates/a.md").is_file());
+        assert!(!target.join(".git").exists());
+        assert!(!target.join("__pycache__").exists());
+        assert!(!target.join("plugin-data").exists());
+        assert!(!target.join("notes.tmp").exists());
+        // The copied manifest is discoverable through the normal scan.
+        let ids: Vec<String> = scan_plugins(&app)
+            .into_iter()
+            .map(|entry| entry.id())
+            .collect();
+        assert_eq!(ids, vec!["demo-add"]);
+    }
+
+    #[test]
+    fn add_plugin_dry_run_writes_nothing() {
+        let app = tmp("add-dry");
+        let source = add_source("add-dry-source", "demo-dry");
+        let value = add_plugin(&app, &source, true, true, false).unwrap();
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["enable_requested"], true);
+        assert_eq!(value["enabled"], false);
+        assert_eq!(value["files"], 3);
+        assert!(!plugins_dir(&app).join("demo-dry").exists());
+        assert!(
+            !plugins_dir(&app).exists(),
+            "dry-run must not create plugins/"
+        );
+        assert!(
+            !plugins_state_path(&app).exists(),
+            "dry-run must not enable"
+        );
+        assert!(load_plugins_state(&app).unwrap().enabled.is_empty());
+    }
+
+    #[test]
+    fn add_plugin_requires_manifest_bad_json_and_directory() {
+        let app = tmp("add-invalid");
+        let source = tmp("add-invalid-source");
+        let error = add_plugin(&app, &source, false, false, false).unwrap_err();
+        assert!(error.contains("plugin.json"), "{error}");
+
+        write(&source.join("plugin.json"), "{ not json");
+        let error = add_plugin(&app, &source, false, false, false).unwrap_err();
+        assert!(error.contains("不是有效 JSON"), "{error}");
+
+        let missing = app.join("does-not-exist");
+        let error = add_plugin(&app, &missing, false, false, false).unwrap_err();
+        assert!(
+            error.contains("不存在") || error.contains("无法访问"),
+            "{error}"
+        );
+        assert!(
+            !plugins_dir(&app).exists(),
+            "a rejected add must not create the plugins dir"
+        );
+    }
+
+    #[test]
+    fn add_plugin_refuses_existing_target_without_force() {
+        let app = tmp("add-duplicate");
+        let source = add_source("add-dup-source", "demo-dup");
+        add_plugin(&app, &source, false, false, false).unwrap();
+        let target = plugins_dir(&app).join("demo-dup");
+        write(&target.join("README.md"), "# installed v1\n");
+
+        let error = add_plugin(&app, &source, false, false, false).unwrap_err();
+        assert!(error.contains("目标已存在"), "{error}");
+        assert!(error.contains("--force"), "{error}");
+        assert_eq!(
+            fs::read_to_string(target.join("README.md")).unwrap(),
+            "# installed v1\n"
+        );
+
+        // Force replaces the plugin directory but keeps per-plugin data.
+        write(
+            &plugin_data_dir(&app, "demo-dup").join("config.json"),
+            r#"{"keep":true}"#,
+        );
+        write(&source.join("README.md"), "# source v2\n");
+        let value = add_plugin(&app, &source, false, false, true).unwrap();
+        assert_eq!(value["overwritten"], true);
+        assert_eq!(
+            fs::read_to_string(target.join("README.md")).unwrap(),
+            "# source v2\n"
+        );
+        assert!(
+            plugin_data_dir(&app, "demo-dup")
+                .join("config.json")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn add_plugin_enable_persists_state() {
+        let app = tmp("add-enable");
+        let source = add_source("add-enable-source", "demo-enable");
+        let value = add_plugin(&app, &source, false, true, false).unwrap();
+        assert_eq!(value["enable_requested"], true);
+        assert_eq!(value["enabled"], true);
+        assert!(plugin_enabled(
+            &load_plugins_state(&app).unwrap(),
+            "demo-enable"
+        ));
+    }
+
+    #[test]
+    fn add_plugin_rejects_unsafe_id_and_source_symlinks() {
+        let app = tmp("add-escape");
+        let source = tmp("add-escape-source");
+        write(
+            &source.join("plugin.json"),
+            r#"{"id":"../outside","api":1,"types":["recipe"]}"#,
+        );
+        let error = add_plugin(&app, &source, false, false, true).unwrap_err();
+        assert!(
+            error.contains("id 不安全") || error.contains("id 不能为空"),
+            "{error}"
+        );
+        assert!(!app.join("outside").exists());
+
+        #[cfg(unix)]
+        {
+            let source = add_source("add-escape-link", "demo-link");
+            std::os::unix::fs::symlink(&app, source.join("escape")).unwrap();
+            let error = add_plugin(&app, &source, false, false, false).unwrap_err();
+            assert!(error.contains("符号链接"), "{error}");
+            assert!(!plugins_dir(&app).join("demo-link").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_plugin_force_replaces_target_symlink_instead_of_following_it() {
+        let app = tmp("add-target-link");
+        let outside = tmp("add-target-outside");
+        let source = add_source("add-target-link-source", "demo-target");
+        let root = plugins_dir(&app);
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("demo-target");
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+
+        // Without --force an existing target (even a link) is refused.
+        let error = add_plugin(&app, &source, false, false, false).unwrap_err();
+        assert!(error.contains("目标已存在"), "{error}");
+
+        // With --force the link itself is replaced; the outside dir stays empty.
+        add_plugin(&app, &source, false, false, true).unwrap();
+        assert!(
+            !fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(target.join("plugin.json").is_file());
+        assert!(!outside.join("plugin.json").exists());
+    }
+
+    #[test]
+    fn cmd_add_usage_and_error_exit_codes() {
+        let app = tmp("add-cli");
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert_eq!(cmd_add(&args(&[]), &app), 2);
+        assert_eq!(cmd_add(&args(&["/does/not/exist", "--json"]), &app), 1);
+        let source = add_source("add-cli-source", "demo-cli");
+        let source = source.to_str().unwrap().to_string();
+        assert_eq!(cmd_add(&args(&[&source, "--dry-run"]), &app), 0);
+        assert_eq!(cmd_add(&args(&[&source, "--enable", "--json"]), &app), 0);
+        assert!(plugin_enabled(
+            &load_plugins_state(&app).unwrap(),
+            "demo-cli"
+        ));
+        // The subcommand is wired into the plugins dispatcher.
+        assert_eq!(
+            cmd_plugins(&args(&["add", &source, "--force"]), &app, &app),
+            0
+        );
     }
 }

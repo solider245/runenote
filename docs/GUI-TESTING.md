@@ -247,3 +247,11 @@ scripts/gui-smoke/macos-update-e2e.sh --old-version 0.3.0 --new-version 0.3.1 --
 - **v0.3.3**：tag `v0.3.3`（`81fdfac`）；Release run `50533462580` success；`check_release_assets.sh 0.3.3` 全过；R2 latest.json sha `fbb2e846…`。mac `0.3.2→0.3.3` E2E PASS（current=0.3.3, previous=0.3.2, pid 71183，`out/gui/v0.3.3-update-mac/`）；P16 隔离 `0.3.2→0.3.3` E2E PASS（click 978,1118，old 13812 → new 28888，`out/gui/v0.3.3-update-p16/`），正式 bin 已换装 0.3.3。
 - **真实剪贴板**：0.3.2 在 mac 隔离实例发现一次粘贴生成 2 个 `assets/pasted-*.png` 且 Markdown 链接嵌套；0.3.3 修复后用官方 0.3.3 隔离实例复测：只生成 1 个 `pasted-20261220-041147.png`，Markdown 完整（`out/gui/v0.3.3-paste-mac/01-preview.png`、`paste-result.txt`）。Linux GUI 点击更新 E2E 未重跑（手工换二进制 + current，timer/service 已核实成功）。
 - 三端同步最终收敛：omarchy/mac/P16 均 0.3.3，`seq=24`，`0 uploaded / 0 downloaded / 0 conflicts`。
+
+
+### 3.7 v0.3.4 真机补测（2026-12-20）
+
+- **mac**：v0.3.3 官方二进制隔离实例真实系统剪贴板 PNG 粘贴已验（单 `assets/pasted-20261220-041147.png`，链接完整），证据 `out/gui/v0.3.3-paste-mac/`；v0.3.4 仅改 AI/插件/脚本，未改剪贴板/预览代码。
+- **P16 真实剪贴板自动注入 blocked**：`rn-clip-test` 隔离实例中窗口正常打开、`test.md` 自动打开、`[Windows.Forms.Clipboard]::SetDataObject` 成功（`clip_image=true`）、窗口前台 `foreground=true`，但 `keybd_event` 发送 Ctrl+V（扫描码 0x1D/0x2F，已双次 click 编辑器）文字/图片均未进入编辑器；结果 `assets` 空、note 仍只有标题。判定为 session1 交互任务的合成键盘注入不可靠（非应用保存失败）；不伪造 PASS。P16 剪贴板共享 Rune `ClipboardImage` 代码，`p16-update-e2e.ps1` 与隔离 GUI 冒烟已 PASS；真实剪贴板粘贴需人工在 P16 上按键确认。
+- **Linux GUI 点击更新 E2E**：本批未重跑（手工升级 current + 动态 launcher + sync service 已验证）；如实记为未覆盖。
+- 临时目录 `C:\Users\xiebing\Downloads\rn-clip-test` 已清理，无 runenote 残留进程。

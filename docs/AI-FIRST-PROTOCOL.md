@@ -79,6 +79,13 @@ runenote check-note [--vault <dir>] [--json] [--all | <rel>...]
 
 失败时（`--json`）：`{"ok":false,"error":"..."}`。
 
+## AI 面板与协议
+
+AI 面板会按当前笔记的 frontmatter `kind` 自适应 system prompt：`report` 强调结论与证据、`ledger` 强调机器与回滚、`checklist` 提醒未勾选项，其余 kind 各有对应提示；`note` 或未知 kind 不追加任何指令。
+
+- **检查笔记**：对当前笔记运行与 `check-note` 相同的规则，把 `kind` 与每条 hint（含规则 id）组装成检查/补全提示发给 AI，并自动附上笔记正文。无笔记只提示；无 AI 配置走原有错误提示。
+- **导出对话**：把当前笔记的 AI 对话写成普通 Markdown 笔记 `AI对话/<原笔记名>.md`（标题 + `## User` / `## Assistant`；推理过程不导出）。同名文件不覆盖，追加时间后缀；空对话只提示。导出的是普通 `.md`，会随 vault 正常同步。
+
 ## 与插件的关系
 
 插件（recipe/publish/command）读写的也是这份纯 Markdown 协议：recipe 插件只提供
