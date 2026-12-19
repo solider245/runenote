@@ -18,6 +18,7 @@ use crate::theme;
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let dark = s.theme.resolve(cx.system_dark());
+    let window_width = cx.window_size().0;
     let k = theme::kit_for(dark);
     let c = &k.c;
     let mut layer: Vec<El> = Vec::new();
@@ -42,13 +43,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .fill(c.bg_base)
         .child(tab_bar(s, &k))
-        .child(main_row(s, &k))
+        .child(main_row(s, &k, window_width, dark))
         .child(status_bar(s, &k));
     rune_kit::root(body, layer)
 }
 
 /// Sidebar + editor + right panel. Focus mode (#82) keeps only the editor.
-fn main_row(s: &AppState, k: &Kit) -> El {
+fn main_row(s: &AppState, k: &Kit, window_width: f32, dark: bool) -> El {
     let c = &k.c;
     let mut main = row()
         .key("main")
@@ -59,7 +60,7 @@ fn main_row(s: &AppState, k: &Kit) -> El {
     if !s.focus_mode {
         main = main.child(sidebar::build(s, k)).child(el().w(1.0).h_full().fill(c.border_base));
     }
-    main = main.child(editor::build(s, k));
+    main = main.child(editor::build(s, k, window_width, dark));
     if !s.focus_mode {
         main = main
             .child(el().w(1.0).h_full().fill(c.border_base))
@@ -397,7 +398,7 @@ mod tests {
 
     use rune::{Env, Runtime};
 
-    use crate::state::{AppState, Config, SearchMode};
+    use crate::state::{AppState, Config, EditorMode, SearchMode, ThemePref};
 
     fn runtime(name: &str) -> (PathBuf, Runtime<AppState>) {
         let root = std::env::temp_dir().join(format!("runenote-view-{name}-{}", std::process::id()));
@@ -523,6 +524,33 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("sidebar").is_some(), "the shell is painted");
         assert!(rt.find("vault-scanning").is_some(), "placeholder while the scan is pending");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #63: the preview tree is reused across frames and rebuilt when theme or draft changes.
+    #[test]
+    fn preview_cache_hits_and_invalidates_in_the_real_view() {
+        let (root, mut rt) = runtime("preview-cache");
+        rt.update(|s, _| s.set_mode(EditorMode::Preview));
+        rt.frame(0.0);
+        assert_eq!(rt.state.preview_cache.borrow().len(), 1);
+
+        // Headless frames are skipped while nothing changes, so nudge an unrelated field.
+        rt.update(|s, _| s.last_saved_at = Some("t".into()));
+        rt.frame(0.0);
+        assert!(rt.state.preview_cache.borrow().hits() >= 1, "second frame reuses the render");
+        assert_eq!(rt.state.preview_cache.borrow().len(), 1);
+
+        // Theme change: System resolves dark in the test Env, Light does not.
+        let misses = rt.state.preview_cache.borrow().misses();
+        rt.update(|s, _| s.theme = ThemePref::Light);
+        rt.frame(0.0);
+        assert!(rt.state.preview_cache.borrow().misses() > misses, "theme change re-renders");
+
+        let misses = rt.state.preview_cache.borrow().misses();
+        rt.update(|s, _| s.tabs[0].draft.push_str("\nmore\n"));
+        rt.frame(0.0);
+        assert!(rt.state.preview_cache.borrow().misses() > misses, "draft edit re-renders");
         let _ = fs::remove_dir_all(&root);
     }
 
