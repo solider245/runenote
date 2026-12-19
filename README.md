@@ -3,11 +3,29 @@
 > 用 [Rune](https://github.com/anomalyco/rune)（Rust 原生 UI 框架）写的本地优先 Markdown 笔记 demo：
 > Obsidian 兼容 vault + AI 面板 + MCP + Skills + S3 同步 + 可执行文件级自动更新。
 
+[![Release](https://img.shields.io/github/v/release/solider245/runenote?include_prereleases)](https://github.com/solider245/runenote/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/solider245/runenote/ci.yml?branch=main)](https://github.com/solider245/runenote/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/solider245/runenote)](https://github.com/solider245/runenote/blob/main/LICENSE)
+
 `Rust 1.99.1` · `Rune @ 6751b5f` · `MIT` · Linux / macOS / Windows
 
 | 主页 | AI 面板 | MCP 管理 |
 |---|---|---|
 | ![主页](out/01-home.png) | ![AI](out/05-ai.png) | ![MCP](out/06-mcp.png) |
+
+### 截图总览
+
+| 01 主页 | 02 预览 | 03 调色板 |
+|---|---|---|
+| [![01 主页](out/01-home.png)](out/01-home.png) | [![02 预览](out/02-preview.png)](out/02-preview.png) | [![03 调色板](out/03-palette.png)](out/03-palette.png) |
+| 04 设置 | 05 AI 面板 | 06 MCP 管理 |
+| [![04 设置](out/04-settings.png)](out/04-settings.png) | [![05 AI 面板](out/05-ai.png)](out/05-ai.png) | [![06 MCP 管理](out/06-mcp.png)](out/06-mcp.png) |
+| 07 Skills | 08 浅色主题 | 09 同步设置 |
+| [![07 Skills](out/07-skills.png)](out/07-skills.png) | [![08 浅色主题](out/08-light.png)](out/08-light.png) | [![09 同步设置](out/09-sync-settings.png)](out/09-sync-settings.png) |
+| 10 搜索 | 11 每日笔记 | 12 快捷键 |
+| [![10 搜索](out/10-search.png)](out/10-search.png) | [![11 每日笔记](out/11-daily.png)](out/11-daily.png) | [![12 快捷键](out/12-keys-help.png)](out/12-keys-help.png) |
+| 13 专注模式 | 14 空搜索 | 15 插件 |
+| [![13 专注模式](out/13-focus-mode.png)](out/13-focus-mode.png) | [![14 空搜索](out/14-search-empty.png)](out/14-search-empty.png) | [![15 插件](out/15-plugins.png)](out/15-plugins.png) |
 
 ---
 
@@ -121,6 +139,8 @@ Claude Code / Codex / opencode 会自动读取 `AGENTS.md`；也可以直接粘�
 | Linux x64 | `runenote-<ver>-linux-x64` | `chmod +x runenote-* && ./runenote-<ver>-linux-x64` |
 | macOS arm64 | `runenote-<ver>-macos-arm64` | `chmod +x runenote-* && ./runenote-<ver>-macos-arm64`；被 Gatekeeper 拦时右键打开，或 `xattr -d com.apple.quarantine runenote-*` |
 | Windows x64 | `runenote-<ver>-windows-x64.exe` | 双击运行；SmartScreen 提示时「更多信息 → 仍要运行」 |
+
+> **启动注意**：下载后先按上表给二进制 `chmod +x`（Linux/macOS），本项目不提供安装器；macOS 被 Gatekeeper 拦截时右键「打开」，或 `xattr -d com.apple.quarantine runenote-*`；Windows SmartScreen 提示时选「更多信息 → 仍要运行」。首次启动会在 `~/Documents/RuneVault` 建 vault（含 `欢迎.md`、`使用说明.md`），已有 Obsidian vault 用 `--vault <目录>`；可先用 `runenote init [--vault <目录>] [--json]` 预先初始化（可选）。
 
 - 首次启动会在 `~/Documents/RuneVault` 建 vault 和 `欢迎.md` / `使用说明.md`。也可以 `--vault <目录>` 指定现有 Obsidian vault。
 - 便携版：把 exe 和 [scripts/portable/](scripts/portable/) 的启动脚本放同一目录，设置 `RUNENOTE_APP_DIR` 让配置跟着文件夹走；「重启更新」会写 `bin/current` 供启动器下次选择版本。
@@ -249,7 +269,7 @@ runenote publish edgeever-publish <vault 内笔记路径> --dry-run
 
 ```bash
 cargo check --bin runenote
-cargo test --bin runenote       # 330 passed（+3 个 #[ignore] 真网烟测）
+cargo test --bin runenote       # 330 passed（+3 个 #[ignore] 真网烟测）；已装 just 可用 `just test`
 cargo clippy --bin runenote     # 只记录 warning 数（0.2.x 基线 47），CI 不卡
 ./scripts/run-acceptance.sh     # mock 服务器 + 测试 + 15 个场景截图 + 密钥扫描
 ./scripts/gen_third_party_licenses.sh   # 由 cargo metadata 重生成 THIRD_PARTY_LICENSES.md
