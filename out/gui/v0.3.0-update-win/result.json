@@ -1,0 +1,17 @@
+﻿{
+    "current":  "0.3.0",
+    "old_window":  {
+                       "left":  64,
+                       "width":  1618,
+                       "top":  64,
+                       "height":  1047
+                   },
+    "click":  [
+                  945,
+                  1094
+              ],
+    "previous":  "0.2.1",
+    "old_running":  false,
+    "new_pid":  33316,
+    "status":  "PASS"
+}

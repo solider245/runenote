@@ -56,3 +56,17 @@
 - 不处理 `#46 #47 #49 #50 #58 #59` 等余下小项（不在本轮用户确认范围；可下一轮）。
 - 不新增依赖/不引入 WASM/不碰 Beam/Iceman；不重做插件 P4 SQLite。
 - RC/GUI 证据绝不包含真实 token；不把 BLOCKED 当 PASS。
+
+
+---
+
+## 执行结果（2026-12-19）
+
+- 7 条 lane 全部合并（hub-sync-ignore / window-geometry / ui-polish / preview-cache / tree-scan-perf / robustness-polish / release-rc-workflow）；合并后修掉 `truncate_title` 作用域、测试共享目录碰撞、扫描日志与测试预期冲突、Esc 测试多点同时打开（改为逐层）、tooltip 接线等；最终 `cargo check` 0 warnings、`cargo test` **475 passed / 3 ignored**、`scripts/run-acceptance.sh` 完整模式全绿（15 场景 + CLI 冒烟 + secret scan，总耗时 231s）。
+- 版本 bump `0.3.0`；`CHANGELOG` 改正式 v0.3.0；`THIRD_PARTY_LICENSES.md` 重生成；新增 `RELEASE_NOTES.md`。
+- RC 构建：`gh workflow run release.yml -f version=0.3.0 -f publish=false` → run `50483669824` success，未创建 Release；下载 `dist` artifact 核对。
+- RC GUI：mac `alma cu` 用 `raise` 后补测 `cmd+,`/Esc/`cmd+f`/`cmd+2`/`cmd+0`/`cmd+1`（`cmd+plus/minus` 键名被工具拒绝，单测覆盖），证据 `out/gui/v0.3.0-rc-mac/`；P16 修复 `p16-smoke.ps1`（`-AppDir` 隔离 + `keybd_event`）后 T4 PASS，证据 `out/gui/v0.3.0-rc-win/`。
+- 正式发布：tag `v0.3.0`（`6595ab8`）→ GitHub release workflow run `50487479541` success；`check_release_assets.sh 0.3.0` 全过；R2 同步 5 对象并回读 latest.json 一致。
+- 更新 E2E：mac/P16 0.2.1→0.3.0 均 PASS（current=0.3.0 / previous=0.2.1；mac pid 65860，P16 pid 33316）；证据 `out/gui/v0.3.0-update-{mac,win}/`；Linux 仅验证 0.3.0 --version/单测/acceptance，未重跑 GUI 点击更新，如实记录。
+- 未做/遗留：`#46/#47/#49/#50/#58/#59` 等更小项未含本轮；Linux GUI 更新点击 E2E 未重跑；P16 仅清临时 `rn-rc`；已更新的 0.3.0 保留运行。
+- 收尾：lane worktree/分支已清理（`git worktree list` 只剩 main）；工作树干净；`origin/main`/`github/main` 在正文提交后同步；tag v0.3.0 在 GitHub/Forgejo；tag 之后只追加发布后证据文档。
