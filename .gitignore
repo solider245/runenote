@@ -9,3 +9,7 @@ fixtures/sync-state.json
 
 logs/
 .alma-snapshots
+
+# Local release staging (never commit binaries/asset metadata)
+dist-final/
+release-meta-*/
