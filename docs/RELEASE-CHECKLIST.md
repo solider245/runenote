@@ -50,6 +50,35 @@ git push origin vX.Y.Z
 
 > 也可以手动触发 `release` workflow（`workflow_dispatch`，输入 `version`），但 tag 发布更可追溯。
 
+### RC 预发布：仅构建，不发布 GitHub Release（publish=false）
+
+用于 v0.3.0 RC 的真机验证：`publish=false` 时 workflow 仍构建三端、跑 `pack_release.py` 生成 `dist/`（latest.json / checksums.txt / 三端 renamed binary）并上传 `dist` 作为 workflow artifact，但不创建/更新 GitHub Release。全绿后再 tag 或 `publish=true` 触发正式发布（§3、§4）。
+
+- [ ] §1 先 bump：把 `Cargo.toml` 的 `package.version` 改成 `0.3.0`、同步 `Cargo.lock`、`CHANGELOG.md`，提交并 `git push origin main`（不要打 tag）。`pack_release.py --verify-cargo` 会校验 `--version` 与 `Cargo.toml` 一致，不一致会失败。
+- [ ] 手动触发 RC 构建（不发布 Release）：
+
+```bash
+gh workflow run release.yml -f version=0.3.0 -f publish=false
+```
+
+- [ ] 等成功：`gh run list --workflow release.yml --branch main -L1`，确认 `build` 三平台与 `publish` 都成功，linux-x64 glibc 守卫日志为 `glibc requirement (max): GLIBC_2.xx; allowed ceiling: 2.35`（`xx <= 35`）。
+- [ ] 下载 artifacts（`dist/`：三端 binary、latest.json、checksums.txt）：
+
+```bash
+RUN_ID=$(gh run list --workflow release.yml --branch main -L1 --json databaseId -q '.[0].databaseId')
+gh run download "$RUN_ID" -n dist -D dist
+ls -l dist
+cat dist/latest.json
+cat dist/checksums.txt
+```
+
+`-n dist` 对应 release.yml 里 `upload-artifact` 的 `name: dist`；`-D dist` 下载到本地 `dist/` 目录。
+- [ ] 真机 GUI/冒烟：在 mac / P16(Windows) / Linux 真机上分别运行 `dist` 里的对应 binary；启动、首页、设置、正常退出；核对 `dist/latest.json` 的 `version` 与三端资产的 sha256；冒烟任何一项失败就不发布，保持回退点，修好后重跑。
+- [ ] 全绿后正式发布：推送 tag（`git tag -a v0.3.0 -m "RuneNote v0.3.0"`、`git push origin v0.3.0`），或手动触发 `gh workflow run release.yml -f version=0.3.0`（`publish` 缺省为 `true`，走现有发布行为）。
+- [ ] 资产校验/R2：正式 Release 存在后，跑 `bash scripts/check_release_assets.sh 0.3.0`（§3）；同步 R2 用 `./scripts/sync_r2.sh dist runenote-release`（§4，需 `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`，不写进仓库）。
+
+> RC 阶段的 `dist/` 来自 workflow artifact，不是 GitHub Release 资产；匿名校验 `scripts/check_release_assets.sh` 在正式 Release 发布后才可用（Release 资产 URL 才存在）。
+
 ## 3. 发布资产自检
 
 - [ ] GitHub Release 页面包含：
