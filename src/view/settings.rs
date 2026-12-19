@@ -361,7 +361,12 @@ fn sync_section(s: &AppState, k: &Kit) -> El {
                     .on_press(|s: &mut AppState| {
                         apply_settings(s);
                         s.sync.test_result = Some("测试中…".into());
-                        s.sync.test_slot = Some(crate::sync::spawn_test_connection(s.config.sync.clone()));
+                        let detail = std::sync::Arc::new(std::sync::Mutex::new(None));
+                        s.sync.test_detail_slot = Some(detail.clone());
+                        s.sync.test_slot = Some(crate::sync::spawn_test_connection_with_detail(
+                            s.config.sync.clone(),
+                            detail,
+                        ));
                     }).build(k).key("sync-test"))
                 .child(Button::new("立即同步").variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
                     .on_press(|s: &mut AppState| {
@@ -386,7 +391,21 @@ fn sync_section(s: &AppState, k: &Kit) -> El {
                     )
                 }),
         );
-    if let Some(tr) = &s.sync.test_result {
+    // The detailed S3 result (object count / first key) wins over the plain count from the
+    // poll loop; both come from the same background request.
+    let detail = s
+        .sync
+        .test_detail_slot
+        .as_ref()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone());
+    if let Some(d) = detail {
+        let (msg, color) = match d {
+            Ok(info) => (format!("连接测试: {}", info.summary()), c.text_muted),
+            Err(e) => (format!("连接测试失败: {e}"), c.text_accent),
+        };
+        col_el = col_el.child(text(msg).font(k.ty.small).color(color).wrap().wrap_anywhere().key("sync-test-result"));
+    } else if let Some(tr) = &s.sync.test_result {
         col_el = col_el.child(text(format!("连接测试: {tr}")).font(k.ty.small).color(c.text_muted).key("sync-test-result"));
     }
     col_el = col_el.child(Switch::new(s.config.sync.delete_remote)
@@ -407,6 +426,22 @@ fn sync_section(s: &AppState, k: &Kit) -> El {
             })
             .build(k)
             .key("sync-hub-delete"));
+    // Kept below the action row so the buttons stay inside the dialog viewport.
+    col_el = col_el
+        .child(field_wrap(k, "忽略路径（sync.ignore）", TextInput::new(&s.edits.sync_ignore)
+            .width(None)
+            .placeholder("*.tmp, .trash/, drafts/**")
+            .on_edit(|s: &mut AppState| &mut s.edits.sync_ignore)
+            .on_change(|s: &mut AppState, _| apply_settings(s))
+            .build(k).key("settings-sync-ignore"),
+            Some("按行或逗号分隔；支持 *、?、**（如 *.tmp、.trash/、drafts/**）。命中的路径在上传、下载和删除判定中都被忽略，非法模式不会崩溃")))
+        .child(field_wrap(k, "自动同步间隔（分钟）", TextInput::new(&s.edits.sync_interval)
+            .width(None)
+            .placeholder("0")
+            .on_edit(|s: &mut AppState| &mut s.edits.sync_interval)
+            .on_change(|s: &mut AppState, _| apply_settings(s))
+            .build(k).key("settings-sync-interval"),
+            Some("0 = 关闭（仅启动时和手动同步）；非 0 时每 N 分钟自动同步一次。同步进行中不会重叠，失败后等到下一个周期再试")));
     if !s.sync.log.is_empty() {
         let mut log_col = col().w_full().gap(2.0).child(text("最近同步记录").font(k.ty.small).color(k.c.text_muted));
         for (i, line) in s.sync.log.iter().enumerate() {
@@ -439,7 +474,7 @@ fn notify_section(s: &AppState, k: &Kit) -> El {
             .placeholder("123456:ABC…")
             .on_edit(|s: &mut AppState| &mut s.edits.tg_token)
             .on_change(|s: &mut AppState, _| apply_settings(s))
-            .build(k).key("settings-tg-token"), Some("界面掩码显示，绝不写入日志；可用 RUNENOTE_TG_API_BASE 指向测试服务")))
+            .build(k).key("settings-tg-token"), Some("界面掩码显示，绝不写入日志；RUNENOTE_TG_BOT_TOKEN 非空时优先；可用 RUNENOTE_TG_API_BASE 指向测试服务")))
         .child(field_wrap(k, "Chat ID", TextInput::new(&s.edits.tg_chat_id)
             .width(None)
             .on_edit(|s: &mut AppState| &mut s.edits.tg_chat_id)
@@ -1010,6 +1045,8 @@ pub fn apply_settings(s: &mut AppState) {
     s.config.sync.secret_key = e.sync_secret_key.text.trim().to_string();
     s.config.sync.hub_url = e.sync_hub_url.text.trim().to_string();
     s.config.sync.hub_token = e.sync_hub_token.text.trim().to_string();
+    s.config.sync.ignore = crate::sync::parse_ignore_patterns(&e.sync_ignore.text);
+    s.config.sync.interval_minutes = crate::sync::parse_interval_minutes(&e.sync_interval.text);
     s.config.notify.bot_token = e.tg_token.text.trim().to_string();
     s.config.notify.chat_id = e.tg_chat_id.text.trim().to_string();
     s.config.update.url = e.update_url.text.trim().to_string();
@@ -1095,6 +1132,22 @@ mod tests {
         assert!(edits.ai_api_key.text.is_empty());
         assert!(edits.sync_secret_key.text.is_empty());
         assert!(edits.tg_token.text.is_empty());
+    }
+
+    #[test]
+    fn sync_ignore_and_interval_edits_come_from_config() {
+        let mut cfg = crate::state::Config::default();
+        cfg.sync.ignore = vec!["*.tmp".into(), "drafts/**".into()];
+        cfg.sync.interval_minutes = 15;
+        let edits = crate::state::SettingsEdits::from_config(&cfg);
+        assert_eq!(edits.sync_ignore.text, "*.tmp, drafts/**");
+        assert_eq!(edits.sync_interval.text, "15");
+        // Editing helpers feed the same config fields back.
+        assert_eq!(
+            crate::sync::parse_ignore_patterns(&edits.sync_ignore.text),
+            vec!["*.tmp".to_string(), "drafts/**".to_string()]
+        );
+        assert_eq!(crate::sync::parse_interval_minutes(&edits.sync_interval.text), 15);
     }
 
     #[test]
