@@ -62,15 +62,29 @@ pub fn render_template(template: &str, note: &str, time: &str) -> String {
     if out.is_empty() { auto_commit_message(note, time) } else { out }
 }
 
-/// One-click `git init` for a vault that is not a repository yet.
+/// Minimal `.gitignore` seeded after `git init`: internal app state and conflict copies
+/// must never be committed.
+pub const DEFAULT_GITIGNORE: &str = ".runenote/\n*.conflict-*\n";
+
+/// Create `.gitignore` when the vault has none; an existing file is never touched.
+fn ensure_gitignore(root: &Path) {
+    let path = root.join(".gitignore");
+    if path.exists() {
+        return;
+    }
+    let _ = fs::write(&path, DEFAULT_GITIGNORE);
+}
+
+/// One-click `git init` for a vault that is not a repository yet. Also seeds a minimal
+/// `.gitignore` (only when missing) so internal state and conflict copies stay out of commits.
 pub fn init_repo(root: &Path) -> Result<(), String> {
-    if is_git_repo(root) {
-        return Ok(());
+    if !is_git_repo(root) {
+        let out = git_cmd(root).args(["init", "-q"]).output().map_err(|e| format!("git init 失败: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("git init 失败: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
     }
-    let out = git_cmd(root).args(["init", "-q"]).output().map_err(|e| format!("git init 失败: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("git init 失败: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
+    ensure_gitignore(root);
     Ok(())
 }
 
@@ -249,9 +263,26 @@ mod tests {
         init_repo(&dir).unwrap();
         assert!(is_git_repo(&dir));
         assert!(dir.join(".git").exists());
-        // Idempotent: a second call keeps the existing repo.
+        // #60: init seeds a minimal .gitignore for internal state and conflict copies.
+        let ignore = fs::read_to_string(dir.join(".gitignore")).unwrap();
+        assert!(ignore.contains(".runenote/"), "{ignore:?}");
+        assert!(ignore.contains("*.conflict-*"), "{ignore:?}");
+        // Idempotent: a second call keeps the existing repo and never overwrites .gitignore.
+        fs::write(dir.join(".gitignore"), "custom.md\n").unwrap();
         init_repo(&dir).unwrap();
+        assert_eq!(fs::read_to_string(dir.join(".gitignore")).unwrap(), "custom.md\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_repo_creates_missing_gitignore_in_an_existing_repo() {
+        let repo = tmp_repo("ignore-existing");
+        assert!(is_git_repo(&repo));
+        fs::remove_file(repo.join(".gitignore")).ok();
+        init_repo(&repo).unwrap();
+        let ignore = fs::read_to_string(repo.join(".gitignore")).unwrap();
+        assert_eq!(ignore, DEFAULT_GITIGNORE);
+        let _ = fs::remove_dir_all(&repo);
     }
 
     #[test]

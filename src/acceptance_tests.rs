@@ -1983,6 +1983,18 @@ fn settings_l4_sections_render_progress_cancel_log_and_git_fields() {
     assert!(rt.find("sync-last").is_some(), "#54 last-sync label missing");
     assert_eq!(rt.state.sync.log.len(), 5);
 
+    // #51: a failed run pins an error block on top with a copy button; a clean run clears it.
+    rt.update(|s, _| s.sync.last_summary = "同步失败: GET 失败: 403 Forbidden".into());
+    rt.frame(0.0);
+    assert!(rt.find("sync-error").is_some(), "#51 error summary missing");
+    assert!(rt.find("sync-error-copy").is_some(), "#51 copy button missing");
+    rt.click("sync-error-copy");
+    let copied = rt.take_copy_request().expect("copy button must queue a clipboard write");
+    assert_eq!(copied.content().text(), "GET 失败: 403 Forbidden");
+    rt.update(|s, _| s.sync.last_summary = "同步: ↑1 ↓0 ~0 ⚠0".into());
+    rt.frame(0.0);
+    assert!(rt.find("sync-error").is_none(), "#51 error block must clear after a clean run");
+
     // Git section: template + debounce inputs and the one-click init button.
     rt.update(|s, _| s.settings_section = crate::state::SettingsSection::Git);
     rt.frame(0.0);

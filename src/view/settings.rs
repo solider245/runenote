@@ -253,7 +253,45 @@ fn ai_section(s: &AppState, k: &Kit) -> El {
 
 fn sync_section(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
-    let mut col_el = col().w_full().gap(10.0)
+    let mut col_el = col().w_full().gap(10.0);
+    // #51: a failed run stays pinned at the top until the next clean one overwrites it.
+    if let Some(err) = s.sync.last_error() {
+        let full = err.to_string();
+        let copy = full.clone();
+        col_el = col_el.child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .padding(10.0)
+                .radius(8.0)
+                .fill(c.layer_02)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(text("上次同步失败").font(k.ty.ui_medium).color(c.text_accent))
+                        .child(spacer())
+                        .child(
+                            Button::new("复制错误")
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Mini)
+                                .on_press(move |s: &mut AppState| s.copy_text(copy.clone(), "同步错误"))
+                                .build(k)
+                                .key("sync-error-copy"),
+                        ),
+                )
+                .child(
+                    text(crate::sync::truncate_error(&full, 240))
+                        .font(k.ty.small)
+                        .color(c.text_accent)
+                        .wrap()
+                        .wrap_anywhere()
+                        .key("sync-error"),
+                ),
+        );
+    }
+    col_el = col_el
         .child(heading(k, "同步中心（runenote serve）"))
         .child(field_wrap(k, "Hub URL", TextInput::new(&s.edits.sync_hub_url)
             .width(None)

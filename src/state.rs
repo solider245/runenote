@@ -792,6 +792,12 @@ impl SyncState {
         self.log.insert(0, line);
         self.log.truncate(SYNC_LOG_LEN);
     }
+
+    /// Message of the last failed run (hard error or per-file errors), read back from
+    /// `last_summary`; `None` once a clean run overwrites it.
+    pub fn last_error(&self) -> Option<&str> {
+        sync::summary_error(&self.last_summary)
+    }
 }
 
 #[derive(Default)]
