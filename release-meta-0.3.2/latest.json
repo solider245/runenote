@@ -1,0 +1,22 @@
+{
+  "releases": [
+    {
+      "version": "0.3.2",
+      "notes": "# RuneNote v0.3.2\n\n稳定收口批：AI 写回/选区动作、图片粘贴与附件同步、AI-first 检查工具、recipe 插件与路线文档，以及三端安装器/同步运维收口。\n\n## 重点\n\n- **AI 写回 / 选区**：AI 助手回答可「追加到笔记」；编辑器选中文本右键可「问 AI」或「插入旁注块」（普通 Markdown，旁注不新增数据模型/同步类型）。\n- **图片粘贴与预览**：⌘V / Ctrl+V 剪贴板图片保存到 `vault/assets/`，插入标准相对 Markdown 并本地预览；≤8 MiB、PNG、原子写、路径安全。\n- **附件同步**：Hub 与 S3（含 R2 兼容端点）同步 `assets/**` 图片附件；Hub 默认 `.md` 保持旧客户端兼容，`include_assets=1` 新协议；冲突副本不上传、删除保守。\n- **check-note**：`runenote check-note [--vault] [--json] [--all | <rel>...]` 按 `kind` 提示证据/回滚/未勾选项（只提示不阻止）。\n- **竞品分析 / 模型追踪 / 旁注**：新增 recipe 插件 `competitor-analysis`、`model-tracking` 与 `docs/recipes/marginalia.md`；`docs/ROADMAP.md` 固化总路线与三面红旗；`docs/PRODUCT-COMPARISON.md` 与 `docs/ASSETS-REMOTE.md`。\n- **安装器**：macOS/Linux 启动器动态读 `bin/current`，自动更新后快捷入口/自启仍指向当前版本；Windows VBS 启动器无黑窗。\n- **同步 / 运维**：生产 NAS Hub、三端同步/自启、恢复演练（54 文件 sha 一致）与 R2 备份副本（`notes-backup/runenote-hub/`）。\n\n## 验证\n\n- `cargo test --bin runenote`：**591 passed / 3 ignored**\n- `cargo check --bin runenote`：0 warnings\n- `scripts/run-acceptance.sh`：15 场景截图 + 插件 CLI 冒烟 + 密钥扫描全绿\n- 生产 Hub 备份恢复演练：临时端口恢复 `/health` 正常、54 个文件 sha256 与线上逐一一致\n- 三端更新 E2E：mac / P16 / Linux 见 `docs/gui-smoke-2026-12-19.md` / `docs/SYNC-DEPLOY.md`",
+      "assets": {
+        "linux-x64": {
+          "url": "https://github.com/solider245/runenote/releases/download/v0.3.2/runenote-0.3.2-linux-x64",
+          "sha256": "b12260444f3d804a3da56f7eafb42284ea36f176a2cdd68e7492b11582f33112"
+        },
+        "macos-arm64": {
+          "url": "https://github.com/solider245/runenote/releases/download/v0.3.2/runenote-0.3.2-macos-arm64",
+          "sha256": "9b6c8d06c1e07c1f7e10f2b76cea0ff83d301a855cbdd8a4b6d36f098d950eff"
+        },
+        "windows-x64": {
+          "url": "https://github.com/solider245/runenote/releases/download/v0.3.2/runenote-0.3.2-windows-x64.exe",
+          "sha256": "85625f2ba1309c6de5be946c910804ec8df6323bc62331850066b8dd78190510"
+        }
+      }
+    }
+  ]
+}

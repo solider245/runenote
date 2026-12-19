@@ -49,7 +49,16 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // Text-only pastes keep their existing behaviour (this handler ignores them).
     rune_kit::root(body, layer).on_paste_content(
         |s: &mut AppState, content: &rune::ClipboardContent, _tx: &mut rune::Tx| {
-            if let Some(image) = content.image() {
+            // While a note is open in the editor, TextArea's on_input_paste owns image paste.
+            // The root handler is only for preview/other views; skipping it here prevents a
+            // platform double delivery from saving/inserting the same image twice.
+            let editor_owns_paste = s
+                .active_tab()
+                .map(|t| t.mode == crate::state::EditorMode::Edit && s.editor_tab == Some(t.id))
+                .unwrap_or(false);
+            if !editor_owns_paste
+                && let Some(image) = content.image()
+            {
                 s.paste_image_bytes(image.png());
             }
         },

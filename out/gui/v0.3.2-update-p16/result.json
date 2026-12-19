@@ -1,0 +1,34 @@
+{
+    "status":  "PASS",
+    "versions":  {
+                     "old":  "0.3.1",
+                     "new":  "0.3.2"
+                 },
+    "current":  "0.3.2",
+    "previous":  "0.3.1",
+    "click":  {
+                  "x":  978,
+                  "y":  1118,
+                  "rel_x":  0.545,
+                  "rel_y":  0.976,
+                  "window":  {
+                                 "left":  96,
+                                 "top":  96,
+                                 "width":  1618,
+                                 "height":  1047
+                             }
+              },
+    "pid":  {
+                "old":  24988,
+                "new":  30952
+            },
+    "screenshots":  [
+                        "C:\\Users\\xiebing\\Downloads\\rn-upd-e2e-032\\01-before-click.png",
+                        "C:\\Users\\xiebing\\Downloads\\rn-upd-e2e-032\\02-after-click.png"
+                    ],
+    "error":  "",
+    "task":  "RuneNoteUpdE2E032",
+    "app_dir":  "C:\\Users\\xiebing\\Downloads\\rn-upd-e2e-032\\app",
+    "out_dir":  "C:\\Users\\xiebing\\Downloads\\rn-upd-e2e-032",
+    "timestamp":  "2026-12-19T19:44:19Z"
+}

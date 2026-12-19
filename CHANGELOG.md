@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.3 — 2026-12-20
+
+图片粘贴修复版（真实剪贴板验证发现）：同一张剪贴板图片可能被平台重复投递两次，导致生成两个 `assets/pasted-*.png` 并把两个 Markdown 链接嵌套写坏。
+
+- 编辑器聚焦时由 `TextArea.on_input_paste` 独占图片粘贴，root `on_paste_content` 不再重复处理；
+- `paste_image_bytes` 增加 6 秒内相同图片 sha256 幂等去重（重复投递安静消费，不多写文件/不重复插入）；
+- 新增单测 `duplicate_image_paste_is_deduped_within_window`；mac 隔离实例真实系统剪贴板 PNG 粘贴实测：只生成 1 个 `assets/pasted-YYYYMMDD-HHMMSS.png`，Markdown 链接完整（`![pasted image](assets/...)`）；
+- `scripts/gui-smoke/macos-update-e2e.sh` 下载阈值从写死 >50MiB 改为 >20MiB（mac 资产约 43MiB，旧阈值会误判超时）；`scripts/gui-smoke/p16-update-e2e.ps1` helper 的 `$error` 变量改名 `$helperError`（避免 PowerShell 只读自动变量冲突）。
+
+基线：`cargo test` **592 passed / 3 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（15 场景 + 插件 CLI 冒烟 + secret scan）。
+
 ## v0.3.2 — 2026-12-20
 
 基线：`cargo test` **591 passed / 3 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（15 场景 + 插件 CLI 冒烟 + secret scan，263 秒）。

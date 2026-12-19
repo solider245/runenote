@@ -63,3 +63,11 @@
 - 运维演练：NAS 生产 Hub 最新备份恢复演练通过（临时目录 54 个文件 sha256 与线上逐一匹配；恢复数据在 127.0.0.1:8799 起临时 Hub `/health` 正常，不动 8787）；备份副本上传 R2 `notes-backup/runenote-hub/` 并回读 sha 一致。
 - 安装器补丁：mac/Linux 启动器与 Linux sync service 改为每次读 `bin/current`，自动更新后无需重装也启动当前版本；Windows VBS 原已动态。
 - 发布：bump `0.3.2`，重新生成 `THIRD_PARTY_LICENSES.md`；后续发布/三端更新与附件实测记录见 `CHANGELOG.md` / `docs/SYNC-DEPLOY.md` / `docs/gui-smoke-2026-12-19.md`。
+
+
+## 追加：v0.3.3 图片粘贴修复（2026-12-20 04:0x）
+
+- 真实系统剪贴板测试发现同一图片被重复投递（3 秒后第二次），造成双文件和嵌套 Markdown；修复：编辑器聚焦时 root on_paste_content 跳过图片，`paste_image_bytes` 对相同 sha256 6 秒内幂等（新增单测）。
+- mac 本机 release 构建实测：单次粘贴只生成 1 个 `assets/pasted-20261220-035813.png`，笔记为完整 `![pasted image](assets/...)`。
+- 同时修了更新 E2E 工具两个实测 bug：macos-update-e2e.sh 阈值 >50MiB→>20MiB；p16-update-e2e.ps1 helper 的 `$error`→`$helperError`（PowerShell 只读自动变量冲突）。
+- v0.3.3 验证：cargo check 0 warnings；cargo test 592 passed / 3 ignored；acceptance 全绿。

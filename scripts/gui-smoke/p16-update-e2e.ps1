@@ -280,7 +280,7 @@ $script:oldPid = 0
 $script:newPid = 0
 $script:click = @{}
 $script:screenshots = @()
-$script:error = ''
+$script:helperError = ''
 
 function Read-Pointer {
     param([string]$Name)
@@ -307,7 +307,7 @@ function Save-HelperResult {
         current     = (Read-Pointer 'current')
         previous    = (Read-Pointer 'previous')
         screenshots = @($script:screenshots)
-        error       = $script:error
+        error       = $script:helperError
         timestamp   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     }
     $enc = [System.Text.UTF8Encoding]::new($false)
@@ -538,7 +538,7 @@ public static class RnUpdNative {
     Save-HelperResult 'PASS'
 }
 catch {
-    $script:error = $_.Exception.Message
+    $script:helperError = $_.Exception.Message
     Save-HelperResult 'FAIL'
 }
 finally {

@@ -2051,6 +2051,9 @@ pub struct AppState {
     pub preview_cache: std::cell::RefCell<PreviewCache>,
     /// Shared image cache for Markdown previews (Rune decodes files off-thread).
     pub image_cache: std::rc::Rc<rune::ImageCache>,
+    /// Last successfully pasted image digest + monotonic time; suppresses duplicate paste
+    /// deliveries for the same clipboard image within a short window.
+    pub last_image_paste: Option<([u8; 32], std::time::Instant)>,
     /// Text queued for the OS clipboard; flushed to `Tx::copy` on the next poll tick.
     pub clipboard_copy: Option<String>,
     /// Set by `⌘⇧V` / the "从剪贴板新建笔记" command; `poll` performs the async
@@ -2327,6 +2330,7 @@ impl AppState {
             // The real runtime replaces this cache with a waker-backed one in `AppSpec::setup`;
             // headless runs and tests keep the no-op waker.
             image_cache: std::rc::Rc::new(rune::ImageCache::new(std::sync::Arc::new(|| {}))),
+            last_image_paste: None,
             clipboard_copy: None,
             clipboard_new_pending: false,
             preview_full: false,
@@ -3022,6 +3026,24 @@ impl AppState {
     /// Returns true when the image was saved and the link inserted; every failure
     /// (no note, oversized, write error) only toasts and leaves the app usable.
     pub fn paste_image_bytes(&mut self, png: &[u8]) -> bool {
+        // Some platform paths can deliver the same clipboard image paste twice (e.g. the
+        // focused field + root handler or a delayed native duplicate); suppress an identical
+        // image within 6 seconds so one paste always produces one asset + one Markdown link.
+        use sha2::{Digest, Sha256};
+        let digest: [u8; 32] = {
+            let mut hasher = Sha256::new();
+            hasher.update(png);
+            let out = hasher.finalize();
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&out);
+            arr
+        };
+        if let Some((last_digest, at)) = self.last_image_paste
+            && last_digest == digest
+            && at.elapsed().as_secs() < 6
+        {
+            return true;
+        }
         if png.len() > assets::MAX_PASTED_IMAGE_BYTES {
             self.set_toast(format!(
                 "图片超过 {} MiB，未粘贴",
@@ -3066,6 +3088,7 @@ impl AppState {
         }
         self.tabs[idx].dirty = true;
         if self.save_tab_if_dirty(idx) {
+            self.last_image_paste = Some((digest, std::time::Instant::now()));
             self.set_toast(format!("已粘贴图片 {asset_rel}"));
             true
         } else {
@@ -7673,5 +7696,16 @@ mod image_paste_tests {
         assert!(!s.paste_image_bytes(&png_bytes()));
         assert!(s.toast.as_deref().unwrap().contains("粘贴图片失败"), "{:?}", s.toast);
         assert_eq!(fs::read_to_string(root(&s).join("note.md")).unwrap(), "body");
+    }
+
+    #[test]
+    fn duplicate_image_paste_is_deduped_within_window() {
+        let mut s = with_note("note.md", "body");
+        assert!(s.paste_image_bytes(&png_bytes()));
+        assert!(s.paste_image_bytes(&png_bytes()), "duplicate is consumed quietly");
+        let tab = s.active_tab().unwrap();
+        assert_eq!(tab.draft.matches("![pasted image]").count(), 1, "{}", tab.draft);
+        let files: Vec<_> = fs::read_dir(root(&s).join("assets")).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1, "one asset for one paste");
     }
 }

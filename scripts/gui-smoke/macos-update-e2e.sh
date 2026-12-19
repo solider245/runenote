@@ -8,7 +8,7 @@
 #     because that is where the real update E2E runs. Override with --app-dir or
 #     RUNENOTE_APP_DIR (tests / a throwaway copy).
 #   - It stops the running runenote-<old>, starts that same binary, waits for
-#     bin/runenote-<new> to be downloaded (> 50 MB, stable size), raises the window,
+#     bin/runenote-<new> to be downloaded (> 20 MB, stable size), raises the window,
 #     presses cmd+, and Escape (a modal Settings page blocks the status bar),
 #     clicks the update chip at (bounds.x + relX*w, bounds.y + relY*h), and waits
 #     for bin/current to switch to <new>.
@@ -420,7 +420,7 @@ fi
 info "window list -> $WINDOWS_TXT"
 
 # ---------------------------------------------------------------- wait download
-info "waiting for $NEW_BIN (> 50 MB and stable across two 2 s samples) ..."
+info "waiting for $NEW_BIN (> 20 MB and stable across two 2 s samples) ..."
 LAST_SIZE=-1
 STABLE=0
 SIZE=0
@@ -428,7 +428,7 @@ _i=0
 while [ "$_i" -lt "$DOWNLOAD_WAIT" ]; do
   if [ -f "$NEW_BIN" ]; then
     SIZE="$(stat -f%z "$NEW_BIN" 2>/dev/null || echo 0)"
-    if [ "$SIZE" -gt 52428800 ]; then
+    if [ "$SIZE" -gt 20971520 ]; then
       if [ "$LAST_SIZE" -ge 0 ] && [ "$SIZE" -eq "$LAST_SIZE" ]; then
         STABLE=1
         break
@@ -440,7 +440,7 @@ while [ "$_i" -lt "$DOWNLOAD_WAIT" ]; do
   _i=$((_i + 2))
 done
 if [ "$STABLE" -ne 1 ]; then
-  record FAIL "runenote-$NEW_VERSION was not downloaded and stable (> 50 MB) within ${DOWNLOAD_WAIT}s"
+  record FAIL "runenote-$NEW_VERSION was not downloaded and stable (> 20 MB) within ${DOWNLOAD_WAIT}s"
   finish
 fi
 
