@@ -720,6 +720,78 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // L3 ⌘F: the find bar also offers a replacement field and 替换 / 全部替换 buttons;
+    // empty queries and no-match presses are harmless.
+    #[test]
+    fn find_bar_has_replace_input_and_buttons() {
+        let (root, mut rt) = runtime("find-replace-ui");
+        rt.key(rune::KeyEvent { key: rune::Key::Command('f'), mods: rune::Mods::CMD });
+        rt.frame(0.0);
+        assert!(rt.find("find-bar").is_some());
+        assert!(rt.find("find-replace-input").is_some());
+        assert!(rt.find("find-replace").is_some());
+        assert!(rt.find("find-replace-all").is_some());
+
+        // Empty query: both buttons are no-ops.
+        rt.click("find-replace");
+        rt.click("find-replace-all");
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs[0].draft, "# A\n\n紫水晶\n");
+        assert!(!rt.state.tabs[0].dirty);
+
+        // No match: still no crash, the buffer stays and a toast explains it.
+        rt.update(|s, _| {
+            s.find.query.text = "zzz".into();
+            s.find.query.anchor = 3;
+            s.find.query.focus = 3;
+        });
+        rt.frame(0.0);
+        rt.click("find-replace");
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs[0].draft, "# A\n\n紫水晶\n");
+        assert_eq!(rt.state.toast.as_deref(), Some("没有可替换的匹配"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L3: replace-current then replace-all edit the buffer, keep the tab dirty and keep the
+    // counter in step (the normal save path is untouched).
+    #[test]
+    fn find_replace_current_and_all_update_the_editor_buffer() {
+        let (root, mut rt) = runtime("find-replace-apply");
+        rt.update(|s, _| {
+            s.tabs[0].draft = "foo foo\n".into();
+            s.load_editor_for_active();
+        });
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent { key: rune::Key::Command('f'), mods: rune::Mods::CMD });
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            s.find.query.text = "foo".into();
+            s.find.query.anchor = 3;
+            s.find.query.focus = 3;
+            s.find.replace.text = "bar".into();
+            s.find.replace.anchor = 3;
+            s.find.replace.focus = 3;
+        });
+        rt.frame(0.0);
+        assert_eq!(element_text(&rt, "find-count"), "1/2");
+
+        rt.click("find-replace");
+        rt.frame(0.0);
+        assert_eq!(rt.state.editor.text, "bar foo\n");
+        assert_eq!(rt.state.tabs[0].draft, "bar foo\n");
+        assert!(rt.state.tabs[0].dirty, "替换后标签标记为 dirty");
+        assert_eq!(element_text(&rt, "find-count"), "1/1");
+
+        rt.click("find-replace-all");
+        rt.frame(0.0);
+        assert_eq!(rt.state.editor.text, "bar bar\n");
+        assert_eq!(rt.state.tabs[0].draft, "bar bar\n");
+        assert!(rt.state.find.matches.is_empty());
+        assert_eq!(element_text(&rt, "find-count"), "0/0");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // #77: empty vault 首屏显示「新建第一篇笔记」CTA，点它能新建笔记。
     #[test]
     fn empty_vault_shows_new_first_note_cta() {
