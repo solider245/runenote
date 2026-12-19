@@ -52,9 +52,10 @@ rollback: ""
    printf '%s' '{"action":"publish","note":{"path":"ledger/2026-12-19-x.md","title":"变更：OpenClash 节点切换","content":"<ledger 正文>","frontmatter":{"kind":"ledger"}},"config":{"notebook":"03"},"dry_run":true}' | python3 main.py
    ```
    预期：`{"ok":true,"message":"dry-run: 将发布 变更：OpenClash 节点切换 到 notebook 03",...}`。
-4. 真实发布（去掉 `dry_run`）：
+4. 真实发布（先 `--dry-run` 确认，再去掉 `--dry-run`；默认 notebook 为 `03`，可在 `app_dir/plugin-data/edgeever-publish/config.json` 改 `notebook`）：
    ```bash
-   runenote publish edgeever-publish ledger/2026-12-19-x.md --notebook 03
+   runenote publish edgeever-publish ledger/2026-12-19-x.md --dry-run
+   runenote publish edgeever-publish ledger/2026-12-19-x.md
    ```
    或直接走 stdin JSON 协议，`config.notebook` 为 `"03"`（映射 `03-变更与事故`）。
 

@@ -16,6 +16,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,9 @@ pub const PLUGIN_API: u32 = 1;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Upper bound for `timeout_secs` (an hour is plenty for a note action).
 pub const MAX_TIMEOUT_SECS: u64 = 3600;
+/// Cap on captured stdout/stderr per plugin invocation (8 MiB); excess is drained
+/// and rejected instead of growing memory without bound.
+const MAX_PLUGIN_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 const ALLOWED_TYPES: [&str; 3] = ["recipe", "publish", "command"];
 const ALLOWED_PERMISSIONS: [&str; 4] = ["vault.read", "vault.write", "net", "process"];
@@ -247,11 +251,14 @@ pub fn scan_plugins(app_dir: &Path) -> Vec<PluginEntry> {
     entries
 }
 
-pub fn load_plugins_state(app_dir: &Path) -> PluginsState {
-    fs::read_to_string(plugins_state_path(app_dir))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+pub fn load_plugins_state(app_dir: &Path) -> Result<PluginsState, String> {
+    let path = plugins_state_path(app_dir);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PluginsState::default()),
+        Err(e) => return Err(format!("无法读取 {}: {e}", path.display())),
+    };
+    serde_json::from_str(&text).map_err(|e| format!("{} 不是有效 JSON: {e}", path.display()))
 }
 
 pub fn save_plugins_state(app_dir: &Path, state: &PluginsState) -> Result<(), String> {
@@ -268,7 +275,7 @@ pub fn plugin_enabled(state: &PluginsState, id: &str) -> bool {
 
 /// Turn a plugin on or off and persist the sorted `enabled` list.
 pub fn set_enabled(app_dir: &Path, id: &str, enabled: bool) -> Result<(), String> {
-    let mut state = load_plugins_state(app_dir);
+    let mut state = load_plugins_state(app_dir)?;
     state.enabled.retain(|existing| existing != id);
     if enabled {
         state.enabled.push(id.to_string());
@@ -382,16 +389,25 @@ pub fn run_plugin(
         .stderr
         .take()
         .ok_or_else(|| "无法读取插件 stderr".to_string())?;
-    let stdout_reader = thread::spawn(move || read_all(stdout));
-    let stderr_reader = thread::spawn(move || read_all(stderr));
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let _stdout_reader = thread::spawn(move || {
+        let _ = stdout_tx.send(read_capped(stdout, MAX_PLUGIN_OUTPUT_BYTES));
+    });
+    let _stderr_reader = thread::spawn(move || {
+        let _ = stderr_tx.send(read_capped(stderr, MAX_PLUGIN_OUTPUT_BYTES));
+    });
 
     let payload_text = serde_json::to_string(&payload)
         .map_err(|e| format!("无法序列化插件输入: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        // A plugin may exit before reading everything; that is reported via its
-        // exit status / output, not as a broken-pipe panic here.
-        let _ = stdin.write_all(payload_text.as_bytes());
-        let _ = stdin.flush();
+        // Write stdin on its own thread so a plugin that fills stdout before reading
+        // stdin cannot deadlock the host. A plugin may also exit early: that is
+        // reported via its exit status / output, not as a broken-pipe panic here.
+        let _stdin_writer = thread::spawn(move || {
+            let _ = stdin.write_all(payload_text.as_bytes());
+            let _ = stdin.flush();
+        });
     }
 
     let timeout = Duration::from_secs(
@@ -420,8 +436,30 @@ pub fn run_plugin(
         thread::sleep(Duration::from_millis(10));
     };
 
-    let stdout = String::from_utf8_lossy(&stdout_reader.join().unwrap_or_default()).to_string();
-    let stderr = String::from_utf8_lossy(&stderr_reader.join().unwrap_or_default()).to_string();
+    if timed_out {
+        // Do not join reader threads here: a grandchild can keep a pipe open and block
+        // the join forever. Wait briefly for stderr, then return the timeout error.
+        let stderr_summary = stderr_rx
+            .recv_timeout(Duration::from_millis(200))
+            .ok()
+            .map(|(bytes, _)| summarize_stderr(&String::from_utf8_lossy(&bytes)))
+            .unwrap_or_default();
+        let suffix = if stderr_summary.is_empty() {
+            String::new()
+        } else {
+            format!("：{stderr_summary}")
+        };
+        return Err(format!("插件执行超时（{} 秒）{suffix}", timeout.as_secs()));
+    }
+    let (stdout_bytes, stdout_truncated) = match stdout_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(read) => read,
+        Err(_) => return Err("插件 stdout 管道在进程结束后仍未关闭".to_string()),
+    };
+    let (stderr_bytes, stderr_truncated) = stderr_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
     let stderr_suffix = {
         let summary = summarize_stderr(&stderr);
         if summary.is_empty() {
@@ -430,10 +468,10 @@ pub fn run_plugin(
             format!("：{summary}")
         }
     };
-    if timed_out {
+    if stdout_truncated || stderr_truncated {
         return Err(format!(
-            "插件执行超时（{} 秒）{stderr_suffix}",
-            timeout.as_secs()
+            "插件输出超过 {} MiB 上限{stderr_suffix}",
+            MAX_PLUGIN_OUTPUT_BYTES / (1024 * 1024)
         ));
     }
     let Some(status) = status else {
@@ -473,10 +511,29 @@ pub fn run_plugin(
     Ok(value)
 }
 
-fn read_all(mut reader: impl Read) -> Vec<u8> {
-    let mut buffer = Vec::new();
-    let _ = reader.read_to_end(&mut buffer);
-    buffer
+fn read_capped(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if kept.len() < limit {
+                    let take = (limit - kept.len()).min(n);
+                    kept.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (kept, truncated)
 }
 
 fn exit_label(status: &std::process::ExitStatus) -> String {
@@ -531,11 +588,11 @@ fn redact_secrets(text: &str) -> String {
 }
 
 fn note_full_path(vault: &Path, note_path: &str) -> Result<PathBuf, String> {
-    let raw = Path::new(note_path);
+    let raw = Path::new(note_path.trim());
     if raw.is_absolute() {
-        return Ok(raw.to_path_buf());
+        return Err(format!("非法笔记路径（必须是 vault 内相对路径）: {note_path}"));
     }
-    let rel = note_path.trim_start_matches("./");
+    let rel = note_path.trim().trim_start_matches("./");
     crate::vault::note_path(vault, rel).ok_or_else(|| format!("非法笔记路径: {note_path}"))
 }
 
@@ -592,7 +649,7 @@ pub fn publish_note(
     if !manifest.types.iter().any(|kind| kind == "publish") {
         return Err(format!("插件 {id} 不支持 publish 类型"));
     }
-    let state = load_plugins_state(app_dir);
+    let state = load_plugins_state(app_dir)?;
     if !plugin_enabled(&state, &manifest.id) {
         return Err(format!(
             "插件未启用: {}（先 runenote plugins enable {}）",
@@ -810,7 +867,10 @@ fn cmd_plugins(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
 fn cmd_list(args: &[String], app_dir: &Path) -> i32 {
     let json = has_flag(args, "--json");
     let entries = scan_plugins(app_dir);
-    let state = load_plugins_state(app_dir);
+    let state = match load_plugins_state(app_dir) {
+        Ok(state) => state,
+        Err(error) => return error_exit(json, &error),
+    };
     if json {
         let items: Vec<serde_json::Value> = entries
             .iter()
@@ -942,22 +1002,31 @@ fn cmd_test(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
 }
 
 fn cmd_toggle(args: &[String], app_dir: &Path, enabled: bool) -> i32 {
+    let json = has_flag(args, "--json");
     let Some(id) = positionals(args).first().copied() else {
-        return usage_error("用法: runenote plugins enable|disable <id>");
+        return usage_error("用法: runenote plugins enable|disable <id> [--json]");
     };
     match resolve_plugin(app_dir, id) {
         Ok((_, manifest)) => match set_enabled(app_dir, &manifest.id, enabled) {
             Ok(()) => {
-                println!(
-                    "{} {}",
-                    if enabled { "已启用" } else { "已禁用" },
-                    manifest.id
-                );
+                if json {
+                    print_json(&serde_json::json!({
+                        "ok": true,
+                        "id": manifest.id,
+                        "enabled": enabled,
+                    }));
+                } else {
+                    println!(
+                        "{} {}",
+                        if enabled { "已启用" } else { "已禁用" },
+                        manifest.id
+                    );
+                }
                 0
             }
-            Err(error) => error_exit(false, &error),
+            Err(error) => error_exit(json, &error),
         },
-        Err(error) => error_exit(false, &error),
+        Err(error) => error_exit(json, &error),
     }
 }
 
@@ -1007,7 +1076,10 @@ fn cmd_run(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
     if !manifest.types.iter().any(|kind| kind == "command") {
         return error_exit(json, &format!("插件 {id} 不支持 command 类型"));
     }
-    let state = load_plugins_state(app_dir);
+    let state = match load_plugins_state(app_dir) {
+        Ok(state) => state,
+        Err(error) => return error_exit(json, &error),
+    };
     if !plugin_enabled(&state, &manifest.id) {
         return error_exit(
             json,
@@ -1221,12 +1293,12 @@ print(json.dumps({"ok": True, "detail": data}))
     #[test]
     fn enable_disable_persists_to_plugins_json() {
         let app = tmp("state");
-        assert!(load_plugins_state(&app).enabled.is_empty());
-        assert!(load_plugins_state(&app).bindings.is_empty());
+        assert!(load_plugins_state(&app).unwrap().enabled.is_empty());
+        assert!(load_plugins_state(&app).unwrap().bindings.is_empty());
 
         set_enabled(&app, "beta", true).unwrap();
         set_enabled(&app, "alpha", true).unwrap();
-        let state = load_plugins_state(&app);
+        let state = load_plugins_state(&app).unwrap();
         assert_eq!(state.enabled, vec!["alpha", "beta"]);
         assert!(plugin_enabled(&state, "alpha"));
 
@@ -1235,7 +1307,7 @@ print(json.dumps({"ok": True, "detail": data}))
         assert!(raw.contains("\"bindings\""));
 
         set_enabled(&app, "alpha", false).unwrap();
-        let state = load_plugins_state(&app);
+        let state = load_plugins_state(&app).unwrap();
         assert_eq!(state.enabled, vec!["beta"]);
         assert!(!plugin_enabled(&state, "alpha"));
     }
@@ -1472,5 +1544,39 @@ print(json.dumps({"ok": True, "message": "from the last line"}))
         )
         .unwrap();
         assert_eq!(output["message"], "from the last line");
+    }
+
+    #[test]
+    fn publish_rejects_absolute_and_escaping_note_paths() {
+        let app = tmp("publish-path");
+        mock_plugin(&app, "echo-publish", ECHO_SCRIPT, "");
+        set_enabled(&app, "echo-publish", true).unwrap();
+        let vault = tmp("publish-path-vault");
+        let absolute = vault.join("note.md");
+        let error = publish_note(&app, &vault, "echo-publish", absolute.to_str().unwrap(), true)
+            .unwrap_err();
+        assert!(error.contains("非法笔记路径"), "{error}");
+        let error = publish_note(&app, &vault, "echo-publish", "../outside.md", true).unwrap_err();
+        assert!(error.contains("非法笔记路径"), "{error}");
+    }
+
+    #[test]
+    fn corrupt_plugins_json_returns_error_and_refuses_toggle() {
+        let app = tmp("corrupt-state");
+        write(&plugins_state_path(&app), "{not json");
+        let error = load_plugins_state(&app).unwrap_err();
+        assert!(error.contains("不是有效 JSON"), "{error}");
+        let error = set_enabled(&app, "alpha", true).unwrap_err();
+        assert!(error.contains("不是有效 JSON"), "{error}");
+    }
+
+    #[test]
+    fn read_capped_truncates_and_flags_excess_output() {
+        let (bytes, truncated) = read_capped(&b"abcdef"[..], 3);
+        assert_eq!(bytes, b"abc");
+        assert!(truncated);
+        let (bytes, truncated) = read_capped(&b"abc"[..], 3);
+        assert_eq!(bytes, b"abc");
+        assert!(!truncated);
     }
 }

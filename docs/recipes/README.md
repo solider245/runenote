@@ -20,7 +20,7 @@ recipe 的核心价值：让重复场景（竞品分析、变更台账、故障�
 2. **新建笔记**：在「从模板新建」或 CLI `runenote template new <name>` 里选 recipe 的模板（如 `report`），得到带 frontmatter 的骨架。
 3. **喂提示词**：把 `prompts/<id>.md` 的内容连同收集的材料一起发给 AI（AI 面板可自动拼进系统提示词）。
 4. **填内容**：AI 按模板小节产出 Markdown；你复核证据、补全 `evidence`、`rollback` 等字段。
-5. **自查**：用 `runenote check-note <path>` 风格的检查（缺 evidence、缺 rollback、未勾选待办等只提示，不阻止保存）。
+5. **自查**：对照模板小节与证据要求人工/AI 检查（`check-note` 检查命令尚未实现，规划见插件方案 §2.1）。
 6. **导出/发布**：如有 publish 插件（如 `edgeever-publish`），用 `runenote publish <id> <note-path>` 推到目标系统；否则复制 Markdown 即可。
 
 ## 模板与插件发现顺序

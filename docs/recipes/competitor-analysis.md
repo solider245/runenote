@@ -40,10 +40,11 @@
    只分析这两个竞品，每条关键信息在 `证据` 小节标明出处与时间。
    ```
 4. **复核与补全**：检查 `一句话结论` 是否超三句话；`证据` 小节每条是否有来源/时间；`后续` 是否用 `- [ ] #编号 ★ 条目` 格式。
-5. **自查**：`runenote check-note reports/competitor-<...>.md`（缺 evidence、未勾选待办等只输出提示，不阻止保存）。
-6. **可选发布**：如需沉进 EdgeEver，用 `edgeever-publish` 插件：
+5. **自查**：对照模板小节与证据要求人工/AI 检查（`check-note` 检查命令尚未实现，规划见插件方案 §2.1）。
+6. **可选发布**：如需沉进 EdgeEver，用 `edgeever-publish` 插件（默认 notebook 为 `03`；可在 `app_dir/plugin-data/edgeever-publish/config.json` 改 `notebook`）：
    ```bash
-   runenote publish edgeever-publish reports/competitor-<...>.md --notebook 03
+   runenote publish edgeever-publish reports/competitor-<...>.md --dry-run
+   runenote publish edgeever-publish reports/competitor-<...>.md
    ```
 
 ## 证据与验收要求

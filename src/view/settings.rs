@@ -563,7 +563,7 @@ fn git_history_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 fn plugins_section(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let dir = crate::plugins::plugins_dir(&s.app_dir);
-    let plugin_state = crate::plugins::load_plugins_state(&s.app_dir);
+    let plugin_state = crate::plugins::load_plugins_state(&s.app_dir).unwrap_or_default();
     let mut page = col()
         .w_full()
         .gap(10.0)

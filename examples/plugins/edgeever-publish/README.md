@@ -19,6 +19,8 @@ RuneNote `publish` 类型参考插件。读取 stdin 上的笔记 JSON，通过 
 
 配置值由运行层存入 `app_dir/plugin-data/edgeever-publish/config.json`，插件通过 stdin 的 `config` 字段接收。
 
+> `plugin.json` 里的 `dry_run: true` 表示该插件支持 dry-run（能力元信息）；实际是否干跑由 `runenote publish ... --dry-run` 传入的 `dry_run` 决定。
+
 ## Token 来源（只写路径/变量名，绝不打印 token 值）
 
 真实发布需要 EdgeEver API token，按优先级读取：
@@ -64,7 +66,7 @@ printf '%s' '{"action":"publish","note":{"path":"reports/change-ledger.md","titl
 出错示例：
 
 ```json
-{"ok":false,"error":"缺少 EdgeEver token：请设置环境变量 EDGEEVER_TOKEN，或写入 /home/solider245/.config/alma/secrets/edgeever.env"}
+{"ok":false,"error":"缺少 EdgeEver token：请设置环境变量 EDGEEVER_TOKEN，或写入 ~/.config/alma/secrets/edgeever.env"}
 ```
 
 ## 安装：复制到 app_dir/plugins

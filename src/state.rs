@@ -3087,11 +3087,11 @@ mod ui_robust_tests {
         assert!(s.plugins[0].errors.is_empty());
 
         s.set_plugin_enabled("demo", true);
-        assert!(crate::plugins::load_plugins_state(&s.app_dir)
+        assert!(crate::plugins::load_plugins_state(&s.app_dir).unwrap()
             .enabled
             .contains(&"demo".to_string()));
         s.set_plugin_enabled("demo", false);
-        assert!(crate::plugins::load_plugins_state(&s.app_dir).enabled.is_empty());
+        assert!(crate::plugins::load_plugins_state(&s.app_dir).unwrap().enabled.is_empty());
         assert!(s.toast.as_deref().unwrap_or("").contains("停用"));
 
         // A broken manifest still shows up (with its errors) instead of vanishing.
