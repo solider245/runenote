@@ -4,7 +4,9 @@
 use rune::{El, ScrollSpec, TextStyle, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Markdown, SegmentedControl, TextArea, TextAreaMetrics, TextInput};
 
-use crate::state::{AppState, EditorMode};
+use crate::state::{
+    AppState, EditorMode, PreviewKey, PreviewTheme, preview_source_hash,
+};
 use crate::vault::wikilinks_to_markdown;
 
 /// Notes larger than this are truncated in the preview; the full text stays available
@@ -57,7 +59,34 @@ fn editor_kit(k: &Kit, s: &AppState) -> Kit {
     ek
 }
 
-pub fn build(s: &AppState, k: &Kit) -> El {
+/// Approximate content width of the preview pane in points, derived from the window width and
+/// the side panels. Only used as a cache-key dimension: any change that can reflow the
+/// preview (window resize, sidebar drag, focus mode) changes it.
+pub fn preview_width(s: &AppState, window_width: f32) -> u32 {
+    let side = if s.focus_mode { 0.0 } else { s.left_width + s.right_width + 2.0 };
+    // 40 ribbon + 24 px preview padding on each side.
+    let w = window_width - side - 40.0 - 48.0;
+    if !w.is_finite() || w <= 0.0 { 0 } else { w.round() as u32 }
+}
+
+/// Cache key for the active preview tab (#63): `(rel, mtime, width, theme)` plus the expanded
+/// flag and a hash of the draft so unsaved edits also invalidate.
+pub fn preview_key(s: &AppState, tab: &crate::state::Tab, window_width: f32, dark: bool) -> PreviewKey {
+    PreviewKey {
+        rel: tab.note_path.clone(),
+        mtime: s.note_mtime(&tab.note_path),
+        width: preview_width(s, window_width),
+        theme: PreviewTheme::new(
+            dark,
+            s.config.editor_font_size,
+            s.config.editor_line_height,
+        ),
+        expanded: s.preview_full,
+        source_hash: preview_source_hash(&tab.draft),
+    }
+}
+
+pub fn build(s: &AppState, k: &Kit, window_width: f32, dark: bool) -> El {
     let c = &k.c;
     let mut pane = col()
         .key("center")
@@ -160,11 +189,22 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                 }
                 EditorMode::Preview => {
                     let (source, truncated) = preview_source(&tab.draft, s.preview_full);
-                    let md = wikilinks_to_markdown(source);
-                    let rendered = Markdown::new(md)
-                        .on_link(|s: &mut AppState, url| s.handle_link(url))
-                        .build(k)
-                        .key("preview");
+                    // #63: reuse the rendered tree when nothing that affects it changed.
+                    let key = preview_key(s, tab, window_width, dark);
+                    // Scope the borrow: the match below inserts on a miss.
+                    let cached = { s.preview_cache.borrow_mut().get(&key, source) };
+                    let rendered = match cached {
+                        Some(hit) => hit,
+                        None => {
+                            let md = wikilinks_to_markdown(source);
+                            let el = Markdown::new(md)
+                                .on_link(|s: &mut AppState, url| s.handle_link(url))
+                                .build(k)
+                                .key("preview");
+                            s.preview_cache.borrow_mut().insert(key, source.to_string(), el.clone());
+                            el
+                        }
+                    };
                     let mut body = col().key("preview-body").w_full().gap(12.0);
                     if truncated {
                         let notice = preview_truncated_notice(tab.draft.len(), source.len());

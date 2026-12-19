@@ -828,7 +828,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rune::TextEdit;
+use rune::{El, TextEdit};
 
 use crate::ai::{AiMessage, AiTask};
 use crate::mcp::{self, McpServer, McpStatus};
@@ -1368,6 +1368,155 @@ pub fn retain_existing_bodies(
     before - cache.len()
 }
 
+/// Resolved look of a Markdown preview: theme plus the editor font metrics that reach the
+/// Markdown style. Every field is part of [`PreviewKey`], so a theme or font-size change
+/// invalidates cached renders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PreviewTheme {
+    pub dark: bool,
+    pub font_size_bits: u32,
+    pub line_height_bits: u32,
+}
+
+impl PreviewTheme {
+    pub fn new(dark: bool, font_size: f32, line_height: f32) -> Self {
+        Self { dark, font_size_bits: font_size.to_bits(), line_height_bits: line_height.to_bits() }
+    }
+}
+
+/// Key of one rendered preview (#63): note path, file mtime, available width, resolved
+/// theme/style, expanded state and a hash of the source text.
+///
+/// `mtime` catches external edits to a clean note; `source_hash` catches unsaved draft edits
+/// (which leave the file mtime untouched). [`PreviewCache::get`] additionally compares the
+/// exact source, so a hash collision can never serve the wrong render.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PreviewKey {
+    pub rel: String,
+    pub mtime: u128,
+    pub width: u32,
+    pub theme: PreviewTheme,
+    pub expanded: bool,
+    pub source_hash: u64,
+}
+
+/// FNV-1a over the preview source: cheap enough to run every frame and stable across builds.
+pub fn preview_source_hash(source: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in source.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+struct PreviewEntry {
+    /// Exact source the tree was rendered from (guards against hash collisions).
+    source: String,
+    el: El,
+}
+
+/// Bounded cache of rendered preview trees (#63).
+///
+/// The Markdown widget cannot memoize its output while a link handler is installed, so
+/// re-parsing the same note every frame is the expensive part of the preview. A hit clones
+/// the previously rendered tree (cheap: `El` is a shallow, `Rc`-backed tree) instead of
+/// re-parsing. Capacity-bounded so a long session cannot grow it without limit.
+pub struct PreviewCache {
+    entries: std::collections::HashMap<PreviewKey, PreviewEntry>,
+    order: std::collections::VecDeque<PreviewKey>,
+    capacity: usize,
+    hits: u64,
+    misses: u64,
+}
+
+impl PreviewCache {
+    pub const DEFAULT_CAPACITY: usize = 8;
+
+    pub fn new() -> Self {
+        Self::with_capacity(Self::DEFAULT_CAPACITY)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            capacity: capacity.max(1),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    #[cfg(test)]
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    /// The cached tree for `key`, if one was rendered from exactly `source`.
+    pub fn get(&mut self, key: &PreviewKey, source: &str) -> Option<El> {
+        let hit = self.entries.get(key).filter(|e| e.source == source).map(|e| e.el.clone());
+        if hit.is_some() {
+            self.hits += 1;
+            self.touch(key);
+        } else {
+            self.misses += 1;
+        }
+        hit
+    }
+
+    pub fn insert(&mut self, key: PreviewKey, source: String, el: El) {
+        if self.entries.insert(key.clone(), PreviewEntry { source, el }).is_some() {
+            self.touch(&key);
+        } else {
+            self.order.push_back(key);
+        }
+        while self.len() > self.capacity {
+            let Some(oldest) = self.order.pop_front() else { break };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn touch(&mut self, key: &PreviewKey) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            if let Some(k) = self.order.remove(pos) {
+                self.order.push_back(k);
+            }
+        }
+    }
+
+    /// Drop every render of one note (save, delete, rename).
+    pub fn invalidate_rel(&mut self, rel: &str) {
+        self.entries.retain(|k, _| k.rel != rel);
+        self.order.retain(|k| k.rel != rel);
+    }
+
+    /// Drop everything (vault switch, external refresh, theme reset).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
+impl Default for PreviewCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct McpForm {
     pub open: bool,
     /// Name of the server being edited; `None` while creating a new one.
@@ -1516,6 +1665,9 @@ pub struct AppState {
     pub note_menu_target: Option<String>,
     /// Parsed note bodies keyed by rel path, invalidated by (mtime, size) or explicit clears.
     pub body_cache: std::collections::HashMap<String, BodyCacheEntry>,
+    /// Rendered Markdown previews keyed by note/mtime/width/theme/source (#63). Interior
+    /// mutability because `view` takes `&AppState` but fills the cache on a miss.
+    pub preview_cache: std::cell::RefCell<PreviewCache>,
     /// Text queued for the OS clipboard; flushed to `Tx::copy` on the next poll tick.
     pub clipboard_copy: Option<String>,
     /// Set by `⌘⇧V` / the "从剪贴板新建笔记" command; `poll` performs the async
@@ -1642,6 +1794,7 @@ impl AppState {
             note_menu_open: false,
             note_menu_target: None,
             body_cache: std::collections::HashMap::new(),
+            preview_cache: std::cell::RefCell::new(PreviewCache::new()),
             clipboard_copy: None,
             clipboard_new_pending: false,
             preview_full: false,
@@ -1718,6 +1871,7 @@ impl AppState {
         self.persist_config();
         self.refresh_git_state();
         self.body_cache.clear();
+        self.preview_cache.borrow_mut().clear();
         self.vault_sig = Some(scan_signature(path));
         self.refresh_search();
         if self.tabs.is_empty() {
@@ -1747,6 +1901,8 @@ impl AppState {
         vault::cleanup_stale_tmp_files(&root, std::time::SystemTime::now(), vault::TMP_FILE_MAX_AGE);
         // #70: keep valid cached bodies, drop entries for notes that disappeared.
         retain_existing_bodies(&mut self.body_cache, &notes);
+        // #63: an external refresh can change any note's mtime/content; drop rendered previews.
+        self.preview_cache.borrow_mut().clear();
         if let Some(v) = &mut self.vault {
             v.notes = notes;
             v.dirs = dirs;
@@ -2081,6 +2237,7 @@ impl AppState {
     }
 
     pub fn delete_note(&mut self, rel: &str) {
+        self.preview_cache.borrow_mut().invalidate_rel(rel);
         let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
         match vault::trash_note(&root, rel) {
             Ok(trashed) => {
@@ -2113,6 +2270,7 @@ impl AppState {
                 tab.recount();
                 let t = tab.id;
                 self.body_cache.remove(&rel);
+                self.preview_cache.borrow_mut().invalidate_rel(&rel);
                 if Some(t) == self.editor_tab {
                     self.last_edit_time = None;
                 }
@@ -2205,6 +2363,16 @@ impl AppState {
             Some(t) => t.draft.clone(),
             None => String::new(),
         }
+    }
+
+    /// Modification time of a note as recorded by the last vault scan (0 when unknown).
+    /// Part of the preview cache key, so external edits invalidate a rendered preview.
+    pub fn note_mtime(&self, rel: &str) -> u128 {
+        self.vault
+            .as_ref()
+            .and_then(|v| v.notes.iter().find(|n| n.rel == rel))
+            .map(|n| n.mtime)
+            .unwrap_or(0)
     }
 
     /// Cached `(words, chars)` for the active note. Recomputed on open and on save so the
@@ -4420,6 +4588,129 @@ mod ui_robust_tests {
         s.refresh_vault();
         assert!(!s.body_cache.contains_key("a.md"), "deleted note must leave the cache");
         assert!(s.body_cache.contains_key("b.md"), "existing note stays cached");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // --- #63 preview render cache --------------------------------------------
+
+    fn preview_key(rel: &str, mtime: u128, width: u32, dark: bool, source: &str) -> PreviewKey {
+        PreviewKey {
+            rel: rel.to_string(),
+            mtime,
+            width,
+            theme: PreviewTheme::new(dark, 13.0, 17.5),
+            expanded: false,
+            source_hash: preview_source_hash(source),
+        }
+    }
+
+    #[test]
+    fn preview_cache_hits_identical_key_and_source() {
+        let mut cache = PreviewCache::new();
+        let key = preview_key("a.md", 1, 800, true, "# A");
+        assert!(cache.get(&key, "# A").is_none(), "empty cache misses");
+        cache.insert(key.clone(), "# A".into(), rune::el());
+        assert!(cache.get(&key, "# A").is_some(), "same key + source hits");
+        assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.misses(), 1);
+        // Same key but a different source (hash collision) must never serve the old render.
+        assert!(cache.get(&key, "# B").is_none());
+    }
+
+    #[test]
+    fn preview_cache_invalidates_when_mtime_changes() {
+        let mut cache = PreviewCache::new();
+        let before = preview_key("a.md", 1, 800, true, "# A");
+        cache.insert(before.clone(), "# A".into(), rune::el());
+        assert!(cache.get(&before, "# A").is_some());
+
+        let mut after_save = before.clone();
+        after_save.mtime = 2;
+        assert!(cache.get(&after_save, "# A").is_none(), "new mtime misses");
+        cache.insert(after_save.clone(), "# A".into(), rune::el());
+        assert!(cache.get(&after_save, "# A").is_some());
+    }
+
+    #[test]
+    fn preview_cache_invalidates_on_theme_width_font_and_expand_changes() {
+        let mut cache = PreviewCache::new();
+        let base = preview_key("a.md", 1, 800, true, "# A");
+        cache.insert(base.clone(), "# A".into(), rune::el());
+        assert!(cache.get(&base, "# A").is_some());
+
+        let mut light = base.clone();
+        light.theme.dark = false;
+        assert!(cache.get(&light, "# A").is_none(), "theme change misses");
+
+        let mut wider = base.clone();
+        wider.width = 801;
+        assert!(cache.get(&wider, "# A").is_none(), "width change misses");
+
+        let mut bigger = base.clone();
+        bigger.theme.font_size_bits = 15.0f32.to_bits();
+        assert!(cache.get(&bigger, "# A").is_none(), "font size change misses");
+
+        let mut expanded = base.clone();
+        expanded.expanded = true;
+        assert!(cache.get(&expanded, "# A").is_none(), "查看全文 misses");
+    }
+
+    #[test]
+    fn preview_cache_drops_deleted_notes_and_clears() {
+        let mut cache = PreviewCache::new();
+        let a = preview_key("a.md", 1, 800, true, "# A");
+        let b = preview_key("b.md", 1, 800, true, "# B");
+        cache.insert(a.clone(), "# A".into(), rune::el());
+        cache.insert(b.clone(), "# B".into(), rune::el());
+        assert_eq!(cache.len(), 2);
+
+        cache.invalidate_rel("a.md");
+        assert!(cache.get(&a, "# A").is_none(), "deleted note leaves the cache");
+        assert!(cache.get(&b, "# B").is_some(), "other notes stay cached");
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert!(cache.get(&b, "# B").is_none(), "clear drops everything");
+    }
+
+    #[test]
+    fn preview_cache_is_bounded() {
+        let mut cache = PreviewCache::with_capacity(2);
+        for i in 0..3 {
+            let source = format!("# {i}");
+            let key = preview_key(&format!("{i}.md"), i, 800, true, &source);
+            cache.insert(key, source, rune::el());
+        }
+        assert_eq!(cache.len(), 2, "old entries are evicted");
+    }
+
+    #[test]
+    fn preview_cache_is_invalidated_by_save_refresh_and_vault_switch() {
+        let (root, mut s) = state_with_vault("preview-inval");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.editor.text = "# A changed\n".into();
+        s.flush_editor_to_tab();
+
+        let key = preview_key("a.md", 1, 800, true, "# A");
+        s.preview_cache.borrow_mut().insert(key.clone(), "# A".into(), rune::el());
+        assert!(s.save_active(), "save the dirty tab");
+        assert!(
+            s.preview_cache.borrow_mut().get(&key, "# A").is_none(),
+            "saving a note drops its cached preview"
+        );
+
+        s.preview_cache.borrow_mut().insert(key.clone(), "# A".into(), rune::el());
+        s.refresh_vault();
+        assert!(s.preview_cache.borrow().is_empty(), "external refresh clears previews");
+
+        s.preview_cache.borrow_mut().insert(key, "# A".into(), rune::el());
+        let other = root.join("vault2");
+        fs::create_dir_all(&other).unwrap();
+        s.open_vault(&other).unwrap();
+        assert!(s.preview_cache.borrow().is_empty(), "vault switch clears previews");
         let _ = fs::remove_dir_all(&root);
     }
 
