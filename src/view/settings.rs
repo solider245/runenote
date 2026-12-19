@@ -836,6 +836,24 @@ fn about_section(s: &AppState, k: &Kit) -> El {
         .child(text(format!("版本 {APP_VERSION} · 纯本地 Markdown 笔记")).font(k.ty.ui).color(c.text_base))
         .child(text(format!("UI 框架: Rune (rev {RUNE_PINNED_REV})")).font(k.ty.small).color(c.text_muted).wrap().wrap_anywhere())
         .child(text(format!("应用数据目录: {}", s.app_dir.display())).font(k.ty.small).color(c.text_muted).wrap().wrap_anywhere())
+        .child(
+            row().w_full().gap(8.0)
+                .child(
+                    Button::new("开启应用数据目录")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| s.open_app_dir())
+                        .build(k)
+                        .key("about-open-app-dir"),
+                )
+                .child(
+                    Button::new("打开 Vault 目录")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| s.open_vault_dir())
+                        .build(k)
+                        .disabled(s.vault.is_none())
+                        .key("about-open-vault-dir"),
+                ),
+        )
         .child(text(format!("笔记数: {notes} · Skills: {} · MCP servers: {}", s.skills.len(), s.mcp.len()))
             .font(k.ty.small).color(c.text_muted))
         .child(text("快捷键: ⌘K/⌘P 命令面板 · ⌘O 快速切换 · ⌘D 每日笔记 · ⌘E 编辑/预览 · ⌘, 设置 · ⌘S 保存 · ⌘W 关闭标签")

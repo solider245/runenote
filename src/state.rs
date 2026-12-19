@@ -567,6 +567,7 @@ pub const KEYS_HELP: &[(&str, &str)] = &[
     ("⌘K / ⌘P", "命令面板"),
     ("⌘O", "快速切换笔记"),
     ("⌘T", "新建笔记"),
+    ("⌘⇧V", "从剪贴板新建"),
     ("⌘D", "打开 / 新建今天的每日笔记"),
     ("⌘S", "保存当前笔记"),
     ("⌘E", "编辑 / 预览切换"),
@@ -958,6 +959,9 @@ pub struct AppState {
     pub body_cache: std::collections::HashMap<String, BodyCacheEntry>,
     /// Text queued for the OS clipboard; flushed to `Tx::copy` on the next poll tick.
     pub clipboard_copy: Option<String>,
+    /// Set by `⌘⇧V` / the "从剪贴板新建笔记" command; `poll` performs the async
+    /// `tx.read_clipboard` and creates the note on the next frame.
+    pub clipboard_new_pending: bool,
     /// The >200KB preview warning was dismissed for the active tab ("查看全文").
     pub preview_full: bool,
     /// File-tree ordering (#8).
@@ -1063,6 +1067,7 @@ impl AppState {
             note_menu_target: None,
             body_cache: std::collections::HashMap::new(),
             clipboard_copy: None,
+            clipboard_new_pending: false,
             preview_full: false,
             tree_sort: TreeSort::Name,
             vault_pending: None,
@@ -1705,6 +1710,112 @@ impl AppState {
         match reveal_in_file_manager(&path) {
             Ok(()) => self.set_toast(format!("已在文件夹中显示 {rel}")),
             Err(e) => self.set_toast(format!("无法打开文件夹: {e}")),
+        }
+    }
+
+    /// Copy the active note's full Markdown to the OS clipboard. When the active tab is being
+    /// edited, the live editor buffer wins over the stale in-memory draft; otherwise the note is
+    /// (re)read from disk so the clipboard always holds the complete current content.
+    pub fn copy_active_note(&mut self) {
+        let Some(tab) = self.active_tab().cloned() else {
+            self.set_toast("没有打开的笔记");
+            return;
+        };
+        let text = if Some(tab.id) == self.editor_tab && tab.mode == EditorMode::Edit {
+            format!("{}{}", tab.frontmatter, self.editor.text)
+        } else {
+            let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+                self.set_toast("没有打开的笔记");
+                return;
+            };
+            match vault::read_note(&root, &tab.note_path) {
+                Ok(content) => content,
+                Err(_) => tab.full_text(),
+            }
+        };
+        self.copy_text(text, "当前笔记");
+    }
+
+    /// 从剪贴板纯文本派生标题：优先第一个 `# ` 标题，否则第一条非空行（剥常见
+    /// Markdown 前缀/后缀，截断至 24 字符）；全空则 None。
+    fn title_from_clipboard(text: &str) -> Option<String> {
+        const MAX_LEN: usize = 24;
+        let strip_md = |s: &str| -> String {
+            let mut t = s.trim().trim_start_matches('#').trim();
+            t = t.trim_start_matches(['-', '*', '+']).trim();
+            t = t.strip_prefix('>').unwrap_or(t).trim();
+            t.trim_end_matches(|c: char| c.is_whitespace() || c == '.' || c == '!' || c == '?').to_string()
+        };
+        // 1. 第一个 `# ` 一级标题。
+        for line in text.lines() {
+            if let Some(rest) = line.trim().strip_prefix("# ") {
+                let rest = rest.trim();
+                if !rest.is_empty() {
+                    return Some(rest.chars().take(MAX_LEN).collect::<String>().trim_end().to_string());
+                }
+            }
+        }
+        // 2. 第一条非空行。
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let t = strip_md(line);
+            if !t.is_empty() {
+                return Some(t.chars().take(MAX_LEN).collect::<String>().trim_end().to_string());
+            }
+        }
+        None
+    }
+
+    /// 从剪贴板纯文本新建笔记：标题派生、重名自动追 `-2`/`-3`…、以 `# ` 开头则原样
+    /// 否则加一级标题包裹，写入 vault 根目录并打开。可独立于 UI 测试。
+    pub fn create_note_from_clipboard_text(&mut self, text: &str) -> Result<String, String> {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            return Err("没有打开的 vault".into());
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("剪贴板为空".into());
+        }
+        let title = AppState::title_from_clipboard(text)
+            .unwrap_or_else(|| format!("剪贴板-{}", crate::daily::today()));
+        let clean = vault::sanitize_file_name(&title);
+        let mut rel = format!("{clean}.md");
+        let mut n = 2;
+        while root.join(&rel).exists() {
+            rel = format!("{clean}-{n}.md");
+            n += 1;
+        }
+        let content = if text.starts_with("# ") {
+            text.to_string()
+        } else {
+            format!("# {title}\n\n{text}\n")
+        };
+        vault::write_note(&root, &rel, &content).map_err(|e| e.to_string())?;
+        self.refresh_vault();
+        self.open_note(&rel);
+        self.set_toast(format!("已从剪贴板新建 {rel}"));
+        Ok(rel)
+    }
+
+    /// 打开应用数据目录（`app_dir`，`RUNENOTE_APP_DIR` 可覆盖）。
+    pub fn open_app_dir(&mut self) {
+        match open_folder_in_file_manager(&self.app_dir) {
+            Ok(()) => self.set_toast(format!("已打开 {}", self.app_dir.display())),
+            Err(e) => self.set_toast(format!("无法打开应用数据目录: {e}")),
+        }
+    }
+
+    /// 打开当前 Vault 根目录。
+    pub fn open_vault_dir(&mut self) {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            self.set_toast("没有打开的 vault");
+            return;
+        };
+        match open_folder_in_file_manager(&root) {
+            Ok(()) => self.set_toast(format!("已打开 {}", root.display())),
+            Err(e) => self.set_toast(format!("无法打开 Vault 目录: {e}")),
         }
     }
 
@@ -2615,6 +2726,9 @@ impl AppState {
                 self.view = View::Notes;
                 self.new_note();
             }
+            "new-from-clipboard" => {
+                self.clipboard_new_pending = true;
+            }
             "new-folder" => {
                 self.view = View::Notes;
                 self.new_folder();
@@ -2661,6 +2775,7 @@ impl AppState {
                 self.shift_daily(1);
             }
             "copy-wikilink" => self.copy_active_wikilink(),
+            "copy-note" => self.copy_active_note(),
             "delete-note" => {
                 self.view = View::Notes;
                 self.begin_delete_active();
@@ -2695,8 +2810,29 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Open a *directory* in the OS file manager (`open` / `explorer` / `xdg-open`), showing the
+/// directory itself rather than revealing a specific file inside it.
+pub fn open_folder_in_file_manager(path: &Path) -> Result<(), String> {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法启动文件管理器（{program}）: {e}"))
+}
+
 pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("new-note", "新建笔记", "⌘N"),
+    ("new-from-clipboard", "从剪贴板新建笔记", "⌘⇧V"),
     ("new-folder", "新建文件夹", ""),
     ("toggle-mode", "切换编辑/预览", "⌘E"),
     ("toggle-theme", "切换主题", ""),
@@ -2712,6 +2848,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("daily-prev", "上一天的每日笔记", ""),
     ("daily-next", "下一天的每日笔记", ""),
     ("copy-wikilink", "复制当前笔记的 wikilink", ""),
+    ("copy-note", "复制当前笔记 Markdown", ""),
     ("delete-note", "删除当前笔记", ""),
     ("reveal-in-folder", "在文件夹中显示当前笔记", ""),
     ("quick-open", "快速切换", "⌘O"),
@@ -3258,5 +3395,166 @@ mod ui_robust_tests {
         s.set_toast("同步完成");
         assert_eq!(s.toast.as_deref(), Some("同步完成"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // --- P3: 剪贴板新建 / 复制当前笔记 ---------------------------------------
+
+    #[test]
+    fn commands_include_copy_note_and_new_from_clipboard() {
+        let by_id: std::collections::BTreeMap<&str, (&str, &str)> =
+            COMMANDS.iter().copied().map(|(id, label, shortcut)| (id, (label, shortcut))).collect();
+        assert_eq!(by_id.get("copy-note"), Some(&("复制当前笔记 Markdown", "")));
+        assert_eq!(
+            by_id.get("new-from-clipboard"),
+            Some(&("从剪贴板新建笔记", "⌘⇧V"))
+        );
+        let ids: Vec<&str> = COMMANDS.iter().map(|(id, _, _)| *id).collect();
+        assert!(ids.contains(&"copy-note"));
+        assert!(ids.contains(&"new-from-clipboard"));
+    }
+
+    #[test]
+    fn keys_help_lists_clipboard_new_shortcut() {
+        assert!(KEYS_HELP.iter().any(|(k, w)| *k == "⌘⇧V" && *w == "从剪贴板新建"));
+    }
+
+    #[test]
+    fn run_command_copy_note_without_open_tab_toasts_and_queues_nothing() {
+        let (root, mut s) = state_with_vault("copy-none");
+        s.run_command("copy-note");
+        assert_eq!(s.toast.as_deref(), Some("没有打开的笔记"));
+        assert!(s.clipboard_copy.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_active_note_queues_editor_buffer_when_unsaved() {
+        let (root, mut s) = state_with_vault("copy-buffer");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\nold\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        // 模拟未保存的编辑器缓冲。
+        s.editor.text = "# A\n未保存的改动\n".into();
+        let id = s.active_tab().unwrap().id;
+        s.editor_tab = Some(id);
+        s.tabs.iter_mut().find(|t| t.id == id).unwrap().mode = EditorMode::Edit;
+
+        s.copy_active_note();
+        assert_eq!(s.clipboard_copy.as_deref(), Some("# A\n未保存的改动\n"));
+        assert!(s.toast.as_deref().unwrap_or("").contains("已复制当前笔记"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_active_note_reads_disk_when_buffer_is_clean() {
+        let (root, mut s) = state_with_vault("copy-disk");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n磁盘内容\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        // 编辑器缓冲与草稿同步，没有未保存改动：应读磁盘。
+        assert_eq!(s.editor.text, "# A\n磁盘内容\n");
+
+        s.copy_active_note();
+        assert_eq!(s.clipboard_copy.as_deref(), Some("# A\n磁盘内容\n"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_command_new_from_clipboard_sets_pending() {
+        let (root, mut s) = state_with_vault("clip-cmd");
+        s.run_command("new-from-clipboard");
+        assert!(s.clipboard_new_pending);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_note_from_clipboard_derives_title_from_hash_heading() {
+        let (root, mut s) = state_with_vault("clip-hash");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        let rel = s
+            .create_note_from_clipboard_text("# 会议纪要\n\n内容行\n")
+            .expect("note created");
+        assert_eq!(rel, "会议纪要.md");
+        assert_eq!(
+            fs::read_to_string(vault_dir.join("会议纪要.md")).unwrap(),
+            "# 会议纪要\n\n内容行"
+        );
+        assert!(s.toast.as_deref().unwrap_or("").contains("已从剪贴板新建"));
+        assert_eq!(s.active_tab().unwrap().note_path, rel);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_note_from_clipboard_uses_first_line_as_title() {
+        let (root, mut s) = state_with_vault("clip-first");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        let rel = s
+            .create_note_from_clipboard_text("早晨的想法\n\n正文内容\n")
+            .expect("note created");
+        assert_eq!(rel, "早晨的想法.md");
+        assert_eq!(
+            fs::read_to_string(vault_dir.join("早晨的想法.md")).unwrap(),
+            "# 早晨的想法\n\n早晨的想法\n\n正文内容\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_note_from_clipboard_falls_back_to_daily_when_blank() {
+        let (root, mut s) = state_with_vault("clip-fallback");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        // 非空但没有可派生标题的文本（只有 Markdown 分隔符）走日期回退。
+        let rel = s
+            .create_note_from_clipboard_text("---")
+            .expect("note created");
+        assert!(rel.starts_with("剪贴板-"), "{rel}");
+        assert!(rel.ends_with(".md"), "{rel}");
+        assert!(vault_dir.join(&rel).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_note_from_clipboard_empty_text_errors() {
+        let (root, mut s) = state_with_vault("clip-empty");
+        let err = s.create_note_from_clipboard_text("   ").unwrap_err();
+        assert_eq!(err, "剪贴板为空");
+        // 失败本身不弹 toast（toast 在 poll 的回调里设置），且不新建笔记。
+        assert!(s.toast.is_none());
+        assert!(s.tabs.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_note_from_clipboard_duplicate_gets_suffix_without_overwrite() {
+        let (root, mut s) = state_with_vault("clip-dup");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("笔记.md"), "# old\n").unwrap();
+        s.refresh_vault();
+
+        let rel1 = s.create_note_from_clipboard_text("# 笔记\n\none\n").unwrap();
+        assert_eq!(rel1, "笔记-2.md");
+        let rel2 = s.create_note_from_clipboard_text("# 笔记\n\ntwo\n").unwrap();
+        assert_eq!(rel2, "笔记-3.md");
+        assert_eq!(fs::read_to_string(vault_dir.join("笔记.md")).unwrap(), "# old\n");
+        assert_eq!(fs::read_to_string(vault_dir.join("笔记-2.md")).unwrap(), "# 笔记\n\none");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_note_from_clipboard_requires_vault() {
+        let (root, mut s) = state_with_vault("clip-novault");
+        s.vault = None;
+        let err = s.create_note_from_clipboard_text("# x\n").unwrap_err();
+        assert_eq!(err, "没有打开的 vault");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keys_help_table_lists_new_commands() {
+        let ids: Vec<&str> = COMMANDS.iter().map(|(id, _, _)| *id).collect();
+        assert!(ids.contains(&"copy-note"));
+        assert!(ids.contains(&"new-from-clipboard"));
     }
 }

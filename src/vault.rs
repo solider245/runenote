@@ -41,7 +41,9 @@ pub struct Vault {
 const IGNORED_COMPONENTS: &[&str] = &["node_modules", "target", "vendor", "dist"];
 
 pub fn is_ignored_component(comp: &str) -> bool {
-    comp.starts_with('.') || IGNORED_COMPONENTS.contains(&comp)
+    comp.starts_with('.')
+        || IGNORED_COMPONENTS.contains(&comp)
+        || comp.contains(".sync-conflict-")
 }
 
 /// Walk `root` collecting `.md` notes and directories (skipping `.obsidian`, `.trash`,
@@ -681,6 +683,49 @@ mod tests {
         for name in ["notes", "target.md", "dist-notes", "vendorized"] {
             assert!(!is_ignored_component(name), "{name} should not be ignored");
         }
+    }
+
+    #[test]
+    fn ignored_components_cover_syncthing_conflict_files() {
+        for name in [
+            "笔记.sync-conflict-20261219T123456Z.md",
+            "笔记.sync-conflict-20261219-123456.md",
+            "a.sync-conflict-x.md",
+        ] {
+            assert!(is_ignored_component(name), "{name} should be ignored");
+        }
+        // 合法名字不应被误杀：没有前导点的 "sync-conflict" 片段不是 Syncthing 冲突文件。
+        for name in ["sync-conflict-notes.md", "我的sync.md", "conflict.md"] {
+            assert!(!is_ignored_component(name), "{name} should not be ignored");
+        }
+    }
+
+    #[test]
+    fn scan_skips_syncthing_conflict_files_and_dot_dirs() {
+        let root = tmp("sync-conflict");
+        fs::write(root.join("正常.md"), "# 正常\n").unwrap();
+        fs::write(
+            root.join("正常.sync-conflict-20261219T123456Z.md"),
+            "# 冲突副本\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join(".stfolder")).unwrap();
+        fs::write(root.join(".stfolder/a.md"), "a\n").unwrap();
+        fs::create_dir_all(root.join(".stversions")).unwrap();
+        fs::write(root.join(".stversions/b.md"), "b\n").unwrap();
+        fs::create_dir_all(root.join(".trash")).unwrap();
+        fs::write(root.join(".trash/c.md"), "c\n").unwrap();
+        let (notes, dirs) = scan(&root);
+        assert_eq!(
+            notes.iter().map(|n| n.rel.as_str()).collect::<Vec<_>>(),
+            vec!["正常.md"],
+            "{notes:?}"
+        );
+        assert!(
+            !dirs.iter().any(|d| d == ".stfolder" || d == ".stversions" || d == ".trash"),
+            "{dirs:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
