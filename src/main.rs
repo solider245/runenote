@@ -111,6 +111,13 @@ fn main() {
             &format!("启动 RuneNote {} (pid {})，应用目录 {}", state::APP_VERSION, std::process::id(), app_dir.display()),
         );
     }
+    if !headless {
+        // App icon (Kubai Icons `book-sparkle`, MIT): set before `run` so Windows/Linux
+        // windows carry it in the title bar/taskbar and macOS applies it to the Dock.
+        if let Err(e) = rune::set_app_icon(include_bytes!("../assets/icon.png")) {
+            log::log_line(&app_dir, &format!("设置应用图标失败: {e}"));
+        }
+    }
     rune::prewarm_gpu();
     let spec = app::spec();
     rune::App::new(spec)

@@ -5,6 +5,10 @@
 插件框架 P1/P2 合并（未发布，版本号待定）。基线：`cargo test` 285 passed / 3 ignored；
 `scripts/run-acceptance.sh` 全绿（15 场景）。
 
+### 应用图标
+
+- 新增 `assets/icon.png`（512×512，Kubai Icons `book-sparkle`，MIT）；GUI 启动前调用 `rune::set_app_icon`，用于 macOS Dock、Windows 标题栏/任务栏、Linux 窗口图标。
+
 ### AI-first 文本协议与模板
 
 - **frontmatter `kind`**：9 个内置模板（`report` / `ledger` / `daily` / `decision` / `checklist` / `handoff` / `runbook` / `lesson` / `glossary`），未知或缺失按 `note` 处理；模板自带 `status: draft`、`date: {{date}}` 等骨架。
