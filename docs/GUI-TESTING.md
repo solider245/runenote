@@ -1,0 +1,175 @@
+# GUI 测试指南（T0–T4）
+
+> 适用版本：0.2.x（本文件 2026-12-19 由 `gui-test-harness` lane 产出）。
+> 本 lane 只负责把 GUI 测试流程固化成可复用的脚本 / 清单 / 模板；
+> **T3（macOS）与 T4（Windows P16）的最终执行由主线在合并后的构建上完成**，不在 lane 分支上签字。
+> 具体远程桌面命令与坑以 `~/.config/alma/skills/remote-desktop/SKILL.md` 为准。
+
+## 0. 原则（不做假通过）
+
+1. **分层证据**：每一层只证明它能证明的东西；headless 截图（T1）**不能**冒充真实 GUI 交互（T3/T4）。
+2. **环境不可用就写 blocked / skipped**：锁屏、未授权 TCC、无交互会话、工具缺失 → 明确记录原因，**不得**记成 PASS。
+3. **先落盘再判断**：截图 / 原始命令输出先写到证据目录，再根据内容判定 PASS/FAIL/BLOCKED；报告引用路径。
+4. **不写凭据**：报告、文档、脚本里只出现脱敏 URL 与 secrets 路径，绝不出现 TailRemote token、Motty token、API key。
+5. **不用真实 vault**：GUI 冒烟用隔离的 `RUNENOTE_APP_DIR` 与临时 vault，不碰用户真实笔记。
+
+## 1. 测试矩阵 T0–T4
+
+| 层 | 工具 | 能证明什么 | 限制 | 本仓库入口 |
+|---|---|---|---|---|
+| **T0** 静态 / 单元 | `cargo check` + `cargo test` | 逻辑、状态机、数据格式、0 warnings | 不能证明窗口 / 交互 | `just check` / `just test` |
+| **T1** Headless 渲染 | `runenote --scene <name> --snap out/<name>.png`（**仅 debug 构建**） | 15 个场景可见、布局 / 文字可读、PNG 稳定 | 不覆盖真实输入、点击、窗口焦点 | `just scene <name>` |
+| **T2** Linux 全链路验收 | `scripts/run-acceptance.sh` | 测试 + 15 场景截图 + 插件 CLI 冒烟 + 密钥扫描 | 不是交互式 GUI 测试 | `just acceptance` |
+| **T3** macOS GUI 自动化 | **Alma computer-use**：`alma cu`（`status/doctor/list_apps/windows/get_app_state/press_key/click/type_text/shot`）或 `computer-use` MCP | 窗口出现、AX 树可见元素 / 文案、快捷键与点击后的真实界面变化、真实截图 | 需已解锁图形会话；需 Accessibility + Screen Recording 权限；`alma cu` 仅 macOS helper | `scripts/gui-smoke/macos.sh` |
+| **T4** Windows (P16) GUI 自动化 | PowerShell **交互式计划任务** + DPI-aware 截图；或 **Motty MCP**（`motty__terminal_exec` / `motty__desktop_screenshot`）；**TailRemote** 供人眼复核 | Windows 真实窗口启动、可见文案、截图、关键点击 | 不能从 SSH session 0 直接开窗；Motty 只认 `Host: 127.0.0.1`（走 Alma 本机隧道）；失败须标 skipped/blocked | `scripts/gui-smoke/p16-smoke.ps1` |
+
+## 2. 前置条件
+
+### 2.1 macOS（T3）
+
+- **图形会话已解锁**（锁屏 / 屏保状态下无法自动化）。
+- **TCC 权限**：系统设置 → 隐私与安全性 → **辅助功能（Accessibility）** 与 **屏幕录制（Screen Recording）** 都授予运行 `alma cu` 的进程；改权限后通常要退出重开相关 app。
+- `alma cu` 可用（Alma computer-use helper 已构建并安装），或 `computer-use` MCP 已接入。
+- 自检：
+  ```bash
+  alma cu doctor        # 期望报告 helper 存在、权限已授予
+  alma cu list_apps     # 能看到正在运行 / 最近使用的 app
+  ```
+  在 Linux 上 `alma cu doctor` 会显示 `platform: linux`、`helper: NOT FOUND`，这是正常的（T3 不适用）。
+- **TailRemote 看屏**（供人眼 / 主线复核）：地址和凭据来自 `~/.config/alma/secrets/tailremote.env`（600）。
+  文档 / 报告只写 `http://<host>:7442/t/<redacted>` 形式与 secrets 路径，**不贴完整链接或 token**。
+
+### 2.2 Windows P16（T4）
+
+- P16 上有人已登录的**交互会话（session 1）**；SSH 登录是 session 0，**看不到桌面**。
+- PowerShell 可用；计划任务以 `-LogonType Interactive -RunLevel Limited` 在登录用户会话里启动 GUI。
+- **Motty MCP**（Alma 里 `motty__*`）：`motty__list_sessions`、`motty__terminal_exec`、`motty__desktop_screenshot` 等。
+  链路是 Alma → `http://127.0.0.1:34090/mcp`（本机 SSH 隧道）→ P16 上的 Motty；**Motty 只接受 `Host: 127.0.0.1`**，不能直连 `192.168.x.x:34090`。
+- **TailRemote 看屏**：同 2.1，只引用 secrets 路径与脱敏 URL。
+- **不要碰 OpenSSH 目录**（`C:\ProgramData\ssh`、用户 `.ssh`）；GUI 冒烟只操作自己的计划任务和临时目录。
+
+### 2.3 Linux（T0/T1/T2）
+
+- Rust 工具链由 `rust-toolchain.toml` 钉死（1.99.1）。
+- headless 截图只在 **debug** 构建可用；场景列表见 `src/app.rs` 的 `SCENES`。
+- 若本机有 Xvfb / 真实 X 会话，可额外跑交互测试，但**不是本轮硬门槛**。
+
+## 3. 执行步骤
+
+### T0 静态与单元
+
+```bash
+cargo check --bin runenote     # 必须 0 warnings
+cargo test --bin runenote     # 期望 371 passed, 3 ignored
+```
+
+### T1 Headless 渲染
+
+```bash
+cargo build --bin runenote
+RUNENOTE_APP_DIR=fixtures ./target/debug/runenote \
+  --vault fixtures/vault --scene settings --snap out/04-settings.png
+```
+
+15 个场景：`home preview light palette settings ai mcp skills sync-settings search daily keys-help focus-mode search-empty plugins`。
+
+### T2 全链路验收
+
+```bash
+./scripts/run-acceptance.sh
+```
+
+> 说明：本树里 `scripts/run-acceptance.sh` **没有 `--fast` 参数**；不要文档化不存在的开关。
+> 若后续 lane 新增了参数，以脚本实际实现 / `--help` 为准。
+
+### T3 macOS（`scripts/gui-smoke/macos.sh`）
+
+```bash
+# 直接对已运行的 RuneNote 执行（通过 pid 或 bundle）
+scripts/gui-smoke/macos.sh --pid <pid>
+
+# 或先启动一个隔离实例再测
+scripts/gui-smoke/macos.sh --exe ./target/debug/runenote --vault fixtures/vault
+
+# 证据默认写到 out/gui/
+scripts/gui-smoke/macos.sh --exe ./target/debug/runenote --out out/gui
+```
+
+脚本依次：检查平台 / 工具 → `alma cu doctor` → 列窗口并记录 bounds → 截图 → `press_key cmd+comma`（即 `⌘,`）→ 读 AX 树确认设置页可见 → `Escape` → 再截图。每步输出 `PASS/FAIL/BLOCKED/SKIPPED` 与截图路径。
+
+### T4 Windows P16（`scripts/gui-smoke/p16-smoke.ps1`）
+
+在 P16 的 PowerShell（可从 Motty `terminal_exec` 或 SSH 进入）执行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\gui-smoke\p16-smoke.ps1 `
+  -ExePath "C:\path\to\runenote.exe" `
+  -VaultPath "C:\temp\gui-smoke-vault" `
+  -OutDir "$env:TEMP\runenote-gui-smoke"
+```
+
+脚本会注册一个**交互式计划任务**在 session 1 启动 exe、等待主窗口、做 DPI-aware 截图并查询窗口 bounds，然后把结果写回 `OutDir`，最后注销任务并清理临时文件。
+
+也可以用 Motty MCP 替代 / 辅助：
+
+- `motty__terminal_exec`：在 P16 上跑上面的命令；
+- `motty__desktop_screenshot`：直接抓桌面截图；
+- **TailRemote**：人眼实时复核（含锁屏 / UAC / 登录）。
+
+## 4. 证据格式
+
+- 目录：`out/gui/`（本地证据，**不提交**）。每次运行一个子目录：`out/gui/<YYYY-MM-DD>-<version>-<commit>/`。
+- 每步至少一条记录：`时间 | 层 | 命令 | AX/文本断言 | 截图路径 | 结果 | 阻塞原因`。
+- 截图命名：`01-window.png`、`02-settings.png`、`03-after-escape.png` …… 与步骤顺序一致。
+- 汇总报告用 `scripts/gui-smoke/REPORT-template.md` 填写，最终主线产出 `docs/gui-smoke-<date>.md`。
+- 截图中不得出现真实 API key / token；测试用隔离 app dir 与占位凭据。
+
+## 5. blocked / skipped / fail 规则
+
+脚本统一退出码（`macos.sh` 与 `p16-smoke.ps1` 一致）：
+
+| 退出码 | 含义 | 何时使用 |
+|---|---|---|
+| `0` | **PASS** | 所有必测步骤通过 |
+| `1` | **FAIL** | 环境正常但断言失败（窗口不存在、设置页没出现、截图缺失等） |
+| `2` | **BLOCKED** | 环境 / 工具 / 权限 / 锁屏 / 无交互会话导致**无法测试** |
+| `3` | **SKIPPED** | 平台不适用或本轮未覆盖 |
+
+判定细则：
+
+- **BLOCKED ≠ PASS**：锁屏、TCC 未授权、`alma cu` 不存在、计划任务起不来、Motty 通道断开 → BLOCKED，并在报告里写清原因与已尝试的命令。
+- **SKIPPED**：例如在 Linux 上跑 T3/T4；或某个 UI 项本轮未实现（写 N/A 而不是勾选）。
+- **FAIL**：工具能跑但结果不对（窗口标题不对、`⌘,` 后设置页没出现、截图空白）→ 需要修代码或修测试，而不是改判。
+- 最终验收报告里 BLOCKED / SKIPPED 的项必须列出来，并说明未覆盖的风险。
+
+## 6. 与 `scripts/run-acceptance.sh` 的关系
+
+- `run-acceptance.sh` = **T0 + T1 + T2**：check、全量测试、15 个 headless 场景、插件 CLI 冒烟、密钥扫描。它是合并前必须过的门。
+- GUI 冒烟（T3/T4）= 在 run-acceptance 之后、对**同一构建产物**追加的真实窗口 / 交互验证；它**补充**而不是替代 run-acceptance。
+- 两者证据分开：run-acceptance 写 `logs/` 与 `out/0x-*.png`；GUI 冒烟写 `out/gui/`。
+- 若 GUI 冒烟 BLOCKED，`run-acceptance` 仍可通过，但发布验收报告必须标出 GUI 未覆盖。
+
+## 7. 本轮 UI 检查清单
+
+> 这些项来自本轮并行的 UI lane（L1–L7）。合并后逐项跑；
+> **每项至少一个 AX/文本断言 + 一张截图**。未实现或环境不可用的项标 N/A / SKIPPED，不勾选。
+> 具体的按钮文案 / 稳定 key 以合并后的实现为准，不要照抄本表的猜测文案。
+
+- [ ] 启动 → 窗口标题 `RuneNote` 存在，尺寸约 1280×800（记录实际 bounds），无 panic / 白屏。
+- [ ] **`⌘F` / `Ctrl+F` 查找**：编辑器里出现查找条，输入关键词显示命中数；`Esc` 关闭。
+- [ ] **AI 面板导出 / 复制**：导出或复制按钮可见且可点击（无真实模型时验证按钮 / toast）。
+- [ ] **AI temperature 预设**：设置 → AI，`0.2 / 0.7 / 1.0` chips 可见，点击后输入框数值变化。
+- [ ] **设置恢复默认**：`settings-reset-*` 类按钮可见，点击后有确认或 toast。
+- [ ] **插件配置保存**：设置 → 插件，3 个 fixture 插件卡片可见；配置输入框 + 「保存配置」按钮存在，点击后有反馈。
+- [ ] **字号快捷键**：放大 / 缩小 / 重置快捷键生效，状态栏或设置里能看到当前字号。
+- [ ] **右侧面板快捷键**：切换右侧面板显示 / 隐藏，状态无崩溃。
+- [ ] **关于页**：应用数据目录文本、打开目录按钮、版本号可见。
+- [ ] 关闭 / 重开或 `Esc` 返回首页，状态无崩溃。
+- [ ] 可选：更新 E2E 时的「重启更新」。
+
+## 8. 安全与限制
+
+- 只引用 secrets **路径**（`~/.config/alma/secrets/tailremote.env`），不读取、不打印、不复制 token。
+- TailRemote 只在内网使用，别把链接发到公网。
+- P16 计划任务只注册 / 注销自己的任务名，不修改系统 OpenSSH 配置。
+- 本 lane 环境是 Linux，**没有** mac / P16 的可执行权限：`macos.sh` 在非 Darwin 上直接 SKIPPED；`p16-smoke.ps1` 只做了静态审查，未在 P16 实跑。任何「已在 mac/P16 通过」的结论都必须附真实截图与命令输出。

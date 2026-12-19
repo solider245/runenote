@@ -11,8 +11,12 @@ runenote serve --help
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `--bind <addr>` | `127.0.0.1:8787` | 监听地址（对公网暴露请放反代 + TLS） |
-| `--data <dir>` | `$RUNENOTE_HUB_DATA` 或 `<app_dir>/hub` | 数据目录 |
+| `--data <dir>` | `$RUNENOTE_HUB_DATA` 或 `<app_dir>/hub` | 数据目录（notes + `.runenote/state.json` + `history/`） |
 | `--token <token>` | 必填，或 env `RUNENOTE_HUB_TOKEN` | `/api/*` 与 `/events` 的 Bearer token（缺失直接退出码 2） |
+| `--token-file <path>` | — | 从文件读取 Bearer token（首尾空白会被修剪），让 token 不出现在 `ps`/shell 历史记录里 |
+| `-h, --help` | — | 打印帮助并退出 |
+
+**`--token` 与 `--token-file` 互斥**：同时传入会报错并退出码 2；二者均缺失时才回退到环境变量 `RUNENOTE_HUB_TOKEN`，最终仍缺失则服务端拒绝启动（退出码 2）。生产部署建议用 `--token-file` 把 token 放在只 root 可读的文件里，避免出现在进程列表与 shell 历史中。
 
 ## 存储布局
 
@@ -33,16 +37,20 @@ runenote serve --help
 - `GET /health` 开放（用于探活 / 反代健康检查）。
 - `/api/*` 与 `/events` 必须带 `Authorization: Bearer <token>`；缺失或错误 → `401 {"error":"unauthorized"}`。
 
+### 日志脱敏
+
+鉴权失败时，服务端只返回 `401` 固定错误体，**响应体与服务端日志均不回显所提交的 token 值**，避免 token 写入访问日志或错误输出。客户端侧 token 只用于构造 `Authorization: Bearer <header>`，也不写入日志文件（`app_dir/runenote.log` 仅脱敏后的运行信息）。排查时请按 issue 模板要求，先把日志/配置片段里的 `api_key`、`bot_token`、`secret_key`、`access_key` 与 hub token  redact 掉再贴出来。
+
 ## HTTP API
 
 | 方法 & 路径 | 说明 |
 |---|---|
-| `GET /health` | `200 {ok:true, seq, service:"runenote-hub", version}` |
+| `GET /health` | 开放，`200 {ok:true, seq, notes, service:"runenote-hub", version}`；`seq` 为当前最高序列号，`notes` 为存活笔记数（墓碑不计），可用于反代健康检查 |
 | `GET /api/notes?since=<seq>` | `200 {seq, changes:[{seq, path, deleted, mtime, content?}]}`，只返回 `seq > since` 的路径当前状态，按 seq 升序 |
 | `GET /api/note?path=<urlencoded>` | `200` 正文（`text/markdown; charset=utf-8`）；不存在 `404` |
-| `PUT /api/note?path=<urlencoded>` | 请求体即正文（必须 UTF-8）→ 原子写文件、`seq+1`、写历史 → `{seq, path, sha256, size}` |
+| `PUT /api/note?path=<urlencoded>` | 请求体即正文（必须 UTF-8，**≤ 8 MiB**）→ 原子写文件、`seq+1`、写历史 → `{seq, path, sha256, size}`；超过 8 MiB 返回 `413 {"error":"body too large"}`，且不改动任何状态 |
 | `DELETE /api/note?path=<urlencoded>` | 删文件 + 墓碑、`seq+1` → `{seq, path, deleted:true}`；幂等时返回当前 seq |
-| `GET /events?since=<seq>` | `text/event-stream`，对 `since` 之后的每个变更发一条 `event: change` + `data: {JSON 同 changes 元素}`；之后每 15s 一行 `: keepalive`，单连接最长 60s / 2000 条事件后关闭，客户端按 `since=<最后收到的 seq>` 重连 |
+| `GET /events?since=<seq>` | `text/event-stream`，首帧带 `retry: 3000`（断线后 3s 重连），对 `since` 之后的每个变更发一条 `event: change` + `data: {JSON 同 changes 元素}`；之后每 15s 一行 `: keepalive`，单连接最长 60s / 2000 条事件后关闭，客户端按 `since=<最后收到的 seq>` 重连 |
 
 **content 内联**：`/api/notes` 的每条非删除变更都内联 `content`（正文），所以客户端每轮只需一次
 `GET /api/notes` 就能应用差异；`GET /api/note?path=` 只是给工具/调试用的单独取正文入口，两者内容一致。
@@ -111,3 +119,76 @@ runenote serve --help
 不连真网、不碰真实 vault：服务端 401/200、PUT/GET/DELETE 与 seq 递增、路径穿越拒绝、
 `since` 增量、history 快照、SSE 事件、重启后状态不丢，以及客户端双 vault 往返
 （新增/修改/删除/冲突）、`hub_seq` 持久化、`spawn_sync`/`spawn_test_connection` 的 Hub 分支。
+
+## 部署示例
+
+### systemd 单机部署
+
+```ini
+# /etc/systemd/system/runenote-hub.service
+[Unit]
+Description=RuneNote sync hub
+After=network.target
+
+[Service]
+Type=simple
+User=runenote
+Group=runenote
+WorkingDirectory=/srv/runenote-hub
+ExecStart=/usr/local/bin/runenote serve \
+  --bind 127.0.0.1:8787 \
+  --data /srv/runenote-hub/data \
+  --token-file /etc/runenote-hub/token
+Restart=on-failure
+RestartSec=5
+# token 文件只允许服务账号读，避免泄露到进程列表
+ReadWritePaths=/srv/runenote-hub/data /etc/runenote-hub/token
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+# token 文件（示例，实际请用安全方式生成）：
+install -m 0600 -o runenote -g runenote /dev/stdin /etc/runenote-hub/token <<'EOF'
+<把这里换成足够长的随机字符串，不要提交到仓库>
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now runenote-hub.service
+sudo systemctl status runenote-hub.service
+```
+
+对公网暴露时请把 Hub 绑在 `127.0.0.1`，前置 Nginx/Caddy 做反代 + TLS，并在反代上做限速；`/health` 可直接用于反代健康检查（无需 token），其余接口走 Bearer 鉴权。
+
+### curl 快速验证
+
+```bash
+TOKEN="$(cat /etc/runenote-hub/token)"
+BASE="http://127.0.0.1:8787"
+
+# 探活（无需 token）
+curl -s "$BASE/health" | python3 -m json.tool
+
+# 列出自 seq 0 以来的全部变更
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/notes?since=0" | python3 -m json.tool
+
+# 写入笔记（PUT，正文必须是 UTF-8，≤ 8 MiB；超限返回 413）
+curl -s -X PUT -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: text/markdown; charset=utf-8" \
+  --data-binary @"notes/hello.md" \
+  "$BASE/api/note?path=notes%2Fhello.md" | python3 -m json.tool
+
+# 取回笔记正文
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "$BASE/api/note?path=notes%2Fhello.md"
+
+# 删除笔记
+curl -s -X DELETE -H "Authorization: Bearer $TOKEN" \
+  "$BASE/api/note?path=notes%2Fhello.md" | python3 -m json.tool
+
+# SSE 订阅变更（首帧带 retry: 3000，之后每 15s 一条 keepalive）
+curl -N -H "Authorization: Bearer $TOKEN" "$BASE/events?since=0"
+```
+
+`path` 用 `%20` 表示空格、`%2F` 表示 `/`（**不用 `+`**）；服务端只解 `%XX`，`+` 保持字面量。
