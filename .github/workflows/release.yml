@@ -10,6 +10,11 @@ on:
         description: "Version to release (without leading v; defaults to Cargo.toml)"
         required: false
         type: string
+      publish:
+        description: "是否创建/更新 GitHub Release：true=发布；false=仅构建三端并上传 dist artifact（RC 真机验证），不触及 Release / Whether to create or update a GitHub Release: true=publish; false=build only, upload dist artifact for RC verification, no Release touched"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -138,7 +143,14 @@ jobs:
             --asset windows-x64=artifacts/bin-windows-x64/runenote.exe \
             "${EXTRA[@]}"
           cat dist/latest.json
+      - name: Upload dist as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
       - name: Publish GitHub Release
+        if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.publish != 'false' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
