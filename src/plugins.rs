@@ -37,7 +37,7 @@ const ALLOWED_PERMISSIONS: [&str; 4] = ["vault.read", "vault.write", "net", "pro
 
 /// One entry of the manifest `config` list. `default` is only a default: the
 /// value a plugin actually receives comes from `plugin-data/<id>/config.json`.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct ConfigField {
     #[serde(default)]
     pub key: String,
@@ -50,7 +50,7 @@ pub struct ConfigField {
 }
 
 /// `plugins/<id>/plugin.json`. Unknown fields are ignored (forward compatibility).
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct PluginManifest {
     #[serde(default)]
     pub id: String,
@@ -338,6 +338,122 @@ fn plugin_config(data_dir: &Path, manifest: &PluginManifest) -> Result<serde_jso
         }
     }
     Ok(serde_json::Value::Object(values))
+}
+
+/// Path to `app_dir/plugin-data/<id>/config.json`.
+pub fn plugin_config_path(app_dir: &Path, id: &str) -> PathBuf {
+    plugin_data_dir(app_dir, id).join("config.json")
+}
+
+/// Resolve the effective config for a plugin: manifest defaults overlaid with
+/// `plugin-data/<id>/config.json`. JSON 损坏返回 Err，不静默。
+pub fn effective_plugin_config(
+    app_dir: &Path,
+    manifest: &PluginManifest,
+) -> Result<serde_json::Value, String> {
+    let data_dir = plugin_data_dir(app_dir, &manifest.id);
+    plugin_config(&data_dir, manifest)
+}
+
+/// Save per-plugin config values to `plugin-data/<id>/config.json`.
+/// Only declared keys are updated; existing unknown keys are preserved.
+/// Rejects undeclared/empty keys; atomic write (0600) via
+/// [`crate::state::write_private_file`]; corrupt existing config is not
+/// clobbered.
+pub fn save_plugin_config(
+    app_dir: &Path,
+    manifest: &PluginManifest,
+    values: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    let declared: std::collections::BTreeSet<&str> = manifest
+        .config
+        .iter()
+        .map(|f| f.key.as_str())
+        .collect();
+    for key in values.keys() {
+        if key.trim().is_empty() {
+            return Err("配置 key 不能为空".to_string());
+        }
+        if !declared.contains(key.as_str()) {
+            return Err(format!("未声明的配置 key: {key}"));
+        }
+    }
+
+    let path = plugin_config_path(app_dir, &manifest.id);
+    let data_dir = plugin_data_dir(app_dir, &manifest.id);
+    fs::create_dir_all(&data_dir)
+        .map_err(|e| format!("无法创建插件数据目录 {}: {e}", data_dir.display()))?;
+
+    let mut existing: serde_json::Map<String, serde_json::Value> = if path.is_file() {
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("{} 不是有效 JSON，拒绝覆盖: {e}", path.display()))?;
+        match v {
+            serde_json::Value::Object(map) => map,
+            _ => {
+                return Err(format!(
+                    "{} 不是 JSON 对象，拒绝覆盖",
+                    path.display()
+                ));
+            }
+        }
+    } else {
+        serde_json::Map::new()
+    };
+
+    for (key, value) in values {
+        existing.insert(key.clone(), value.clone());
+    }
+
+    let body = serde_json::to_string_pretty(&serde_json::Value::Object(existing))
+        .map_err(|e| e.to_string())?;
+    crate::state::write_private_file(&path, body.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Parse a user-typed config value for a given field kind.
+///
+/// - `string`（默认/未知）→ JSON 字符串，原文保留；
+/// - `number`/`integer`/`float` → JSON 数字（解析失败报错）；
+/// - `boolean`/`bool` → JSON 布尔（true/false/1/0/yes/no/on/off，大小写不敏感）；
+/// - `json` → 解析任意 JSON；
+/// - 空字符串对 number/boolean 报错。
+pub fn parse_config_input(kind: &str, raw: &str) -> Result<serde_json::Value, String> {
+    match kind {
+        "string" => Ok(serde_json::Value::String(raw.to_string())),
+        "number" | "integer" | "float" => {
+            if raw.trim().is_empty() {
+                return Err("数值不能为空".to_string());
+            }
+            let trimmed = raw.trim();
+            if let Ok(n) = trimmed.parse::<i64>() {
+                return Ok(serde_json::Value::Number(
+                    serde_json::Number::from(n),
+                ));
+            }
+            let n: f64 = trimmed
+                .parse()
+                .map_err(|_| format!("不是有效数字: {raw}"))?;
+            let num = serde_json::Number::from_f64(n)
+                .ok_or_else(|| format!("不是有效数字: {raw}"))?;
+            Ok(serde_json::Value::Number(num))
+        }
+        "boolean" | "bool" => {
+            let lower = raw.trim().to_ascii_lowercase();
+            if lower.is_empty() {
+                return Err("布尔值不能为空".to_string());
+            }
+            let b = match lower.as_str() {
+                "true" | "1" | "yes" | "y" | "on" => true,
+                "false" | "0" | "no" | "n" | "off" => false,
+                _ => return Err(format!("不是有效布尔值: {raw}")),
+            };
+            Ok(serde_json::Value::Bool(b))
+        }
+        "json" => serde_json::from_str(raw)
+            .map_err(|e| format!("不是有效 JSON: {e}")),
+        _ => Ok(serde_json::Value::String(raw.to_string())),
+    }
 }
 
 /// Spawn `manifest.command` (never through a shell, cwd = plugin dir), write
@@ -1610,5 +1726,209 @@ print(json.dumps({"ok": True, "message": "from the last line"}))
         let (bytes, truncated) = read_capped(&b"abc"[..], 3);
         assert_eq!(bytes, b"abc");
         assert!(!truncated);
+    }
+
+    // --- plugin config read/write ------------------------------------------------
+
+    fn manifest_with_config() -> PluginManifest {
+        PluginManifest {
+            id: "cfg-demo".into(),
+            config: vec![
+                ConfigField {
+                    key: "notebook".into(),
+                    kind: "string".into(),
+                    label: "目标笔记本".into(),
+                    default: Some(serde_json::json!("03")),
+                },
+                ConfigField {
+                    key: "retries".into(),
+                    kind: "integer".into(),
+                    label: "重试次数".into(),
+                    default: Some(serde_json::json!(3)),
+                },
+            ],
+            ..PluginManifest::default()
+        }
+    }
+
+    #[test]
+    fn plugin_config_path_is_under_plugin_data() {
+        let app = tmp("config-path");
+        let path = plugin_config_path(&app, "demo");
+        assert_eq!(path, app.join("plugin-data/demo/config.json"));
+    }
+
+    #[test]
+    fn effective_plugin_config_merges_defaults_and_file() {
+        let app = tmp("effective-config");
+        let manifest = manifest_with_config();
+        // No config file: defaults only.
+        let values = effective_plugin_config(&app, &manifest).unwrap();
+        assert_eq!(values["notebook"], "03");
+        assert_eq!(values["retries"], 3);
+
+        let data_dir = plugin_data_dir(&app, "cfg-demo");
+        fs::create_dir_all(&data_dir).unwrap();
+        write(
+            &data_dir.join("config.json"),
+            r#"{"notebook":"99","extra":true}"#,
+        );
+        let values = effective_plugin_config(&app, &manifest).unwrap();
+        assert_eq!(values["notebook"], "99");
+        assert_eq!(values["retries"], 3);
+        assert_eq!(values["extra"], true);
+    }
+
+    #[test]
+    fn effective_plugin_config_rejects_corrupt_file() {
+        let app = tmp("corrupt-config");
+        let manifest = manifest_with_config();
+        let data_dir = plugin_data_dir(&app, "cfg-demo");
+        fs::create_dir_all(&data_dir).unwrap();
+        write(&data_dir.join("config.json"), "{ not json");
+        let err = effective_plugin_config(&app, &manifest).unwrap_err();
+        assert!(err.contains("不是有效 JSON"), "{err}");
+    }
+
+    #[test]
+    fn save_plugin_config_overrides_declared_and_keeps_unknown() {
+        let app = tmp("save-config");
+        let manifest = manifest_with_config();
+        let data_dir = plugin_data_dir(&app, "cfg-demo");
+        fs::create_dir_all(&data_dir).unwrap();
+        write(
+            &data_dir.join("config.json"),
+            r#"{"notebook":"03","extra":true,"orphan":1}"#,
+        );
+
+        let mut values = serde_json::Map::new();
+        values.insert("notebook".into(), serde_json::json!("99"));
+        values.insert("retries".into(), serde_json::json!(7));
+        save_plugin_config(&app, &manifest, &values).unwrap();
+
+        let text = fs::read_to_string(plugin_config_path(&app, "cfg-demo")).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved["notebook"], "99");
+        assert_eq!(saved["retries"], 7);
+        assert_eq!(saved["extra"], true);
+        assert_eq!(saved["orphan"], 1);
+    }
+
+    #[test]
+    fn save_plugin_config_creates_file_and_dir() {
+        let app = tmp("save-creates");
+        let manifest = manifest_with_config();
+        let mut values = serde_json::Map::new();
+        values.insert("notebook".into(), serde_json::json!("07"));
+        save_plugin_config(&app, &manifest, &values).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(plugin_config_path(&app, "cfg-demo")).unwrap())
+                .unwrap();
+        assert_eq!(saved["notebook"], "07");
+    }
+
+    #[test]
+    fn save_plugin_config_atomic_leaves_no_tmp() {
+        let app = tmp("save-atomic");
+        let manifest = manifest_with_config();
+        let mut values = serde_json::Map::new();
+        values.insert("notebook".into(), serde_json::json!("05"));
+        save_plugin_config(&app, &manifest, &values).unwrap();
+        let leftovers: Vec<String> = fs::read_dir(plugin_data_dir(&app, "cfg-demo"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp: {leftovers:?}");
+    }
+
+    #[test]
+    fn save_plugin_config_rejects_undeclared_and_empty_key() {
+        let app = tmp("save-reject");
+        let manifest = manifest_with_config();
+        let mut values = serde_json::Map::new();
+        values.insert("undeclared".into(), serde_json::json!(1));
+        let err = save_plugin_config(&app, &manifest, &values).unwrap_err();
+        assert!(err.contains("未声明"), "{err}");
+
+        let mut values = serde_json::Map::new();
+        values.insert("".into(), serde_json::json!(1));
+        let err = save_plugin_config(&app, &manifest, &values).unwrap_err();
+        assert!(err.contains("不能为空"), "{err}");
+
+        // File must not exist after a rejected save.
+        assert!(!plugin_config_path(&app, "cfg-demo").is_file());
+    }
+
+    #[test]
+    fn save_plugin_config_does_not_clobber_corrupt_existing() {
+        let app = tmp("save-corrupt");
+        let manifest = manifest_with_config();
+        let data_dir = plugin_data_dir(&app, "cfg-demo");
+        fs::create_dir_all(&data_dir).unwrap();
+        write(&data_dir.join("config.json"), "{ not json");
+        let mut values = serde_json::Map::new();
+        values.insert("notebook".into(), serde_json::json!("01"));
+        let err = save_plugin_config(&app, &manifest, &values).unwrap_err();
+        assert!(err.contains("不是有效 JSON"), "{err}");
+        // Original corrupt content untouched.
+        let text = fs::read_to_string(data_dir.join("config.json")).unwrap();
+        assert_eq!(text, "{ not json");
+    }
+
+    // --- parse_config_input -------------------------------------------------------
+
+    #[test]
+    fn parse_config_input_string_keeps_raw_text() {
+        let v = parse_config_input("string", " hello ").unwrap();
+        assert_eq!(v, serde_json::json!(" hello "));
+        let v = parse_config_input("unknown-kind", "whatever").unwrap();
+        assert_eq!(v, serde_json::json!("whatever"));
+    }
+
+    #[test]
+    fn parse_config_input_number_accepts_int_and_float() {
+        let v = parse_config_input("integer", "42").unwrap();
+        assert_eq!(v, serde_json::json!(42));
+        let v = parse_config_input("float", "3.14").unwrap();
+        assert_eq!(v, serde_json::json!(3.14));
+        let v = parse_config_input("number", "  -7  ").unwrap();
+        assert_eq!(v, serde_json::json!(-7));
+        let err = parse_config_input("number", "abc").unwrap_err();
+        assert!(err.contains("不是有效数字"), "{err}");
+        let err = parse_config_input("integer", "").unwrap_err();
+        assert!(err.contains("不能为空"), "{err}");
+    }
+
+    #[test]
+    fn parse_config_input_bool_accepts_many_forms() {
+        for truthy in ["true", "TRUE", "1", "yes", "YES", "on", "On"] {
+            assert_eq!(
+                parse_config_input("boolean", truthy).unwrap(),
+                serde_json::json!(true),
+                "{truthy}"
+            );
+        }
+        for falsy in ["false", "0", "no", "off", "n"] {
+            assert_eq!(
+                parse_config_input("bool", falsy).unwrap(),
+                serde_json::json!(false),
+                "{falsy}"
+            );
+        }
+        let err = parse_config_input("boolean", "maybe").unwrap_err();
+        assert!(err.contains("不是有效布尔值"), "{err}");
+        let err = parse_config_input("bool", "").unwrap_err();
+        assert!(err.contains("不能为空"), "{err}");
+    }
+
+    #[test]
+    fn parse_config_input_json_parses_arbitrary() {
+        let v = parse_config_input("json", r#"{"a": [1, 2], "b": null}"#).unwrap();
+        assert_eq!(v["a"], serde_json::json!([1, 2]));
+        assert_eq!(v["b"], serde_json::Value::Null);
+        let err = parse_config_input("json", "{ not json").unwrap_err();
+        assert!(err.contains("不是有效 JSON"), "{err}");
     }
 }

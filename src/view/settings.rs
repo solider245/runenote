@@ -1,6 +1,6 @@
 //! Settings dialog: General, AI, Sync, Notify, Git, Plugins and About sections.
 
-use rune::{El, col, el, row, spacer, text};
+use rune::{El, TextEdit, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, SegmentedControl, Switch, TextInput};
 
 use crate::state::{AppState, SettingsSection, ThemePref, APP_VERSION, RUNE_PINNED_REV};
@@ -714,33 +714,60 @@ fn plugins_section(s: &AppState, k: &Kit) -> El {
                         .wrap_anywhere(),
                 );
                 if !manifest.config.is_empty() {
-                    let fields = manifest
-                        .config
-                        .iter()
-                        .map(|field| {
-                            let label = if field.label.trim().is_empty() {
-                                &field.key
-                            } else {
-                                &field.label
-                            };
-                            let kind = if field.kind.trim().is_empty() {
-                                "string"
-                            } else {
-                                &field.kind
-                            };
-                            match &field.default {
-                                Some(default) => format!("{label} ({kind}) = {default}"),
-                                None => format!("{label} ({kind})"),
-                            }
-                        })
-                        .collect::<Vec<String>>()
-                        .join(" · ");
+                    for field in &manifest.config {
+                        let label = if field.label.trim().is_empty() {
+                            field.key.clone()
+                        } else {
+                            field.label.clone()
+                        };
+                        let kind = if field.kind.trim().is_empty() {
+                            "string".to_string()
+                        } else {
+                            field.kind.clone()
+                        };
+                        let default_str = match &field.default {
+                            Some(d) => d.to_string(),
+                            None => "无".to_string(),
+                        };
+                        let edit_key = format!("{id}:{}", field.key);
+                        let edit_key_for_edit = edit_key.clone();
+                        let empty_edit = TextEdit::new("");
+                        let edit_ref = s.plugin_config_edits.get(&edit_key).unwrap_or(&empty_edit);
+                        let hint_text = format!(
+                            "类型 {kind} · 默认 {default_str} · 存 {config_path}",
+                            config_path = crate::plugins::plugin_config_path(
+                                &s.app_dir,
+                                &manifest.id
+                            )
+                            .display()
+                        );
+                        card = card.child(
+                            field_wrap(
+                                k,
+                                &label,
+                                TextInput::new(edit_ref)
+                                    .width(None)
+                                    .on_edit(move |s: &mut AppState| {
+                                        s.plugin_config_edits
+                                            .entry(edit_key_for_edit.clone())
+                                            .or_insert_with(|| TextEdit::new(""))
+                                    })
+                                    .build(k)
+                                    .key(format!("plugin-config-{dir_name}-{}", field.key)),
+                                Some(&hint_text),
+                            ),
+                        );
+                    }
+                    let save_id = manifest.id.clone();
                     card = card.child(
-                        text(format!("配置（只读）: {fields}"))
-                            .font(k.ty.small)
-                            .color(c.text_faint)
-                            .wrap()
-                            .wrap_anywhere(),
+                        Button::new("保存配置")
+                            .variant(ButtonVariant::Contrast)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut AppState| {
+                                s.save_plugin_config_for(&save_id)
+                            })
+                            .build(k)
+                            .key(format!("plugin-config-save-{dir_name}")),
                     );
                 }
             }

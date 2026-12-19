@@ -935,6 +935,9 @@ pub struct AppState {
     pub skill_preview_text: String,
     /// Plugin directories scanned from `app_dir/plugins`; refreshed on focus/settings open.
     pub plugins: Vec<crate::plugins::PluginEntry>,
+    /// Pending per-plugin config edits keyed by `"{id}:{key}"`. Seeded from
+    /// `effective_plugin_config` values and flushed by `save_plugin_config_for`.
+    pub plugin_config_edits: BTreeMap<String, TextEdit>,
     pub theme: ThemePref,
     pub sync: SyncState,
     pub manifest: SyncManifest,
@@ -1047,6 +1050,7 @@ impl AppState {
             skill_preview_open: false,
             skill_preview_text: String::new(),
             plugins,
+            plugin_config_edits: BTreeMap::new(),
             sync: SyncState::default(),
             manifest: SyncManifest::default(),
             notify_result: None,
@@ -1957,6 +1961,111 @@ impl AppState {
     /// Deliberately never called per frame.
     pub fn reload_plugins(&mut self) {
         self.plugins = crate::plugins::scan_plugins(&self.app_dir);
+        self.ensure_plugin_config_edits();
+    }
+
+    /// Seed `plugin_config_edits` from effective config values for every plugin
+    /// that has a valid manifest and declared config fields. Existing edits are
+    /// never overwritten so in-flight typing is not swallowed.
+    pub fn ensure_plugin_config_edits(&mut self) {
+        for entry in &self.plugins {
+            let Some(manifest) = &entry.manifest else {
+                continue;
+            };
+            // A valid manifest means entry.errors is empty (see scan_plugins).
+            let id = entry.id();
+            let Ok(effective) = crate::plugins::effective_plugin_config(&self.app_dir, manifest)
+            else {
+                continue;
+            };
+            let Some(object) = effective.as_object() else {
+                continue;
+            };
+            for field in &manifest.config {
+                let key = format!("{id}:{}", field.key);
+                if self.plugin_config_edits.contains_key(&key) {
+                    continue;
+                }
+                let text = object
+                    .get(&field.key)
+                    .map(|v| match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        _ => v.to_string(),
+                    })
+                    .unwrap_or_else(|| {
+                        field
+                            .default
+                            .as_ref()
+                            .map(|d| match d {
+                                serde_json::Value::String(s) => s.clone(),
+                                _ => d.to_string(),
+                            })
+                            .unwrap_or_default()
+                    });
+                self.plugin_config_edits
+                    .insert(key, TextEdit::new(&text));
+            }
+        }
+    }
+
+    /// Save pending edits for one plugin's declared config fields to
+    /// `plugin-data/<id>/config.json`. On any parse failure toast and write
+    /// nothing; on success flush the file and toast confirmation.
+    pub fn save_plugin_config_for(&mut self, id: &str) {
+        let Some(entry) = self.plugins.iter().find(|e| e.id() == id) else {
+            self.set_toast(format!("找不到插件: {id}"));
+            return;
+        };
+        let Some(manifest) = &entry.manifest else {
+            self.set_toast(format!("插件 {id} 清单无效"));
+            return;
+        };
+        if !entry.errors.is_empty() {
+            self.set_toast(format!("插件 {id} 清单无效: {}", entry.errors.join("; ")));
+            return;
+        }
+
+        let mut values = serde_json::Map::new();
+        for field in &manifest.config {
+            let edit_key = format!("{id}:{}", field.key);
+            let raw = self
+                .plugin_config_edits
+                .get(&edit_key)
+                .map(|e| e.text.clone())
+                .unwrap_or_default();
+            match crate::plugins::parse_config_input(&field.kind, &raw) {
+                Ok(value) => {
+                    values.insert(field.key.clone(), value);
+                }
+                Err(e) => {
+                    self.set_toast(format!("保存插件配置失败: {e}"));
+                    return;
+                }
+            }
+        }
+
+        if let Err(e) = crate::plugins::save_plugin_config(&self.app_dir, manifest, &values) {
+            self.set_toast(format!("保存插件配置失败: {e}"));
+            return;
+        }
+
+        // Re-seed edits from disk so the UI shows persisted values.
+        if let Ok(effective) = crate::plugins::effective_plugin_config(&self.app_dir, manifest) {
+            if let Some(object) = effective.as_object() {
+                for field in &manifest.config {
+                    let edit_key = format!("{id}:{}", field.key);
+                    if let Some(v) = object.get(&field.key) {
+                        let text = match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            _ => v.to_string(),
+                        };
+                        self.plugin_config_edits
+                            .insert(edit_key, TextEdit::new(&text));
+                    }
+                }
+            }
+        }
+        self.set_toast(format!("已保存插件配置: {id}"));
     }
 
     /// Persist one plugin's enabled flag, refresh the list and report the result.
@@ -3556,5 +3665,123 @@ mod ui_robust_tests {
         let ids: Vec<&str> = COMMANDS.iter().map(|(id, _, _)| *id).collect();
         assert!(ids.contains(&"copy-note"));
         assert!(ids.contains(&"new-from-clipboard"));
+    }
+
+    // --- plugin config edits ------------------------------------------------------
+
+    fn plugin_manifest_with_config() -> crate::plugins::PluginManifest {
+        crate::plugins::PluginManifest {
+            id: "cfg-demo".into(),
+            name: "Config Demo".into(),
+            version: "0.1.0".into(),
+            api: 1,
+            types: vec!["recipe".into()],
+            config: vec![
+                crate::plugins::ConfigField {
+                    key: "notebook".into(),
+                    kind: "string".into(),
+                    label: "目标笔记本".into(),
+                    default: Some(serde_json::json!("03")),
+                },
+                crate::plugins::ConfigField {
+                    key: "retries".into(),
+                    kind: "integer".into(),
+                    label: "重试次数".into(),
+                    default: Some(serde_json::json!(3)),
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn write_plugin_manifest(app: &Path, id: &str, manifest: &crate::plugins::PluginManifest) {
+        let dir = crate::plugins::plugins_dir(app).join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let text = serde_json::to_string(manifest).unwrap();
+        fs::write(dir.join("plugin.json"), &text).unwrap();
+    }
+
+    #[test]
+    fn ensure_plugin_config_edits_seeds_from_effective_config() {
+        let (_root, mut s) = state_with_vault("plugin-edits-seed");
+        let app = s.app_dir.clone();
+        write_plugin_manifest(&app, "cfg-demo", &plugin_manifest_with_config());
+        // Pre-seed a config file overriding the default.
+        let data_dir = crate::plugins::plugin_data_dir(&app, "cfg-demo");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("config.json"), r#"{"notebook":"99"}"#).unwrap();
+
+        s.reload_plugins();
+        let key = "cfg-demo:notebook";
+        assert!(s.plugin_config_edits.contains_key(key));
+        assert_eq!(s.plugin_config_edits[key].text, "99");
+        // Default for a field not in the file.
+        let key = "cfg-demo:retries";
+        assert_eq!(s.plugin_config_edits[key].text, "3");
+    }
+
+    #[test]
+    fn ensure_plugin_config_edits_does_not_overwrite_existing() {
+        let (_root, mut s) = state_with_vault("plugin-edits-keep");
+        let app = s.app_dir.clone();
+        write_plugin_manifest(&app, "cfg-demo", &plugin_manifest_with_config());
+        s.reload_plugins();
+        // User has typed something; reload must not clobber it.
+        s.plugin_config_edits
+            .get_mut("cfg-demo:notebook")
+            .unwrap()
+            .text = "user-typed".into();
+        s.reload_plugins();
+        assert_eq!(s.plugin_config_edits["cfg-demo:notebook"].text, "user-typed");
+    }
+
+    #[test]
+    fn save_plugin_config_for_writes_file_and_syncs_edits() {
+        let (_root, mut s) = state_with_vault("plugin-edits-save");
+        let app = s.app_dir.clone();
+        write_plugin_manifest(&app, "cfg-demo", &plugin_manifest_with_config());
+        s.reload_plugins();
+
+        s.plugin_config_edits
+            .get_mut("cfg-demo:notebook")
+            .unwrap()
+            .text = "07".into();
+        s.plugin_config_edits
+            .get_mut("cfg-demo:retries")
+            .unwrap()
+            .text = "5".into();
+        s.save_plugin_config_for("cfg-demo");
+
+        let saved: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(crate::plugins::plugin_config_path(&app, "cfg-demo")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["notebook"], "07");
+        assert_eq!(saved["retries"], 5);
+        // Toast + edits re-synced from disk.
+        assert!(s.toast.as_deref().unwrap_or("").contains("已保存插件配置: cfg-demo"));
+        assert_eq!(s.plugin_config_edits["cfg-demo:notebook"].text, "07");
+        assert_eq!(s.plugin_config_edits["cfg-demo:retries"].text, "5");
+    }
+
+    #[test]
+    fn save_plugin_config_for_parse_failure_leaves_file_untouched() {
+        let (_root, mut s) = state_with_vault("plugin-edits-fail");
+        let app = s.app_dir.clone();
+        write_plugin_manifest(&app, "cfg-demo", &plugin_manifest_with_config());
+        s.reload_plugins();
+
+        s.plugin_config_edits
+            .get_mut("cfg-demo:retries")
+            .unwrap()
+            .text = "not-a-number".into();
+        s.save_plugin_config_for("cfg-demo");
+
+        assert!(!crate::plugins::plugin_config_path(&app, "cfg-demo").is_file());
+        assert!(s
+            .toast
+            .as_deref()
+            .unwrap_or("")
+            .contains("保存插件配置失败"));
     }
 }
