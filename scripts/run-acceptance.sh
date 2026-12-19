@@ -119,7 +119,7 @@ if [ "$FAST" -eq 0 ]; then
     size=$(wc -c < "out/$shot" | tr -d ' ')
     if [ "$size" -lt 61440 ]; then echo "out/$shot too small ($size bytes)" >&2; exit 1; fi
     file "out/$shot" | grep -q "PNG image data" || { echo "out/$shot is not a PNG" >&2; exit 1; }
-    echo "out/$shot  $size bytes  $(file -b "$out/$shot")" | tee -a logs/acceptance.log
+    echo "out/$shot  $size bytes  $(file -b "out/$shot")" | tee -a logs/acceptance.log
   done
 
   # 4. Verify the 11 mandatory screenshots are PNGs >= 60KB (the v0.2.0 scenes are checked

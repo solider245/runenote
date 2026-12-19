@@ -23,7 +23,9 @@
     "delete_remote": false,
     "hub_url": "",
     "hub_token": "",
-    "hub_delete": false
+    "hub_delete": false,
+    "ignore": [],
+    "interval_minutes": 0
   },
   "notify": {
     "enabled": true,
@@ -41,6 +43,9 @@
   "update": {
     "enabled": false,
     "url": ""
+  },
+  "search": {
+    "max_hits": 100
   },
   "left_width": 260.0,
   "right_width": 320.0,

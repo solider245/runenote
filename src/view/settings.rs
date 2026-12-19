@@ -118,11 +118,11 @@ fn field_wrap(k: &Kit, label: &str, el: El, help: Option<&str>) -> El {
 /// 同一套判定，只展示不做网络决策。
 fn sync_mode_badge(k: &Kit, mode: SyncMode) -> El {
     let (label, color) = match mode {
-        SyncMode::Hub => ("Hub · 已配置", k.c.text_accent),
-        SyncMode::S3 => ("S3 兼容 · 已配置", k.c.text_base),
-        SyncMode::Unconfigured => ("未配置", k.c.text_faint),
+        SyncMode::Hub => (format!("{} · 已配置", mode.label()), k.c.text_accent),
+        SyncMode::S3 => (format!("{} 兼容 · 已配置", mode.label()), k.c.text_base),
+        SyncMode::Unconfigured => (mode.label().to_string(), k.c.text_faint),
     };
-    row().w_full().gap(6.0).items_center()
+    row().gap(4.0).items_center()
         .child(text("同步模式").font(k.ty.small).color(k.c.text_muted))
         .child(
             el()
@@ -133,7 +133,6 @@ fn sync_mode_badge(k: &Kit, mode: SyncMode) -> El {
                 .center_y()
                 .child(text(label).font(k.ty.small).color(color)),
         )
-        .child(spacer())
 }
 
 /// 设置各分区底部的「恢复此分区默认」：首次点击进入 5 s 二次确认（按钮文案变
@@ -365,8 +364,15 @@ fn sync_section(s: &AppState, k: &Kit) -> El {
         );
     }
     col_el = col_el
-        .child(heading(k, "同步中心（runenote serve）"))
-        .child(sync_mode_badge(k, s.config.sync.sync_mode()))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(heading(k, "同步中心（runenote serve）"))
+                .child(spacer())
+                .child(sync_mode_badge(k, s.config.sync.sync_mode())),
+        )
         .child(field_wrap(k, "Hub URL", TextInput::new(&s.edits.sync_hub_url)
             .width(None)
             .placeholder("http://127.0.0.1:8787")

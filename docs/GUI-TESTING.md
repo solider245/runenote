@@ -19,7 +19,7 @@
 |---|---|---|---|---|
 | **T0** 静态 / 单元 | `cargo check` + `cargo test` | 逻辑、状态机、数据格式、0 warnings | 不能证明窗口 / 交互 | `just check` / `just test` |
 | **T1** Headless 渲染 | `runenote --scene <name> --snap out/<name>.png`（**仅 debug 构建**） | 15 个场景可见、布局 / 文字可读、PNG 稳定 | 不覆盖真实输入、点击、窗口焦点 | `just scene <name>` |
-| **T2** Linux 全链路验收 | `scripts/run-acceptance.sh` | 测试 + 15 场景截图 + 插件 CLI 冒烟 + 密钥扫描 | 不是交互式 GUI 测试 | `just acceptance` |
+| **T2** Linux 全链路验收 | `scripts/run-acceptance.sh`（`--fast` 跳过截图） | 测试 + 15 场景截图 + 插件 CLI 冒烟 + 密钥扫描 | 不是交互式 GUI 测试 | `just acceptance` |
 | **T3** macOS GUI 自动化 | **Alma computer-use**：`alma cu`（`status/doctor/list_apps/windows/get_app_state/press_key/click/type_text/shot`）或 `computer-use` MCP | 窗口出现、AX 树可见元素 / 文案、快捷键与点击后的真实界面变化、真实截图 | 需已解锁图形会话；需 Accessibility + Screen Recording 权限；`alma cu` 仅 macOS helper | `scripts/gui-smoke/macos.sh` |
 | **T4** Windows (P16) GUI 自动化 | PowerShell **交互式计划任务** + DPI-aware 截图；或 **Motty MCP**（`motty__terminal_exec` / `motty__desktop_screenshot`）；**TailRemote** 供人眼复核 | Windows 真实窗口启动、可见文案、截图、关键点击 | 不能从 SSH session 0 直接开窗；Motty 只认 `Host: 127.0.0.1`（走 Alma 本机隧道）；失败须标 skipped/blocked | `scripts/gui-smoke/p16-smoke.ps1` |
 
@@ -79,7 +79,7 @@ RUNENOTE_APP_DIR=fixtures ./target/debug/runenote \
 ./scripts/run-acceptance.sh
 ```
 
-> 说明：本树里 `scripts/run-acceptance.sh` **没有 `--fast` 参数**；不要文档化不存在的开关。
+> 说明：`scripts/run-acceptance.sh --fast` 跳过 headless 截图渲染/截图校验，但仍跑 check/test/插件 CLI 冒烟/密钥扫描；默认不带参数仍渲染并校验全部 15 场景。需要更快迭代时用 `--fast`，发布前用完整默认模式。
 > 若后续 lane 新增了参数，以脚本实际实现 / `--help` 为准。
 
 ### T3 macOS（`scripts/gui-smoke/macos.sh`）

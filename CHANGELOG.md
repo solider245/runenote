@@ -2,7 +2,7 @@
 
 ## 未发布 — 插件框架 P1/P2 + P3 体验（2026-12-19）
 
-未发布，版本号待定。基线：`cargo test` 371 passed / 3 ignored；
+未发布，版本号待定。基线：`cargo test` 430 passed / 3 ignored；
 `scripts/run-acceptance.sh` 全绿（15 场景）。
 
 ### 应用图标
@@ -59,6 +59,16 @@
 - **快速切换 / 搜索**：⌘O 空查询列最近 5 篇（session 内去重、缺失自动 prune）；搜索提交记录最近 5 条历史并在空查询时展示可点击 chips。
 - **文档 / 工程**：README 加 Release/CI/License 徽章、15 张 `out/` 截图总览与启动注意事项；AGENTS 补 hub/log/instance/plugins/templates/init 模块地图；新增 `justfile`（check/test/acceptance/scene/hub-local）。
 
+### 下一轮 8-lane 优化（2026-12-19）
+
+- **编辑**：`⌘F` 当前笔记查找条（输入框、命中 `当前/总数`、上一个/下一个、Enter/Shift+Enter、Esc、切换笔记清理；真实设置选区，`TextArea` 无滚动定位 API 时按行高近似滚动）。
+- **AI 面板**：reasoning 折叠/展开/复制（只复制 reasoning 原文）；测试连接显示耗时（成功/失败）；复制当前对话 Markdown（`## User` / `## Assistant`，空对话不写剪贴板）；temperature 预设 `0.2 / 0.7 / 1.0`；可选历史预算提示。
+- **同步 / Git**：`sync.ignore` glob（`*`/`?`/`**`，上传/下载/删除统一过滤；非空模式不崩溃）；同步摘要附耗时/速度/字节；S3 测试连接显示对象数/首 key/权限提示；`sync.interval_minutes` 定时自动同步（默认关、不重叠/失败退避）；`RUNENOTE_TG_BOT_TOKEN` 优先于 config；Git 历史复制等既有能力保持。
+- **Vault / 搜索**：反链仅右侧面板激活时计算；正文搜索跳过 >1MB 文件（标题仍可搜）；启动/刷新清理 >1h 的 `.tmp-*` 原子写临时文件；`search.max_hits`（默认 100，1..=1000）；body cache 刷新时回收已删除笔记。
+- **设置 / 快捷键**：`⌘+`/`⌘-`/`⌘0` 调字号（10–28，持久化）；同步模式徽标 `Hub / S3 / 未配置`；`⌘1/2/3` 切换右侧 AI/大纲/反向链接；每分区「恢复此分区默认」+ 5 秒二次确认（只重置配置/未保存插件草稿，不删 vault/插件数据）。
+- **插件安全**：敏感权限插件首次启用需在设置页确认（列 id + 权限，取消不启用；CLI enable 保持显式动作）；插件执行写脱敏审计 `plugin-audit.log`（时间/id/action/dry_run/ok/错误摘要，不含 env/token/正文，256KiB 轮转）；`plugins config get|set <id> …` JSON/非 0 错误。
+- **文档 / 验收**：`docs/serve-hub.md` 补 `--token-file`、`/health`、8MiB/413、SSE retry、日志脱敏与 systemd/curl 示例；`scripts/run-acceptance.sh` 末尾总耗时 + `--fast`（跳截图但保留 check/test/CLI 冒烟/密钥扫描）；`docs/GUI-TESTING.md` 与 `scripts/gui-smoke/{README, macos.sh, p16-smoke.ps1, REPORT-template.md}` 固化 computer-use + TailRemote/Motty MCP 的 GUI 冒烟；README 徽章/15 张截图总览/justfile；AGENTS 模块地图更新。
+
 ### 参考插件与文档
 
 - **`edgeever-publish`**（publish）：通过 EdgeEver MCP 写入 notebook；dry-run 不联网不需要 token；按标题幂等（已存在则跳过）；token 只从 `EDGEEVER_TOKEN` 或 `~/.config/alma/secrets/edgeever.env` 读取，不打印。
@@ -68,7 +78,7 @@
 
 ### 验证
 
-- `cargo test`：371 passed / 3 ignored。
+- `cargo test`：430 passed / 3 ignored。
 - `scripts/run-acceptance.sh`：全绿（15 场景）。
 
 ## v0.2.1 — 2026-12-19

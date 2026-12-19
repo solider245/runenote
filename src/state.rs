@@ -814,8 +814,9 @@ mod tests {
     #[test]
     fn reset_settings_section_about_is_noop() {
         let mut s = AppState::setup(PathBuf::from("/tmp/runenote-test-reset-about"), None);
+        let before = s.config.clone();
         s.reset_settings_section(SettingsSection::About);
-        assert_eq!(s.config, Config::default());
+        assert_eq!(s.config, before, "About reset must leave all config fields unchanged");
     }
 }
 
