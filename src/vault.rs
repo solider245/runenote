@@ -230,9 +230,14 @@ pub fn write_note(root: &Path, rel: &str, content: &str) -> std::io::Result<Path
     Ok(path)
 }
 
+/// Prefix reserved for atomic-write temp files. It is short and never contains the target
+/// file name, so a note close to the filesystem's 255-byte per-name limit can still be
+/// written atomically.
+const ATOMIC_TMP_PREFIX: &str = ".runenote-tmp-";
+
 /// Per-write suffix for [`atomic_tmp_path`]: a process-local counter (unique even for
 /// concurrent writes) plus the clock's sub-second part (distinct across runs that reuse a
-/// pid). Both parts are decimal, so older `.tmp-*` cleanup rules still recognise the name.
+/// pid).
 fn unique_tmp_suffix() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -244,14 +249,13 @@ fn unique_tmp_suffix() -> String {
     format!("{seq}-{nanos}")
 }
 
-/// Sibling temp path used by [`write_file_atomic`]: `.<name>.tmp-<pid>-<seq>-<nanos>`.
-/// The leading dot keeps it out of `scan`; the numeric suffix keeps it compatible with
-/// [`is_atomic_tmp_name`] (and therefore with stale-file cleanup from older versions).
+/// Sibling temp path used by [`write_file_atomic`] (and the hub):
+/// `.runenote-tmp-<pid>-<seq>-<nanos>`. The leading dot keeps it out of `scan`, and the
+/// name length is independent of the target basename (see [`is_atomic_tmp_name`]).
 pub fn atomic_tmp_path(path: &Path) -> PathBuf {
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("note");
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     parent.join(format!(
-        ".{name}.tmp-{}-{}",
+        "{ATOMIC_TMP_PREFIX}{}-{}",
         std::process::id(),
         unique_tmp_suffix()
     ))
@@ -286,16 +290,28 @@ fn write_file_atomic_with_tmp(path: &Path, data: &[u8], tmp: &Path) -> std::io::
 /// Age after which an atomic-write temp file is considered abandoned (#66).
 pub const TMP_FILE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+/// True for an all-decimal, dash-separated suffix such as `123`, `42-7` or `1-2-3`.
+fn is_numeric_tmp_suffix(suffix: &str) -> bool {
+    !suffix.is_empty()
+        && suffix
+            .split('-')
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
 /// True for the sibling temp names written by [`write_file_atomic`] (and the hub):
-/// `.<name>.tmp-<pid>` or `.<name>.tmp-<pid>-<n>[-<n>…]` (all-numeric suffix parts, which
-/// keeps names from older and newer versions mutually cleanable). Anything else is a user
-/// file and is never touched by the cleanup.
+/// - current: `.runenote-tmp-<pid>-<seq>-<nanos>` (at least three numeric parts);
+/// - older versions: `.<name>.tmp-<pid>` or `.<name>.tmp-<pid>-<n>[-<n>…]`.
+/// Every suffix part must be numeric, so ordinary user files are never matched by the
+/// cleanup. The `.runenote-tmp-` prefix is reserved for these temp files.
 pub fn is_atomic_tmp_name(name: &str) -> bool {
+    if let Some(suffix) = name.strip_prefix(ATOMIC_TMP_PREFIX) {
+        if suffix.split('-').count() >= 3 && is_numeric_tmp_suffix(suffix) {
+            return true;
+        }
+    }
     let Some(rest) = name.strip_prefix('.') else { return false };
     let Some((stem, suffix)) = rest.rsplit_once(".tmp-") else { return false };
-    !stem.is_empty()
-        && !suffix.is_empty()
-        && suffix.split('-').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    !stem.is_empty() && is_numeric_tmp_suffix(suffix)
 }
 
 /// Remove abandoned atomic-write temp files older than `max_age` under `root` (#66).
@@ -1051,13 +1067,14 @@ mod tests {
         assert_eq!(paths.len(), 32, "every atomic write needs its own temp name");
         for path in &paths {
             let name = path.file_name().unwrap().to_str().unwrap();
-            assert!(name.starts_with(".a.md.tmp-"), "{name}");
+            assert!(name.starts_with(ATOMIC_TMP_PREFIX), "{name}");
             assert!(is_atomic_tmp_name(name), "cleanup must recognise {name}");
-            // The pre-#86 rule only accepted numeric suffix segments: stay compatible.
-            let suffix = name.rsplit_once(".tmp-").unwrap().1;
+            // The suffix stays all-numeric: <pid>-<seq>-<nanos>, independent of the target.
+            let suffix = name.strip_prefix(ATOMIC_TMP_PREFIX).unwrap();
+            assert_eq!(suffix.split('-').count(), 3, "{name}");
             assert!(
                 suffix.split('-').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
-                "{name} must keep the numeric .tmp-<pid>-… shape"
+                "{name} must keep the numeric <pid>-<seq>-<nanos> shape"
             );
             fs::write(path, "x").unwrap();
         }
@@ -1132,10 +1149,31 @@ mod tests {
 
     #[test]
     fn atomic_tmp_names_match_only_our_temp_pattern() {
-        for name in [".a.md.tmp-123", ".note.tmp-42-7", ".x.tmp-0"] {
+        for name in [
+            ".runenote-tmp-123-4-5678",
+            ".runenote-tmp-0-0-0",
+            ".a.md.tmp-123",
+            ".note.tmp-42-7",
+            ".x.tmp-0",
+        ] {
             assert!(is_atomic_tmp_name(name), "{name} should match");
         }
-        for name in ["a.md.tmp-123", ".a.md.tmp", ".tmp-1", ".a.md.tmp-x", ".a.md.tmp-1-x", ".gitignore", "note.md"] {
+        for name in [
+            ".runenote-tmp-",
+            ".runenote-tmp-123",
+            ".runenote-tmp-12-34",
+            ".runenote-tmp-1-2-x",
+            ".runenote-tmpfile",
+            ".runenote-notes.md",
+            "runenote-tmp-1-2-3",
+            "a.md.tmp-123",
+            ".a.md.tmp",
+            ".tmp-1",
+            ".a.md.tmp-x",
+            ".a.md.tmp-1-x",
+            ".gitignore",
+            "note.md",
+        ] {
             assert!(!is_atomic_tmp_name(name), "{name} should not match");
         }
     }
@@ -1147,22 +1185,88 @@ mod tests {
         fs::create_dir_all(root.join("sub")).unwrap();
         fs::write(root.join(".a.md.tmp-123"), "x").unwrap();
         fs::write(root.join("sub/.b.md.tmp-456-1"), "x").unwrap();
+        fs::write(root.join(".runenote-tmp-4242-7-123456789"), "x").unwrap();
         // Not our naming: must survive even when old.
         fs::write(root.join(".keep.tmp"), "x").unwrap();
+        fs::write(root.join(".runenote-notes.md"), "x").unwrap();
         fs::write(root.join("note.md"), "x").unwrap();
 
         let now = SystemTime::now() + Duration::from_secs(2 * 60 * 60);
         let removed = cleanup_stale_tmp_files(&root, now, TMP_FILE_MAX_AGE);
-        assert_eq!(removed, vec![".a.md.tmp-123", "sub/.b.md.tmp-456-1"]);
+        assert_eq!(
+            removed,
+            vec![".a.md.tmp-123", ".runenote-tmp-4242-7-123456789", "sub/.b.md.tmp-456-1"]
+        );
         assert!(!root.join(".a.md.tmp-123").exists());
+        assert!(!root.join(".runenote-tmp-4242-7-123456789").exists());
         assert!(!root.join("sub/.b.md.tmp-456-1").exists());
         assert!(root.join(".keep.tmp").exists(), "user file must not be removed");
+        assert!(root.join(".runenote-notes.md").exists(), "user file must not be removed");
         assert!(root.join("note.md").exists());
 
         // A fresh temp file (younger than the max age) is left alone.
         fs::write(root.join(".c.md.tmp-789"), "x").unwrap();
         assert!(cleanup_stale_tmp_files(&root, SystemTime::now(), TMP_FILE_MAX_AGE).is_empty());
         assert!(root.join(".c.md.tmp-789").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_tmp_name_is_short_and_independent_of_the_target_basename() {
+        let root = tmp("tmp-longname-shape");
+        // 80 Chinese chars = 240 bytes, plus ".md" = 243 bytes (the NAS note was 241).
+        let long = format!("{}.md", "长".repeat(80));
+        assert_eq!(long.len(), 243);
+        let long_tmp = atomic_tmp_path(&root.join(&long));
+        let short_tmp = atomic_tmp_path(&root.join("a.md"));
+        assert_eq!(long_tmp.parent(), Some(root.as_path()));
+        assert_eq!(short_tmp.parent(), Some(root.as_path()));
+        for tmp_path in [&long_tmp, &short_tmp] {
+            let name = tmp_path.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with(ATOMIC_TMP_PREFIX), "{name}");
+            assert!(name.len() <= 64, "temp name is {} bytes: {name}", name.len());
+            assert!(is_atomic_tmp_name(name), "{name}");
+        }
+        assert!(
+            !long_tmp.to_string_lossy().contains(&long),
+            "the target name must not leak into the temp name"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn long_chinese_note_name_saves_atomically_and_cleans_up() {
+        use std::time::{Duration, SystemTime};
+        let root = tmp("long-note-save");
+        let dir = "真实笔记目录";
+        let file = format!("{}.md", "笔记".repeat(40)); // 240 bytes + ".md"
+        let rel = format!("{dir}/{file}");
+        assert_eq!(file.len(), 243);
+        assert!(file.len() <= 255, "single component must fit the filesystem limit");
+        assert!(rel.len() <= 1024);
+        let content = "---\ntitle: 长文件名\n---\n\n正文\n";
+
+        let path = write_note(&root, &rel, content).unwrap();
+        assert_eq!(read_note(&root, &rel).unwrap(), content);
+        // A second write replaces the note in place; no temp file is left behind.
+        write_note(&root, &rel, "第二版\n").unwrap();
+        assert_eq!(read_note(&root, &rel).unwrap(), "第二版\n");
+        let names: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![file.clone()], "{names:?}");
+
+        // The new short temp name is still picked up by the stale-file cleanup.
+        let stale = atomic_tmp_path(&path);
+        fs::write(&stale, "x").unwrap();
+        let now = SystemTime::now() + Duration::from_secs(2 * 60 * 60);
+        let removed = cleanup_stale_tmp_files(&root, now, TMP_FILE_MAX_AGE);
+        let stale_name = stale.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(removed, vec![format!("{dir}/{stale_name}")]);
+        assert!(!stale.exists());
+        assert!(path.exists(), "the real note must survive cleanup");
         let _ = fs::remove_dir_all(&root);
     }
 

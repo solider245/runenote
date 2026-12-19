@@ -20,7 +20,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -51,8 +51,6 @@ const SSE_HEARTBEAT_SECS: u64 = 15;
 const SSE_MAX_SECS: u64 = 60;
 /// How many events one SSE connection may push before it asks the client to reconnect.
 const SSE_MAX_EVENTS: usize = 2000;
-
-static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 // ---------------------------------------------------------------------------
 // Path safety
@@ -139,17 +137,9 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".{name}.tmp-{}-{n}", std::process::id()));
-    fs::write(&tmp, data)?;
-    match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+    // Reuse the vault's short, basename-independent temp name so long note names never
+    // overflow the filesystem's per-component limit (and cleanup recognises it).
+    vault::write_file_atomic(path, data)
 }
 
 pub fn state_path(root: &Path) -> PathBuf {
@@ -1205,6 +1195,7 @@ pub fn sync_hub_vault(
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::sync::atomic::AtomicUsize;
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -1703,6 +1694,67 @@ mod tests {
         assert_eq!(read(&b, "b.md").as_deref(), Some("B-v1\n"));
         assert_eq!(mb.hub_seq, 3);
         assert!(rb2.errors.is_empty(), "{rb2:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_atomic_write_handles_a_long_chinese_basename() {
+        let root = tmp_dir("atomic-longname");
+        // 80 Chinese chars = 240 bytes, plus ".md" = 243 bytes.
+        let file = format!("{}.md", "笔记".repeat(40));
+        assert_eq!(file.len(), 243);
+        let path = root.join(&file);
+        atomic_write(&path, "一".as_bytes()).unwrap();
+        atomic_write(&path, "二".as_bytes()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "二");
+        let names: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![file], "no temp file may be left behind");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_sync_roundtrips_a_long_chinese_note_put_get_delete() {
+        let hub = Hub::start("longname");
+        let root = tmp_dir("longname-vault");
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let rel = format!("真实笔记/{}.md", "笔记".repeat(40));
+        assert_eq!(Path::new(&rel).file_name().unwrap().len(), 243);
+        assert!(rel.len() <= 1024);
+        write(&a, &rel, "长名内容 v1\n");
+
+        let mut cfg = hub.cfg();
+        cfg.hub_delete = true;
+        let mut ma = SyncManifest::default();
+        let mut mb = SyncManifest::default();
+
+        // PUT: local push writes the note and its history snapshot through the hub.
+        let ra = sync_hub_vault(&a, &cfg, &mut ma, "20261219-100000").unwrap();
+        assert!(ra.errors.is_empty(), "{ra:?}");
+        assert_eq!(ra.uploaded, 1, "{ra:?}");
+        assert_eq!(hub.client().fetch_note(&rel).unwrap(), "长名内容 v1\n");
+
+        // GET: a fresh vault pulls the same long-named note.
+        let rb = sync_hub_vault(&b, &cfg, &mut mb, "20261219-100100").unwrap();
+        assert!(rb.errors.is_empty(), "{rb:?}");
+        assert_eq!(rb.downloaded, 1, "{rb:?}");
+        assert_eq!(read(&b, &rel).as_deref(), Some("长名内容 v1\n"));
+
+        // DELETE: the tombstone round-trips and removes the file on both sides.
+        fs::remove_file(a.join(&rel)).unwrap();
+        let ra2 = sync_hub_vault(&a, &cfg, &mut ma, "20261219-100200").unwrap();
+        assert!(ra2.errors.is_empty(), "{ra2:?}");
+        assert_eq!(ra2.uploaded, 1, "{ra2:?}");
+        assert!(!hub.data.join(&rel).exists(), "hub removed the long-name note");
+        let rb2 = sync_hub_vault(&b, &cfg, &mut mb, "20261219-100300").unwrap();
+        assert!(rb2.errors.is_empty(), "{rb2:?}");
+        assert_eq!(read(&b, &rel), None, "peer deleted the long-name note");
         let _ = fs::remove_dir_all(&root);
     }
 
