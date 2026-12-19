@@ -8,7 +8,8 @@ use crate::ai::AiMessage;
 use crate::mcp::McpStatus;
 use crate::notify::NotifyEvent;
 use crate::state::{
-    AppState, EditorMode, RightTab, SearchMode, SettingsSection, ThemePref, View,
+    AppState, EDITOR_FONT_SIZE_STEP, EditorMode, RightTab, SearchMode, SettingsSection,
+    ThemePref, View,
 };
 use crate::view;
 
@@ -566,6 +567,21 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    // 9b. 设置分区恢复默认：首次点击在 view 里置 `settings_reset_arm`，这里兑现为 5s 截止期；
+    // 过期则自动取消二次确认，不做任何重置。
+    if s.settings_reset_arm {
+        s.settings_reset_arm = false;
+        s.settings_reset_until = Some(t + 5.0);
+        changed = true;
+    }
+    if let Some(deadline) = s.settings_reset_until {
+        if t > deadline {
+            s.settings_reset_section = None;
+            s.settings_reset_until = None;
+            changed = true;
+        }
+    }
+
     changed
 }
 
@@ -625,6 +641,36 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.settings_open = true;
         s.reload_plugins();
         return true;
+    }
+    // #75: ⌘+ / ⌘- 调整编辑器字号（10–28 pt，步长 1），⌘0 回到默认 13 pt。
+    // 只在 `Key::Command`（带平台主修饰键）上触发：无修饰键的普通 `+`/`-`/`0` 输入不吞下。
+    if ev.is_command('+') {
+        s.adjust_editor_font_size(EDITOR_FONT_SIZE_STEP);
+        return true;
+    }
+    if ev.is_command('-') {
+        s.adjust_editor_font_size(-EDITOR_FONT_SIZE_STEP);
+        return true;
+    }
+    if ev.is_command('0') {
+        s.adjust_editor_font_size(0.0);
+        return true;
+    }
+    // #79: ⌘1 / ⌘2 / ⌘3 切换右侧面板（AI / 大纲 / 反向链接）。
+    // 设置面板、命令面板、快速切换打开时不生效，避免和对话框内输入冲突。
+    if !s.settings_open && !s.palette_open && !s.quick_open {
+        if ev.is_command('1') {
+            s.right_tab = RightTab::Ai;
+            return true;
+        }
+        if ev.is_command('2') {
+            s.right_tab = RightTab::Outline;
+            return true;
+        }
+        if ev.is_command('3') {
+            s.right_tab = RightTab::Backlinks;
+            return true;
+        }
     }
     // #82: ⌘\ toggles focus mode (hides the sidebar and right panel).
     if ev.is_command('\\') {

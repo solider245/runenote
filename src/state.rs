@@ -151,6 +151,41 @@ impl SyncConfig {
             self.s3_configured()
         }
     }
+
+    /// 当前生效的同步模式，与 `configured()` 同一套判定：Hub（hub_url 非空且口令可用）、
+    /// S3（endpoint/bucket/ak/sk 均非空），否则未配置。只用于界面徽标/摘要展示。
+    pub fn sync_mode(&self) -> SyncMode {
+        if self.hub_mode() {
+            if self.hub_configured() {
+                SyncMode::Hub
+            } else {
+                SyncMode::Unconfigured
+            }
+        } else if self.s3_configured() {
+            SyncMode::S3
+        } else {
+            SyncMode::Unconfigured
+        }
+    }
+}
+
+/// 同步区的模式徽标：Hub / S3 / 未配置。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SyncMode {
+    #[default]
+    Unconfigured,
+    Hub,
+    S3,
+}
+
+impl SyncMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SyncMode::Hub => "Hub",
+            SyncMode::S3 => "S3",
+            SyncMode::Unconfigured => "未配置",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -310,6 +345,11 @@ pub const EDITOR_FONT_PRESETS: &[(&str, f32, f32)] = &[
     ("大", 15.0, 20.0),
     ("特大", 18.0, 24.0),
 ];
+
+/// 编辑器字号的合理范围与步长（⌘+ / ⌘- / ⌘0 快捷键，#75）。
+pub const EDITOR_FONT_SIZE_MIN: f32 = 10.0;
+pub const EDITOR_FONT_SIZE_MAX: f32 = 28.0;
+pub const EDITOR_FONT_SIZE_STEP: f32 = 1.0;
 
 impl Default for Config {
     fn default() -> Self {
@@ -650,6 +690,133 @@ mod tests {
         assert!(old.sync.ignore.is_empty());
         assert_eq!(old.sync.interval_minutes, 0);
     }
+
+    // --- #75 editor font size clamps ------------------------------------------
+
+    #[test]
+    fn editor_font_size_default_is_within_range() {
+        assert!(
+            EDITOR_FONT_SIZE_MIN <= Config::default().editor_font_size
+                && Config::default().editor_font_size <= EDITOR_FONT_SIZE_MAX
+        );
+    }
+
+    #[test]
+    fn adjust_editor_font_size_clamps_and_persists() {
+        let mut s = AppState::setup(PathBuf::from("/tmp/runenote-test-font"), None);
+        s.adjust_editor_font_size(EDITOR_FONT_SIZE_STEP);
+        assert_eq!(s.config.editor_font_size, 14.0);
+        // 上限：再加 20 应该卡在 28
+        for _ in 0..20 {
+            s.adjust_editor_font_size(EDITOR_FONT_SIZE_STEP);
+        }
+        assert_eq!(s.config.editor_font_size, EDITOR_FONT_SIZE_MAX);
+        // 下限：再减 40 应该卡在 10
+        for _ in 0..40 {
+            s.adjust_editor_font_size(-EDITOR_FONT_SIZE_STEP);
+        }
+        assert_eq!(s.config.editor_font_size, EDITOR_FONT_SIZE_MIN);
+        // ⌘0 回到默认 13 pt
+        s.adjust_editor_font_size(0.0);
+        assert_eq!(s.config.editor_font_size, Config::default().editor_font_size);
+    }
+
+    // --- #76 sync mode badge logic --------------------------------------------
+
+    #[test]
+    fn sync_mode_hub_when_configured() {
+        let mut cfg = SyncConfig::default();
+        cfg.hub_url = "http://127.0.0.1:8787".into();
+        cfg.hub_token = "tok".into();
+        assert_eq!(cfg.sync_mode(), SyncMode::Hub);
+    }
+
+    #[test]
+    fn sync_mode_s3_when_configured() {
+        let mut cfg = SyncConfig::default();
+        cfg.endpoint = "http://127.0.0.1:9000".into();
+        cfg.bucket = "b".into();
+        cfg.access_key = "ak".into();
+        cfg.secret_key = "sk".into();
+        assert_eq!(cfg.sync_mode(), SyncMode::S3);
+    }
+
+    #[test]
+    fn sync_mode_unconfigured_when_partial() {
+        let mut cfg = SyncConfig::default();
+        cfg.hub_url = "http://127.0.0.1:8787".into(); // hub_url 非空但无口令
+        assert_eq!(cfg.sync_mode(), SyncMode::Unconfigured);
+        let mut cfg = SyncConfig::default();
+        cfg.endpoint = "http://x".into(); // 只有 endpoint
+        assert_eq!(cfg.sync_mode(), SyncMode::Unconfigured);
+    }
+
+    #[test]
+    fn sync_mode_default_is_unconfigured() {
+        assert_eq!(SyncConfig::default().sync_mode(), SyncMode::Unconfigured);
+    }
+
+    #[test]
+    fn sync_mode_labels() {
+        assert_eq!(SyncMode::Hub.label(), "Hub");
+        assert_eq!(SyncMode::S3.label(), "S3");
+        assert_eq!(SyncMode::Unconfigured.label(), "未配置");
+    }
+
+    // --- #80 reset settings section -------------------------------------------
+
+    #[test]
+    fn reset_settings_section_general_restores_only_general_fields() {
+        let mut s = AppState::setup(PathBuf::from("/tmp/runenote-test-reset"), None);
+        s.config.editor_font_size = 20.0;
+        s.config.left_width = 999.0;
+        s.config.theme = ThemePref::Light;
+        s.reset_settings_section(SettingsSection::General);
+        assert_eq!(s.config.editor_font_size, Config::default().editor_font_size);
+        assert_eq!(s.config.left_width, Config::default().left_width);
+        assert_eq!(s.config.theme, Config::default().theme);
+        // 其他分区不受影响（AI base_url 未动）
+        assert_eq!(s.config.ai.base_url, AiConfig::default().base_url);
+    }
+
+    #[test]
+    fn reset_settings_section_ai_restores_only_ai_fields() {
+        let mut s = AppState::setup(PathBuf::from("/tmp/runenote-test-reset-ai"), None);
+        s.config.ai.model = "custom-model".into();
+        s.config.ai.max_tokens = 9999;
+        s.config.editor_font_size = 24.0; // 不受 AI 重置影响
+        s.reset_settings_section(SettingsSection::Ai);
+        assert_eq!(s.config.ai.model, AiConfig::default().model);
+        assert_eq!(s.config.ai.max_tokens, AiConfig::default().max_tokens);
+        assert_eq!(s.config.editor_font_size, 24.0);
+    }
+
+    #[test]
+    fn reset_settings_section_sync_restores_only_sync_fields() {
+        let mut s = AppState::setup(PathBuf::from("/tmp/runenote-test-reset-sync"), None);
+        s.config.sync.enabled = true;
+        s.config.sync.hub_url = "http://x".into();
+        s.config.editor_font_size = 24.0;
+        s.reset_settings_section(SettingsSection::Sync);
+        assert_eq!(s.config.sync, SyncConfig::default());
+        assert_eq!(s.config.editor_font_size, 24.0);
+    }
+
+    #[test]
+    fn reset_settings_section_plugins_clears_unsaved_edits_only() {
+        let mut s = AppState::setup(PathBuf::from("/tmp/runenote-test-reset-plugins"), None);
+        s.plugin_config_edits.insert("demo:key".into(), TextEdit::new("value"));
+        s.reset_settings_section(SettingsSection::Plugins);
+        assert!(s.plugin_config_edits.is_empty());
+        assert_eq!(s.config.editor_font_size, Config::default().editor_font_size);
+    }
+
+    #[test]
+    fn reset_settings_section_about_is_noop() {
+        let mut s = AppState::setup(PathBuf::from("/tmp/runenote-test-reset-about"), None);
+        s.reset_settings_section(SettingsSection::About);
+        assert_eq!(s.config, Config::default());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -755,6 +922,8 @@ pub const KEYS_HELP: &[(&str, &str)] = &[
     ("⌘E", "编辑 / 预览切换"),
     ("⌘W", "关闭当前标签"),
     ("⌘\\", "专注模式（隐藏左右栏）"),
+    ("⌘+ / ⌘- / ⌘0", "调整编辑器字号（10–28 pt）"),
+    ("⌘1 / ⌘2 / ⌘3", "切换右侧面板 AI / 大纲 / 反向链接"),
     ("⌘/", "快捷键一览"),
     ("⌘,", "打开设置"),
     ("Esc", "关闭弹窗 / 菜单"),
@@ -1370,6 +1539,13 @@ pub struct AppState {
     /// Fingerprint of `mcp.json` + the skill files, refreshed on focus so external edits
     /// reload without a restart (#32).
     pub mcp_skills_sig: Option<u64>,
+    /// 设置「恢复此分区默认」二次确认：等待二次点击的分区（`None` = 未在确认中）。
+    pub settings_reset_section: Option<SettingsSection>,
+    /// 首次点击后由 `poll` 写入 `t + 5.0`；`t` 越过该点线则自动取消确认。
+    pub settings_reset_until: Option<f64>,
+    /// 设置对话框内「恢复此分区默认」首次点击后置 `true`，由 `poll` 转为
+    /// `settings_reset_until`（view 写不出帧时间 t，故拆两步）。
+    pub settings_reset_arm: bool,
 }
 
 impl AppState {
@@ -1474,6 +1650,9 @@ impl AppState {
             focus_check_at: None,
             vault_sig: None,
             mcp_skills_sig: None,
+            settings_reset_section: None,
+            settings_reset_until: None,
+            settings_reset_arm: false,
         };
         s.mcp = mcp::load_mcp(&mcp_path(&s.app_dir));
         // A missing or corrupt cache is silently ignored; only test summaries are restored.
@@ -2847,6 +3026,80 @@ impl AppState {
 
     pub fn close_keys_help(&mut self) {
         self.keys_help_open = false;
+    }
+
+    // --- #75 编辑器字号快捷键 -------------------------------------------------
+
+    /// ⌘+ / ⌘-：步长 1，夹紧到 [`EDITOR_FONT_SIZE_MIN`]..=[`EDITOR_FONT_SIZE_MAX`]；
+    /// ⌘0：回到默认字号。持久化并 toast 当前值；不碰普通文本输入（由 `app::on_key`
+    /// 只在 `Key::Command` 上触发，无修饰键的 `+`/`-`/`0` 照常交给编辑器）。
+    pub fn adjust_editor_font_size(&mut self, delta: f32) {
+        let size = if delta == 0.0 {
+            Config::default().editor_font_size
+        } else {
+            (self.config.editor_font_size + delta)
+                .clamp(EDITOR_FONT_SIZE_MIN, EDITOR_FONT_SIZE_MAX)
+        };
+        self.config.editor_font_size = size;
+        self.persist_config();
+        self.set_toast(format!("编辑器字号：{size:.0} pt"));
+    }
+
+    // --- #80 设置分区恢复默认 -------------------------------------------------
+
+    /// 把 `sec` 对应的 Config 字段与同步的 `SettingsEdits` 回到默认值并持久化。
+    /// 只碰该分区自己的配置：不动 vault 笔记，不动插件安装/启用状态，不动其他分区。
+    pub fn reset_settings_section(&mut self, sec: SettingsSection) {
+        let def = Config::default();
+        match sec {
+            SettingsSection::General => {
+                self.config.theme = def.theme;
+                self.config.left_width = def.left_width;
+                self.config.right_width = def.right_width;
+                self.config.autosave = def.autosave;
+                self.config.editor_font_size = def.editor_font_size;
+                self.config.editor_line_height = def.editor_line_height;
+                self.theme = self.config.theme;
+            }
+            SettingsSection::Ai => {
+                self.config.ai = def.ai;
+                self.edits.ai_base_url = TextEdit::new(&self.config.ai.base_url);
+                self.edits.ai_api_key = TextEdit::new(&self.config.ai.api_key);
+                self.edits.ai_model = TextEdit::new(&self.config.ai.model);
+                self.edits.ai_max_tokens = TextEdit::new(&self.config.ai.max_tokens.to_string());
+                self.edits.ai_temperature =
+                    TextEdit::new(&self.config.ai.temperature.to_string());
+            }
+            SettingsSection::Sync => {
+                self.config.sync = def.sync;
+                self.edits.sync_endpoint = TextEdit::new(&self.config.sync.endpoint);
+                self.edits.sync_region = TextEdit::new(&self.config.sync.region);
+                self.edits.sync_bucket = TextEdit::new(&self.config.sync.bucket);
+                self.edits.sync_prefix = TextEdit::new(&self.config.sync.prefix);
+                self.edits.sync_access_key = TextEdit::new(&self.config.sync.access_key);
+                self.edits.sync_secret_key = TextEdit::new(&self.config.sync.secret_key);
+                self.edits.sync_hub_url = TextEdit::new(&self.config.sync.hub_url);
+                self.edits.sync_hub_token = TextEdit::new(&self.config.sync.hub_token);
+            }
+            SettingsSection::Notify => {
+                self.config.notify = def.notify;
+                self.edits.tg_token = TextEdit::new(&self.config.notify.bot_token);
+                self.edits.tg_chat_id = TextEdit::new(&self.config.notify.chat_id);
+            }
+            SettingsSection::Git => {
+                self.config.git = def.git;
+                self.edits.git_template = TextEdit::new(&self.config.git.commit_template);
+                self.edits.git_debounce = TextEdit::new(&self.config.git.debounce_secs.to_string());
+                self.git.auto_commit = self.config.git.auto_commit && self.git.is_repo;
+            }
+            SettingsSection::Plugins => {
+                // 只丢弃尚未保存的插件配置草稿，不动插件安装与启用状态。
+                self.plugin_config_edits.clear();
+            }
+            SettingsSection::About => {}
+        }
+        self.persist_config();
+        self.set_toast(format!("已恢复 {} 默认", sec.label()));
     }
 
     // --- #76 external modification detection ----------------------------------
