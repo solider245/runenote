@@ -46,21 +46,139 @@ pub fn is_ignored_component(comp: &str) -> bool {
         || comp.contains(".sync-conflict-")
 }
 
+/// Entries inspected per [`ScanSession::step`] call by [`scan`].
+const SCAN_STEP: usize = 4096;
+
 /// Walk `root` collecting `.md` notes and directories (skipping `.obsidian`, `.trash`,
 /// `.runenote`, `.git` and other dotted entries, plus `node_modules`, `target`, `vendor`
 /// and `dist`). Deterministic sorted order.
 pub fn scan(root: &Path) -> (Vec<NoteMeta>, Vec<String>) {
-    let mut notes = Vec::new();
-    let mut dirs = Vec::new();
-    // Canonical root: symlinks are only followed when they resolve inside it (#85).
-    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut visited = BTreeSet::new();
-    visited.insert(root_canon.clone());
-    walk(root, &root_canon, root, &mut visited, &mut notes, &mut dirs);
-    notes.sort_by(|a, b| a.rel.cmp(&b.rel));
-    dirs.sort();
-    dirs.dedup();
-    (notes, dirs)
+    let mut session = ScanSession::new(root);
+    while !session.step(SCAN_STEP) {}
+    session.finish()
+}
+
+/// Incremental vault walk (#69): the same rules as [`scan`] (hidden/build dirs skipped,
+/// symlinks followed only inside the vault, cycles cut) but advanced in budgeted steps, so a
+/// huge vault never blocks a frame and the UI can show how many files were found so far.
+pub struct ScanSession {
+    root: PathBuf,
+    /// Canonical root: symlinks are only followed when they resolve inside it (#85).
+    root_canon: PathBuf,
+    /// Directories still to walk, deepest last.
+    stack: Vec<PathBuf>,
+    /// Entries of the directory currently being read.
+    current: Option<fs::ReadDir>,
+    visited: BTreeSet<PathBuf>,
+    notes: Vec<NoteMeta>,
+    dirs: Vec<String>,
+}
+
+impl ScanSession {
+    pub fn new(root: &Path) -> Self {
+        let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let mut visited = BTreeSet::new();
+        visited.insert(root_canon.clone());
+        Self {
+            root: root.to_path_buf(),
+            root_canon,
+            stack: vec![root.to_path_buf()],
+            current: None,
+            visited,
+            notes: Vec::new(),
+            dirs: Vec::new(),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Note files found so far (drives 「扫描中… 已 N 个文件」).
+    pub fn found(&self) -> usize {
+        self.notes.len()
+    }
+
+    /// Progress text shown in the sidebar while the walk runs (#69).
+    pub fn progress_label(&self) -> String {
+        format!("扫描中… 已 {} 个文件", self.found())
+    }
+
+    /// Inspect at most `budget` directory entries. Returns true when the walk is complete.
+    pub fn step(&mut self, budget: usize) -> bool {
+        let mut left = budget.max(1);
+        while left > 0 {
+            let next = match self.current.as_mut() {
+                Some(read) => read.next(),
+                None => {
+                    let Some(dir) = self.stack.pop() else { return true };
+                    if let Ok(read) = fs::read_dir(&dir) {
+                        self.current = Some(read);
+                    }
+                    continue;
+                }
+            };
+            match next {
+                Some(Ok(entry)) => {
+                    left -= 1;
+                    self.visit_entry(entry.path());
+                }
+                Some(Err(_)) => left -= 1,
+                None => self.current = None,
+            }
+        }
+        self.current.is_none() && self.stack.is_empty()
+    }
+
+    fn visit_entry(&mut self, path: PathBuf) {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else { return };
+        if is_ignored_component(name) {
+            return;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else { return };
+        if meta.file_type().is_symlink() {
+            // Only follow links that resolve to something inside the vault; broken links
+            // and links escaping the root are skipped (#85).
+            let Ok(canon) = fs::canonicalize(&path) else { return };
+            if !canon.starts_with(&self.root_canon) {
+                return;
+            }
+            let Ok(target) = fs::metadata(&path) else { return };
+            if target.is_dir() {
+                self.descend(&path, canon);
+            } else if target.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+                push_note(&self.root, &path, &target, &mut self.notes);
+            }
+        } else if meta.is_dir() {
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            self.descend(&path, canon);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("md") {
+            push_note(&self.root, &path, &meta, &mut self.notes);
+        }
+    }
+
+    /// Enter a directory once: `canon` is the resolved path, so a symlink cycle or a second
+    /// link to an already-walked directory is skipped instead of recursing forever.
+    fn descend(&mut self, path: &Path, canon: PathBuf) {
+        if !self.visited.insert(canon) {
+            return;
+        }
+        if let Ok(rel) = path.strip_prefix(&self.root) {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if !rel.is_empty() {
+                self.dirs.push(rel);
+            }
+        }
+        self.stack.push(path.to_path_buf());
+    }
+
+    /// Sorted notes and directories, exactly like [`scan`].
+    pub fn finish(mut self) -> (Vec<NoteMeta>, Vec<String>) {
+        self.notes.sort_by(|a, b| a.rel.cmp(&b.rel));
+        self.dirs.sort();
+        self.dirs.dedup();
+        (self.notes, self.dirs)
+    }
 }
 
 fn mtime_nanos(meta: &fs::Metadata) -> u128 {
@@ -69,68 +187,6 @@ fn mtime_nanos(meta: &fs::Metadata) -> u128 {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0)
-}
-
-fn walk(
-    root: &Path,
-    root_canon: &Path,
-    dir: &Path,
-    visited: &mut BTreeSet<PathBuf>,
-    notes: &mut Vec<NoteMeta>,
-    dirs: &mut Vec<String>,
-) {
-    let Ok(read) = fs::read_dir(dir) else { return };
-    for entry in read.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
-        if is_ignored_component(name) {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-        let is_symlink = meta.file_type().is_symlink();
-        if is_symlink {
-            // Only follow links that resolve to something inside the vault; broken links
-            // and links escaping the root are skipped (#85).
-            let Ok(canon) = fs::canonicalize(&path) else { continue };
-            if !canon.starts_with(root_canon) {
-                continue;
-            }
-            let Ok(target) = fs::metadata(&path) else { continue };
-            if target.is_dir() {
-                descend(root, root_canon, &path, canon, visited, notes, dirs);
-            } else if target.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
-                push_note(root, &path, &target, notes);
-            }
-        } else if meta.is_dir() {
-            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            descend(root, root_canon, &path, canon, visited, notes, dirs);
-        } else if path.extension().and_then(|s| s.to_str()) == Some("md") {
-            push_note(root, &path, &meta, notes);
-        }
-    }
-}
-
-/// Enter a directory once: `canon` is the resolved path, so a symlink cycle or a second
-/// link to an already-walked directory is skipped instead of recursing forever.
-fn descend(
-    root: &Path,
-    root_canon: &Path,
-    path: &Path,
-    canon: PathBuf,
-    visited: &mut BTreeSet<PathBuf>,
-    notes: &mut Vec<NoteMeta>,
-    dirs: &mut Vec<String>,
-) {
-    if !visited.insert(canon) {
-        return;
-    }
-    if let Ok(rel) = path.strip_prefix(root) {
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        if !rel.is_empty() {
-            dirs.push(rel);
-        }
-    }
-    walk(root, root_canon, path, visited, notes, dirs);
 }
 
 fn push_note(root: &Path, path: &Path, meta: &fs::Metadata, notes: &mut Vec<NoteMeta>) {
@@ -1061,6 +1117,53 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert!(notes[0].mtime > 0, "mtime should be captured from the filesystem");
         assert_eq!(NoteMeta::from_rel("a.md").mtime, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #69: the budgeted walk yields exactly the same notes/dirs as the one-shot scan.
+    #[test]
+    fn incremental_scan_matches_the_one_shot_scan() {
+        let root = tmp("incremental");
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("one.md"), "1").unwrap();
+        fs::write(root.join("a/two.md"), "2").unwrap();
+        fs::write(root.join("a/b/three.md"), "3").unwrap();
+        fs::write(root.join("a/skip.txt"), "x").unwrap();
+        fs::create_dir_all(root.join(".hidden")).unwrap();
+        fs::write(root.join(".hidden/four.md"), "4").unwrap();
+
+        let (notes, dirs) = scan(&root);
+        let mut session = ScanSession::new(&root);
+        let mut calls = 0;
+        while !session.step(2) {
+            calls += 1;
+            assert!(calls < 100, "the walk must make progress");
+        }
+        assert!(calls > 1, "a budget of 2 entries must need several steps");
+        let (inc_notes, inc_dirs) = session.finish();
+        assert_eq!(
+            inc_notes.iter().map(|n| &n.rel).collect::<Vec<_>>(),
+            notes.iter().map(|n| &n.rel).collect::<Vec<_>>()
+        );
+        assert_eq!(inc_dirs, dirs);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #69: the file counter grows while stepping and feeds the sidebar progress text.
+    #[test]
+    fn scan_progress_counts_files_as_they_are_found() {
+        let root = tmp("progress");
+        for i in 0..5 {
+            fs::write(root.join(format!("n{i}.md")), "x").unwrap();
+        }
+        let mut session = ScanSession::new(&root);
+        assert_eq!(session.found(), 0);
+        assert!(session.progress_label().contains("已 0 个文件"), "{}", session.progress_label());
+        assert!(!session.step(1), "one entry is not the whole vault");
+        assert_eq!(session.found(), 1);
+        assert!(session.progress_label().contains("已 1 个文件"), "{}", session.progress_label());
+        while !session.step(10) {}
+        assert_eq!(session.found(), 5);
         let _ = fs::remove_dir_all(&root);
     }
 }

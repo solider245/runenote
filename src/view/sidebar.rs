@@ -4,8 +4,8 @@ use rune::{El, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, TextInput};
 
 use crate::search::filter_notes;
-use crate::state::{AppState, SearchMode, TreeRow, TreeSort};
-use crate::state::{tree_rows, tree_rows_sorted};
+use crate::state::tree_rows_page;
+use crate::state::{AppState, SearchMode, TreeRow};
 
 /// #81: clear the search box and its results after a miss.
 fn clear_search_button(k: &Kit) -> El {
@@ -148,6 +148,17 @@ pub fn build(s: &AppState, k: &Kit) -> El {
             .build(k)
             .key("search-mode"),
     );
+    // #61: the status bar has no tooltip API, so the last scan's note count + duration is shown
+    // inline here (the same text is written to `runenote.log`).
+    if let Some(summary) = s.last_scan {
+        panel = panel.child(
+            text(summary.label())
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .key("sidebar-scan-summary")
+                .px(6.0),
+        );
+    }
 
     let q = s.search.query.text.trim().to_string();
     let inner: El = if s.search.mode == SearchMode::Body {
@@ -169,16 +180,24 @@ pub fn build(s: &AppState, k: &Kit) -> El {
 
 fn tree(s: &AppState, k: &Kit, query: &str) -> El {
     let c = &k.c;
-    // #71: the first frame paints the shell before the vault scan runs.
-    if s.vault.is_none() && s.vault_pending.is_some() {
-        return col().w_full().child(
-            text("正在扫描 vault…")
-                .font(k.ty.small)
-                .color(c.text_muted)
-                .key("vault-scanning")
-                .px(6.0)
-                .py(4.0),
-        );
+    // #71/#69: the first frame paints the shell, then the scan runs in budgeted steps and
+    // reports how many files it has found so far.
+    if s.vault.is_none() {
+        let label = match &s.scan_session {
+            Some(session) => Some(session.progress_label()),
+            None if s.vault_pending.is_some() => Some("正在扫描 vault…".to_string()),
+            None => None,
+        };
+        if let Some(label) = label {
+            return col().w_full().child(
+                text(label)
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .key("vault-scanning")
+                    .px(6.0)
+                    .py(4.0),
+            );
+        }
     }
     let Some(v) = &s.vault else {
         return col().w_full().child(text("未打开 vault").font(k.ty.small).color(c.text_muted));
@@ -226,10 +245,9 @@ fn tree(s: &AppState, k: &Kit, query: &str) -> El {
         }
         return list;
     }
-    let rows = match s.tree_sort {
-        TreeSort::Name => tree_rows(v),
-        sort => tree_rows_sorted(v, sort),
-    };
+    // #65: paint at most one page of rows; 「显示更多」 grows the page so a huge vault
+    // never builds tens of thousands of elements per frame.
+    let (rows, truncated) = tree_rows_page(v, s.tree_sort, s.tree_limit.max(1));
     let mut list = col().key("tree").w_full().gap(1.0);
     for row_item in rows {
         match row_item {
@@ -289,6 +307,16 @@ fn tree(s: &AppState, k: &Kit, query: &str) -> El {
                 );
             }
         }
+    }
+    if truncated {
+        list = list.child(
+            Button::new("显示更多")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.show_more_tree_rows())
+                .build(k)
+                .key("tree-show-more"),
+        );
     }
     list
 }
@@ -501,4 +529,114 @@ fn tab_menu_dialog(s: &AppState, k: &Kit, layer: &mut Vec<rune::El>) {
         .on_close(|s: &mut AppState| s.close_tab_menu())
         .child(body)
         .build(k, layer);
+}
+
+#[cfg(test)]
+mod tests {
+    //! Rendered-tree checks for the tree-scan-perf lane (#61 #65 #69).
+
+    use std::fs;
+    use std::path::PathBuf;
+
+    use rune::{Env, Runtime};
+
+    use crate::state::{AppState, Config};
+
+    /// Render the full shell over a three-note vault. `shell` builds the deferred-scan state
+    /// from `setup_shell` (vault not scanned yet) instead of the fully loaded one; `limit`
+    /// overrides the file-tree page size before the first frame.
+    fn runtime(name: &str, shell: bool, limit: Option<usize>) -> (PathBuf, Runtime<AppState>) {
+        let root = std::env::temp_dir().join(format!("runenote-sidebar-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        for f in ["a.md", "b.md", "c.md"] {
+            fs::write(vault.join(f), "# note\n").unwrap();
+        }
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        crate::state::save_config(&app_dir, &Config::default()).unwrap();
+        let mut state = if shell {
+            AppState::setup_shell(app_dir, Some(vault))
+        } else {
+            AppState::setup(app_dir, Some(vault))
+        };
+        if let Some(limit) = limit {
+            state.tree_limit = limit;
+        }
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        (root, rt)
+    }
+
+    fn element_text(rt: &Runtime<AppState>, key: &str) -> String {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.text)
+            .unwrap_or_default()
+    }
+
+    fn note_rows(rt: &Runtime<AppState>) -> usize {
+        rt.elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("tree-note-")))
+            .count()
+    }
+
+    // #69: while the budgeted scan runs, the sidebar shows how many files were found.
+    #[test]
+    fn scan_progress_shows_the_file_count() {
+        let (root, mut rt) = runtime("scan-progress", true, None);
+        rt.update(|s, _| {
+            let path = s.vault_pending.clone().unwrap();
+            s.start_vault_scan(&path).unwrap();
+            assert!(!s.step_vault_scan(1), "one entry is not the whole vault");
+        });
+        rt.frame(0.0);
+        let label = element_text(&rt, "vault-scanning");
+        assert_eq!(label, "扫描中… 已 1 个文件");
+        assert!(rt.find("tree").is_none(), "the tree waits for the finished scan");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #69/#61: finishing clears the progress line and leaves the scan summary + tree behind.
+    #[test]
+    fn finished_scan_clears_progress_and_shows_the_summary() {
+        let (root, mut rt) = runtime("scan-done", true, None);
+        rt.update(|s, _| {
+            let path = s.vault_pending.clone().unwrap();
+            s.start_vault_scan(&path).unwrap();
+            while !s.step_vault_scan(usize::MAX) {}
+        });
+        rt.frame(0.0);
+        assert!(rt.find("vault-scanning").is_none(), "progress disappears once the vault is loaded");
+        let summary = element_text(&rt, "sidebar-scan-summary");
+        assert!(summary.starts_with("扫描 3 条 · "), "{summary}");
+        assert!(summary.ends_with(" ms"), "{summary}");
+        assert!(rt.find("tree-note-a.md").is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #65: the tree paints only the first page and the button grows the limit.
+    #[test]
+    fn tree_renders_one_page_and_show_more_expands() {
+        let (root, mut rt) = runtime("tree-page", false, Some(2));
+        assert_eq!(note_rows(&rt), 2, "only one page of rows is built");
+        assert!(rt.find("tree-show-more").is_some());
+
+        rt.click("tree-show-more");
+        rt.frame(0.0);
+        assert_eq!(rt.state.tree_limit, 2 + crate::state::TREE_PAGE_SIZE);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #65: a vault smaller than one page renders exactly as before (no button).
+    #[test]
+    fn small_tree_renders_everything_without_show_more() {
+        let (root, rt) = runtime("tree-small", false, None);
+        assert_eq!(note_rows(&rt), 3);
+        assert!(rt.find("tree-show-more").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

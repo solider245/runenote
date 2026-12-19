@@ -844,6 +844,10 @@ pub const RUNE_PINNED_REV: &str = "6751b5f0a1494b9456f996237a08401c044f8633";
 pub const QUICK_OPEN_RECENT_LEN: usize = 5;
 /// 搜索历史最多保留的最近查询数（session 级，不持久化）。
 pub const SEARCH_RECENT_LEN: usize = 5;
+/// 侧栏文件树每页最多渲染的行数（#65）；「显示更多」每次再加一页。
+pub const TREE_PAGE_SIZE: usize = 500;
+/// 首屏扫描每帧最多检查的目录项数（#69）：大库分帧走完，不卡住一帧。
+pub const SCAN_ENTRIES_PER_FRAME: usize = 2000;
 
 /// Set by the `on_ready` hook once the first frame is on screen, so `poll` knows it may run the
 /// deferred vault scan (#71). Headless/test runs never set it and fall back to a short delay.
@@ -1430,6 +1434,25 @@ impl Default for UpdateState {
     }
 }
 
+/// Result of one vault scan (#61): note count and elapsed milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanSummary {
+    pub notes: usize,
+    pub ms: u128,
+}
+
+impl ScanSummary {
+    /// Log line format: `scan N notes in M ms`.
+    pub fn log_line(&self) -> String {
+        format!("scan {} notes in {} ms", self.notes, self.ms)
+    }
+
+    /// Compact sidebar label (the status bar has no tooltip API, so the info is shown inline).
+    pub fn label(&self) -> String {
+        format!("扫描 {} 条 · {} ms", self.notes, self.ms)
+    }
+}
+
 pub struct AppState {
     pub app_dir: PathBuf,
     pub config: Config,
@@ -1527,6 +1550,14 @@ pub struct AppState {
     pub tree_sort: TreeSort,
     /// Vault path whose scan was deferred past the first frame (#71).
     pub vault_pending: Option<PathBuf>,
+    /// Incremental first-screen scan in progress (#69); `Some` until the walk finishes.
+    pub scan_session: Option<vault::ScanSession>,
+    /// Start instant of the running scan, for the elapsed-ms log (#61).
+    pub scan_started: Option<std::time::Instant>,
+    /// Notes + elapsed ms of the last finished scan (#61), shown in the sidebar.
+    pub last_scan: Option<ScanSummary>,
+    /// Rows the sidebar file tree may paint (#65); grows by [`TREE_PAGE_SIZE`] via 「显示更多」.
+    pub tree_limit: usize,
     /// Timestamp of the last successful save, shown in the status bar (#84).
     pub last_saved_at: Option<String>,
     /// Focus mode hides the sidebar and right panel (#82).
@@ -1647,6 +1678,10 @@ impl AppState {
             preview_full: false,
             tree_sort: TreeSort::Name,
             vault_pending: None,
+            scan_session: None,
+            scan_started: None,
+            last_scan: None,
+            tree_limit: TREE_PAGE_SIZE,
             last_saved_at: None,
             focus_mode: false,
             keys_help_open: false,
@@ -1683,11 +1718,19 @@ impl AppState {
 
     /// Run the vault scan that [`Self::setup_shell`] deferred (#71). Returns true when a scan ran.
     pub fn flush_pending_vault(&mut self) -> bool {
-        let Some(path) = self.vault_pending.take() else { return false };
-        if let Err(e) = self.open_vault(&path) {
-            self.set_toast(format!("打开 vault 失败: {e}"));
+        let mut ran = false;
+        if let Some(path) = self.vault_pending.take() {
+            if let Err(e) = self.start_vault_scan(&path) {
+                self.set_toast(format!("打开 vault 失败: {e}"));
+                return true;
+            }
+            ran = true;
         }
-        true
+        if self.scan_session.is_some() {
+            while !self.step_vault_scan(usize::MAX) {}
+            ran = true;
+        }
+        ran
     }
 
     pub fn persist_config(&self) {
@@ -1695,6 +1738,14 @@ impl AppState {
     }
 
     pub fn open_vault(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.start_vault_scan(path)?;
+        while !self.step_vault_scan(usize::MAX) {}
+        Ok(())
+    }
+
+    /// Validate (or create the default) vault and start an incremental scan (#69). The walk is
+    /// advanced by [`Self::step_vault_scan`] so the sidebar can paint 「扫描中… 已 N 个文件」.
+    pub fn start_vault_scan(&mut self, path: &std::path::Path) -> Result<(), String> {
         if !path.exists() {
             if is_default_vault_path(path) {
                 create_default_vault(path).map_err(|e| e.to_string())?;
@@ -1702,24 +1753,40 @@ impl AppState {
                 return Err(format!("vault 不存在: {}", path.display()));
             }
         }
-        let (notes, dirs) = vault::scan(path);
+        self.scan_started = Some(std::time::Instant::now());
+        self.scan_session = Some(vault::ScanSession::new(path));
+        Ok(())
+    }
+
+    /// Advance the running scan by at most `budget` directory entries. Returns true when it
+    /// finished and the scanned vault was installed.
+    pub fn step_vault_scan(&mut self, budget: usize) -> bool {
+        let Some(session) = self.scan_session.as_mut() else { return false };
+        if !session.step(budget) {
+            return false;
+        }
+        let session = self.scan_session.take().expect("scan session checked above");
+        let root = session.root().to_path_buf();
+        let (notes, dirs) = session.finish();
+        let ms = self.scan_started.take().map(|t| t.elapsed().as_millis()).unwrap_or(0);
         // #66: remove abandoned atomic-write temp files from earlier crashes.
-        vault::cleanup_stale_tmp_files(path, std::time::SystemTime::now(), vault::TMP_FILE_MAX_AGE);
+        vault::cleanup_stale_tmp_files(&root, std::time::SystemTime::now(), vault::TMP_FILE_MAX_AGE);
         let mut expanded = BTreeSet::new();
         for d in &dirs {
             if !d.contains('/') {
                 expanded.insert(d.clone());
             }
         }
-        self.vault = Some(Vault { root: path.to_path_buf(), notes, dirs, expanded_dirs: expanded });
-        if let Some(v) = &self.vault {
-            self.config.vault_path = Some(v.root.to_string_lossy().to_string());
-        }
+        let summary = ScanSummary { notes: notes.len(), ms };
+        self.vault = Some(Vault { root: root.clone(), notes, dirs, expanded_dirs: expanded });
+        self.config.vault_path = Some(root.to_string_lossy().to_string());
         self.persist_config();
         self.refresh_git_state();
         self.body_cache.clear();
-        self.vault_sig = Some(scan_signature(path));
+        self.vault_sig = Some(scan_signature(&root));
         self.refresh_search();
+        self.tree_limit = TREE_PAGE_SIZE;
+        self.record_scan(summary);
         if self.tabs.is_empty() {
             let welcome = {
                 let v = self.vault.as_ref();
@@ -1738,12 +1805,23 @@ impl AppState {
                 self.open_note(&rel);
             }
         }
-        Ok(())
+        true
+    }
+
+    /// Remember the last scan for the UI and append the `scan N notes in M ms` log line (#61).
+    /// Headless scene renders skip the log so they leave no file behind in the app dir.
+    fn record_scan(&mut self, summary: ScanSummary) {
+        self.last_scan = Some(summary);
+        if !crate::app::headless_scene_run() {
+            crate::log::log_line(&self.app_dir, &summary.log_line());
+        }
     }
 
     pub fn refresh_vault(&mut self) {
         let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        let started = std::time::Instant::now();
         let (notes, dirs) = vault::scan(&root);
+        let summary = ScanSummary { notes: notes.len(), ms: started.elapsed().as_millis() };
         vault::cleanup_stale_tmp_files(&root, std::time::SystemTime::now(), vault::TMP_FILE_MAX_AGE);
         // #70: keep valid cached bodies, drop entries for notes that disappeared.
         retain_existing_bodies(&mut self.body_cache, &notes);
@@ -1757,6 +1835,7 @@ impl AppState {
         }
         self.vault_sig = Some(scan_signature(&root));
         self.refresh_backlinks();
+        self.record_scan(summary);
     }
 
     pub fn refresh_search(&mut self) {
@@ -2993,6 +3072,11 @@ impl AppState {
         self.set_toast(format!("文件树排序: {}", self.tree_sort.label()));
     }
 
+    /// Paint one more page of the sidebar file tree (#65).
+    pub fn show_more_tree_rows(&mut self) {
+        self.tree_limit = self.tree_limit.saturating_add(TREE_PAGE_SIZE);
+    }
+
     // --- #79 clipboard helpers ------------------------------------------------
 
     /// `[[title]]` wikilink text for a note.
@@ -4020,15 +4104,13 @@ pub enum TreeRow {
     Note { rel: String, title: String, depth: usize },
 }
 
-/// File-tree rows in the default (name) order.
-pub fn tree_rows(v: &Vault) -> Vec<TreeRow> {
-    tree_rows_sorted(v, TreeSort::Name)
-}
-
 /// File-tree rows ordered by [`TreeSort`] (#8): directories stay alphabetical, notes are either
-/// alphabetical by title or newest-modified first.
-pub fn tree_rows_sorted(v: &Vault, sort: TreeSort) -> Vec<TreeRow> {
+/// alphabetical by title or newest-modified first. At most `limit` rows are returned plus
+/// whether more rows were cut off (#65); the walk stops as soon as the limit is reached, so a
+/// huge vault stays cheap per frame.
+pub fn tree_rows_page(v: &Vault, sort: TreeSort, limit: usize) -> (Vec<TreeRow>, bool) {
     let mut rows = Vec::new();
+    let mut truncated = false;
     let mut children_dirs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut children_notes: BTreeMap<String, Vec<&NoteMeta>> = BTreeMap::new();
     for d in &v.dirs {
@@ -4042,6 +4124,7 @@ pub fn tree_rows_sorted(v: &Vault, sort: TreeSort) -> Vec<TreeRow> {
         let parent = Path::new(&n.rel).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
         children_notes.entry(parent).or_default().push(n);
     }
+    #[allow(clippy::too_many_arguments)]
     fn visit(
         parent: &str,
         depth: usize,
@@ -4049,16 +4132,25 @@ pub fn tree_rows_sorted(v: &Vault, sort: TreeSort) -> Vec<TreeRow> {
         dirs: &BTreeMap<String, Vec<String>>,
         notes: &BTreeMap<String, Vec<&NoteMeta>>,
         sort: TreeSort,
+        limit: usize,
         rows: &mut Vec<TreeRow>,
+        truncated: &mut bool,
     ) {
+        if *truncated {
+            return;
+        }
         if let Some(ds) = dirs.get(parent) {
             let mut ds = ds.clone();
             ds.sort();
             for d in ds {
+                if rows.len() >= limit {
+                    *truncated = true;
+                    return;
+                }
                 let expanded = v.expanded_dirs.contains(&d);
                 rows.push(TreeRow::Dir { rel: d.clone(), depth, expanded });
                 if expanded {
-                    visit(&d, depth + 1, v, dirs, notes, sort, rows);
+                    visit(&d, depth + 1, v, dirs, notes, sort, limit, rows, truncated);
                 }
             }
         }
@@ -4077,12 +4169,16 @@ pub fn tree_rows_sorted(v: &Vault, sort: TreeSort) -> Vec<TreeRow> {
                 }
             }
             for n in ns {
+                if rows.len() >= limit {
+                    *truncated = true;
+                    return;
+                }
                 rows.push(TreeRow::Note { rel: n.rel.clone(), title: n.title.clone(), depth });
             }
         }
     }
-    visit("", 0, v, &children_dirs, &children_notes, sort, &mut rows);
-    rows
+    visit("", 0, v, &children_dirs, &children_notes, sort, limit, &mut rows, &mut truncated);
+    (rows, truncated)
 }
 
 /// Modification time of a note in nanoseconds since the Unix epoch (0 when unavailable).
@@ -4196,7 +4292,7 @@ mod tree_rows_tests {
         let mut expanded = BTreeSet::new();
         for d in &dirs { if !d.contains('/') { expanded.insert(d.clone()); } }
         let v = Vault { root, notes, dirs, expanded_dirs: expanded };
-        let rows = tree_rows(&v);
+        let rows = tree_rows_page(&v, TreeSort::Name, usize::MAX).0;
         let labels: Vec<String> = rows.iter().map(|r| match r {
             TreeRow::Dir { rel, .. } => format!("D:{rel}"),
             TreeRow::Note { rel, .. } => format!("N:{rel}"),
@@ -4286,9 +4382,9 @@ mod ui_robust_tests {
                 })
                 .collect()
         };
-        let by_name = titles(tree_rows(&v));
+        let by_name = titles(tree_rows_page(&v, TreeSort::Name, usize::MAX).0);
         assert_eq!(by_name, vec!["new", "newest", "old"], "name order is alphabetical");
-        let by_recent = titles(tree_rows_sorted(&v, TreeSort::Recent));
+        let by_recent = titles(tree_rows_page(&v, TreeSort::Recent, usize::MAX).0);
         assert_eq!(by_recent, vec!["newest", "new", "old"], "recent order is newest first");
         assert_eq!(TreeSort::Name.toggled(), TreeSort::Recent);
         assert_eq!(TreeSort::Recent.toggled(), TreeSort::Name);
@@ -4328,6 +4424,91 @@ mod ui_robust_tests {
         assert_eq!(v.notes.len(), 1);
         assert!(s.vault_pending.is_none());
         assert!(!s.flush_pending_vault(), "second call is a no-op");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #69/#61: stepping the first-screen scan in small budgets keeps the vault unset and
+    // records progress; finishing installs it, clears the session and logs the timing.
+    #[test]
+    fn incremental_scan_reports_progress_then_completes() {
+        let root = tmp("scan-steps");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        for i in 0..3 {
+            fs::write(vault_dir.join(format!("n{i}.md")), "# n\n").unwrap();
+        }
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let mut s = AppState::setup_shell(app_dir.clone(), Some(vault_dir));
+        let path = s.vault_pending.clone().unwrap();
+        s.start_vault_scan(&path).unwrap();
+
+        assert!(!s.step_vault_scan(1), "one entry cannot finish the walk");
+        assert!(s.vault.is_none(), "the vault is installed only when the walk finishes");
+        let session = s.scan_session.as_ref().expect("scan still running");
+        assert_eq!(session.found(), 1);
+        assert!(session.progress_label().contains("已 1 个文件"), "{}", session.progress_label());
+        assert!(s.last_scan.is_none(), "no summary before the walk finishes");
+
+        while !s.step_vault_scan(usize::MAX) {}
+        assert!(s.scan_session.is_none(), "progress state is cleared on completion");
+        assert!(s.scan_started.is_none());
+        let v = s.vault.as_ref().expect("vault installed");
+        assert_eq!(v.notes.len(), 3);
+        let summary = s.last_scan.expect("timing recorded");
+        assert_eq!(summary.notes, 3);
+        let log = fs::read_to_string(crate::log::log_path(&app_dir)).unwrap();
+        assert!(log.contains(&format!("scan 3 notes in {} ms", summary.ms)), "{log}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #61: the log line and the inline label share one summary value.
+    #[test]
+    fn scan_summary_formats_the_log_line_and_label() {
+        let summary = ScanSummary { notes: 12, ms: 34 };
+        assert_eq!(summary.log_line(), "scan 12 notes in 34 ms");
+        assert_eq!(summary.label(), "扫描 12 条 · 34 ms");
+    }
+
+    // #65: the page is a cap, and `truncated` says whether more rows exist.
+    #[test]
+    fn tree_pages_rows_and_reports_when_more_remain() {
+        let root = tmp("tree-page");
+        for i in 0..3 {
+            fs::write(root.join(format!("n{i}.md")), "x").unwrap();
+        }
+        let (notes, dirs) = vault::scan(&root);
+        let v = Vault { root: root.clone(), notes, dirs, expanded_dirs: BTreeSet::new() };
+
+        let (all, truncated) = tree_rows_page(&v, TreeSort::Name, usize::MAX);
+        assert_eq!(all.len(), 3);
+        assert!(!truncated);
+
+        let (page, truncated) = tree_rows_page(&v, TreeSort::Name, 2);
+        assert_eq!(page.len(), 2);
+        assert!(truncated, "two of three rows leaves more");
+        let titles: Vec<String> = page
+            .iter()
+            .map(|r| match r {
+                TreeRow::Note { title, .. } => title.clone(),
+                TreeRow::Dir { rel, .. } => rel.clone(),
+            })
+            .collect();
+        assert_eq!(titles, vec!["n0", "n1"]);
+
+        let (exact, truncated) = tree_rows_page(&v, TreeSort::Name, 3);
+        assert_eq!(exact.len(), 3);
+        assert!(!truncated, "the limit is a cap, not a trigger");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #65: the sidebar starts at one page and every 「显示更多」 adds another.
+    #[test]
+    fn tree_limit_starts_at_one_page_and_grows() {
+        let (root, mut s) = state_with_vault("tree-page-state");
+        assert_eq!(s.tree_limit, TREE_PAGE_SIZE);
+        s.show_more_tree_rows();
+        assert_eq!(s.tree_limit, TREE_PAGE_SIZE * 2);
         let _ = fs::remove_dir_all(&root);
     }
 
