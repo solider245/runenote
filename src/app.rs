@@ -682,17 +682,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
     }
     if s.quick_open {
-        let count = match &s.vault {
-            Some(v) => {
-                let q = s.quick_query.text.trim();
-                if q.is_empty() {
-                    v.notes.len().min(20)
-                } else {
-                    crate::search::filter_notes(&v.notes, q).len()
-                }
-            }
-            None => 0,
-        };
+        let count = s.quick_open_matches().len();
         match ev.key {
             Key::Down => {
                 if count > 0 {

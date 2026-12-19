@@ -17,6 +17,39 @@ fn clear_search_button(k: &Kit) -> El {
         .key("search-clear")
 }
 
+/// #45: 最近搜索 chips 行，仅在查询为空时展示（最新在前，最多 [`crate::state::SEARCH_RECENT_LEN`] 条）。
+/// 点击一条 chip 会把查询词填入搜索框并立即执行搜索。
+fn search_history_chips(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let mut chips = row()
+        .key("search-recent-chips")
+        .w_full()
+        .gap(6.0)
+        .child(text("最近搜索").font(k.ty.small).color(c.text_muted));
+    for q in &s.search.recent_searches {
+        let q = q.clone();
+        let label = q.clone();
+        chips = chips.child(
+            row()
+                .key(format!("search-chip-{}", q))
+                .role("button")
+                .h(24.0)
+                .px(6.0)
+                .radius(4.0)
+                .fill(c.layer_01)
+                .hover(c.hover)
+                .center_y()
+                .on_press(move |s: &mut AppState| {
+                    s.search.query = rune::TextEdit::new(&q);
+                    s.search.record_recent_search(&q);
+                    s.refresh_search();
+                })
+                .child(text(label).font(k.ty.ui).color(c.text_base)),
+        );
+    }
+    chips
+}
+
 pub fn build(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let mut panel = col()
@@ -93,9 +126,18 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                         s.schedule_refresh_search();
                     }
                 })
+                .on_submit(|s: &mut AppState, _| {
+                    let query = s.search.query.text.trim().to_string();
+                    s.search.record_recent_search(&query);
+                    s.refresh_search();
+                })
                 .build(k)
                 .key("sidebar-search"),
         );
+    // #45: 查询为空且有搜索历史时，在搜索框下方展示最近搜索 chips，点击填入并搜索。
+    if s.search.query.text.trim().is_empty() && !s.search.recent_searches.is_empty() {
+        panel = panel.child(search_history_chips(s, k));
+    }
     let mode_idx = if s.search.mode == SearchMode::Body { 1 } else { 0 };
     panel = panel.child(
         SegmentedControl::new(&["标题", "正文"], Some(mode_idx))

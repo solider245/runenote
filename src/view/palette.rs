@@ -3,7 +3,6 @@
 use rune::{El, TextEdit, col, row, spacer, text};
 use rune_kit::{Dialog, Kit, TextInput};
 
-use crate::search::filter_notes;
 use crate::state::{AppState, filtered_commands};
 
 pub fn build_overlays(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
@@ -120,17 +119,7 @@ pub fn run_selected_command(s: &mut AppState) {
 
 fn quick_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
-    let notes: Vec<crate::vault::NoteMeta> = match &s.vault {
-        Some(v) => {
-            let q = s.quick_query.text.trim();
-            if q.is_empty() {
-                v.notes.iter().take(20).cloned().collect()
-            } else {
-                filter_notes(&v.notes, q).into_iter().cloned().collect()
-            }
-        }
-        None => Vec::new(),
-    };
+    let notes = s.quick_open_matches();
     let active = s.quick_index.min(notes.len().saturating_sub(1));
     let mut list = col().key("quick-list").w_full().gap(2.0);
     if notes.is_empty() {
@@ -189,17 +178,7 @@ fn quick_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 }
 
 pub fn open_selected_quick(s: &mut AppState) {
-    let notes: Vec<crate::vault::NoteMeta> = match &s.vault {
-        Some(v) => {
-            let q = s.quick_query.text.trim();
-            if q.is_empty() {
-                v.notes.iter().take(20).cloned().collect()
-            } else {
-                filter_notes(&v.notes, q).into_iter().cloned().collect()
-            }
-        }
-        None => Vec::new(),
-    };
+    let notes = s.quick_open_matches();
     if notes.is_empty() {
         return;
     }

@@ -496,6 +496,11 @@ use crate::vault::{self, NoteMeta, Vault};
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RUNE_PINNED_REV: &str = "6751b5f0a1494b9456f996237a08401c044f8633";
 
+/// ⌘O 空查询时最多展示的最近打开笔记数（session 级，不持久化）。
+pub const QUICK_OPEN_RECENT_LEN: usize = 5;
+/// 搜索历史最多保留的最近查询数（session 级，不持久化）。
+pub const SEARCH_RECENT_LEN: usize = 5;
+
 /// Set by the `on_ready` hook once the first frame is on screen, so `poll` knows it may run the
 /// deferred vault scan (#71). Headless/test runs never set it and fall back to a short delay.
 static UI_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -811,6 +816,8 @@ pub struct SearchState {
     pub query: TextEdit,
     pub mode: SearchMode,
     pub body_hits: Vec<SearchHit>,
+    /// 最近搜索查询历史（最新在前，最多 [`SEARCH_RECENT_LEN`] 条，session 内有效，不持久化）。
+    pub recent_searches: Vec<String>,
     /// Debounce marker for body search: `Some(NEG_INFINITY)` = wait for the next poll tick,
     /// otherwise the frame timestamp when the typing burst started.
     pub pending_at: Option<f64>,
@@ -818,7 +825,27 @@ pub struct SearchState {
 
 impl Default for SearchState {
     fn default() -> Self {
-        Self { query: TextEdit::new(""), mode: SearchMode::Title, body_hits: Vec::new(), pending_at: None }
+        Self {
+            query: TextEdit::new(""),
+            mode: SearchMode::Title,
+            body_hits: Vec::new(),
+            recent_searches: Vec::new(),
+            pending_at: None,
+        }
+    }
+}
+
+impl SearchState {
+    /// Record a user-submitted search query: trimmed, empty ignored, deduplicated with the
+    /// newest first, capped at [`SEARCH_RECENT_LEN`]. Session only.
+    pub fn record_recent_search(&mut self, query: &str) {
+        let q = query.trim();
+        if q.is_empty() {
+            return;
+        }
+        self.recent_searches.retain(|r| r != q);
+        self.recent_searches.insert(0, q.to_string());
+        self.recent_searches.truncate(SEARCH_RECENT_LEN);
     }
 }
 
@@ -907,6 +934,8 @@ pub struct AppState {
     pub quick_open: bool,
     pub quick_query: TextEdit,
     pub quick_index: usize,
+    /// 最近打开的笔记（最新在前，最多 [`QUICK_OPEN_RECENT_LEN`] 条，只保留 vault 中仍存在的 rel）。
+    pub recent_notes: Vec<String>,
     pub settings_open: bool,
     pub settings_section: SettingsSection,
     pub edits: SettingsEdits,
@@ -1028,6 +1057,7 @@ impl AppState {
             quick_open: false,
             quick_query: TextEdit::new(""),
             quick_index: 0,
+            recent_notes: Vec::new(),
             settings_open: false,
             settings_section: SettingsSection::Ai,
             edits,
@@ -1294,6 +1324,7 @@ impl AppState {
         if let Some(idx) = self.tabs.iter().position(|t| t.note_path == rel) {
             self.active_tab = Some(idx);
             self.load_editor_for_active();
+            self.register_recent_note(rel);
             self.remember_last_note();
             return;
         }
@@ -1306,7 +1337,45 @@ impl AppState {
         self.tabs.push(Tab::new(id, rel.to_string(), title, body, fm, EditorMode::Edit));
         self.active_tab = Some(self.tabs.len() - 1);
         self.load_editor_for_active();
+        self.register_recent_note(rel);
         self.remember_last_note();
+    }
+
+    /// 记录一次打开笔记：去重、最新在前、只保留 vault 中仍存在的 rel、上限
+    /// [`QUICK_OPEN_RECENT_LEN`]。供 `open_note` 与 `switch_tab` 共用。
+    fn register_recent_note(&mut self, rel: &str) {
+        let Some(v) = &self.vault else { return };
+        let present: BTreeSet<String> = v.notes.iter().map(|n| n.rel.clone()).collect();
+        // 只保留 vault 中仍存在的条目。
+        self.recent_notes.retain(|r| present.contains(r.as_str()));
+        if !present.contains(rel) {
+            return;
+        }
+        self.recent_notes.retain(|r| r != rel);
+        self.recent_notes.insert(0, rel.to_string());
+        self.recent_notes.truncate(QUICK_OPEN_RECENT_LEN);
+    }
+
+    /// ⌘O 候选列表：空查询时最近打开的笔记优先（最新在前、仅 vault 中仍存在），
+    /// 非空查询沿用全库模糊搜索；无最近笔记时回退到全部笔记的前 20 条。
+    /// 渲染与键盘导航共用此列表，避免选中索引与展示列表错位。
+    pub fn quick_open_matches(&self) -> Vec<NoteMeta> {
+        let Some(v) = &self.vault else { return Vec::new() };
+        let q = self.quick_query.text.trim();
+        if !q.is_empty() {
+            return crate::search::filter_notes(&v.notes, q).into_iter().cloned().collect();
+        }
+        let present: BTreeSet<String> = v.notes.iter().map(|n| n.rel.clone()).collect();
+        let recents: Vec<NoteMeta> = self
+            .recent_notes
+            .iter()
+            .filter(|r| present.contains(r.as_str()))
+            .filter_map(|r| v.notes.iter().find(|n| &n.rel == r).map(NoteMeta::clone))
+            .collect();
+        if !recents.is_empty() {
+            return recents;
+        }
+        v.notes.iter().take(20).cloned().collect()
     }
 
     /// Open `rel` (creating the tab if needed) and put the caret on the `#heading` line.
@@ -1339,6 +1408,9 @@ impl AppState {
         self.active_tab = Some(idx);
         self.load_editor_for_active();
         self.remember_last_note();
+        if let Some(rel) = self.active_tab().map(|t| t.note_path.clone()) {
+            self.register_recent_note(&rel);
+        }
     }
 
     /// Persist the active note path so the next launch restores it (writes only on change).
@@ -3924,5 +3996,106 @@ mod ui_robust_tests {
             .as_deref()
             .unwrap_or("")
             .contains("保存插件配置失败"));
+    }
+
+    // --- #44 快速切换：最近打开笔记 ---------------------------------------------
+
+    // #44: 打开笔记更新最近列表：去重、最新在前、上限 5，旧条目被挤出。
+    #[test]
+    fn open_note_updates_recent_notes_deduped_newest_first_capped() {
+        let (root, mut s) = state_with_vault("recent-notes");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        for name in ["a.md", "b.md", "c.md", "d.md", "e.md", "f.md"] {
+            fs::write(vault_dir.join(name), format!("# {name}\n")).unwrap();
+        }
+        s.refresh_vault();
+        for rel in ["a.md", "b.md", "c.md", "d.md", "e.md", "f.md", "c.md"] {
+            s.open_note(rel);
+        }
+        assert_eq!(
+            s.recent_notes,
+            vec!["c.md", "f.md", "e.md", "d.md", "b.md"],
+            "重复打开的 c.md 移至最前，a.md 超出上限被挤出"
+        );
+        assert_eq!(s.recent_notes.len(), QUICK_OPEN_RECENT_LEN);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #44: 最近列表只保留 vault 中仍存在的笔记。
+    #[test]
+    fn recent_notes_prune_missing_rel() {
+        let (root, mut s) = state_with_vault("recent-prune");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.recent_notes.push("ghost.md".to_string());
+        s.register_recent_note("a.md");
+        assert_eq!(s.recent_notes, vec!["a.md"], "已删除的 ghost.md 应被剔除");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #44: quick_open_matches 空查询优先返回最近笔记；非空查询走全库模糊搜索；
+    // 无最近笔记时回退全部笔记的前 20 条。
+    #[test]
+    fn quick_open_matches_empty_query_lists_recents_first() {
+        let (root, mut s) = state_with_vault("quick-matches");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "# B\n").unwrap();
+        fs::write(vault_dir.join("c.md"), "# C\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.open_note("b.md");
+
+        let rels: Vec<String> = s
+            .quick_open_matches()
+            .iter()
+            .map(|n| n.rel.clone())
+            .collect();
+        assert_eq!(rels, vec!["b.md", "a.md"], "空查询按最近顺序列出");
+
+        // 非空查询：全库模糊搜索，最近顺序不干扰匹配结果。
+        s.quick_query = rune::TextEdit::new("c");
+        let rels: Vec<String> = s
+            .quick_open_matches()
+            .iter()
+            .map(|n| n.rel.clone())
+            .collect();
+        assert_eq!(rels, vec!["c.md"]);
+
+        // 无最近笔记时回退现有行为（全部笔记的前 20 条）。
+        s.recent_notes.clear();
+        s.quick_query = rune::TextEdit::new("");
+        let mut rels: Vec<String> = s
+            .quick_open_matches()
+            .iter()
+            .map(|n| n.rel.clone())
+            .collect();
+        rels.sort();
+        assert_eq!(rels, vec!["a.md", "b.md", "c.md"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // --- #45 搜索历史 ----------------------------------------------------------
+
+    // #45: record_recent_search trim 去重、最新在前、空串忽略、上限 5。
+    #[test]
+    fn search_recent_searches_deduped_newest_first_capped() {
+        let mut st = SearchState::default();
+        st.record_recent_search("  紫水晶  ");
+        st.record_recent_search("石英");
+        st.record_recent_search("紫水晶");
+        st.record_recent_search("");
+        st.record_recent_search("   ");
+        for i in 0..7 {
+            st.record_recent_search(&format!("q{i}"));
+        }
+        assert_eq!(
+            st.recent_searches,
+            vec!["q6", "q5", "q4", "q3", "q2"],
+            "最多保留 5 条，最新在前，空串与重复查询不新增条目"
+        );
+        assert_eq!(st.recent_searches.len(), SEARCH_RECENT_LEN);
     }
 }
