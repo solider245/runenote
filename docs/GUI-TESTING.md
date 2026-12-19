@@ -255,3 +255,10 @@ scripts/gui-smoke/macos-update-e2e.sh --old-version 0.3.0 --new-version 0.3.1 --
 - **P16 真实剪贴板自动注入 blocked**：`rn-clip-test` 隔离实例中窗口正常打开、`test.md` 自动打开、`[Windows.Forms.Clipboard]::SetDataObject` 成功（`clip_image=true`）、窗口前台 `foreground=true`，但 `keybd_event` 发送 Ctrl+V（扫描码 0x1D/0x2F，已双次 click 编辑器）文字/图片均未进入编辑器；结果 `assets` 空、note 仍只有标题。判定为 session1 交互任务的合成键盘注入不可靠（非应用保存失败）；不伪造 PASS。P16 剪贴板共享 Rune `ClipboardImage` 代码，`p16-update-e2e.ps1` 与隔离 GUI 冒烟已 PASS；真实剪贴板粘贴需人工在 P16 上按键确认。
 - **Linux GUI 点击更新 E2E**：本批未重跑（手工升级 current + 动态 launcher + sync service 已验证）；如实记为未覆盖。
 - 临时目录 `C:\Users\xiebing\Downloads\rn-clip-test` 已清理，无 runenote 残留进程。
+
+
+### 3.8 v0.3.4 更新验证（2026-12-20 05:0x）
+
+- mac `0.3.3 → 0.3.4`：`macos-update-e2e.sh` **PASS**（current=0.3.4, previous=0.3.3, pid 97913；证据 `out/gui/v0.3.4-update-mac/`）。
+- P16 `0.3.3 → 0.3.4`：隔离 `p16-update-e2e.ps1` **PASS**（click 978,1118，old 14412 → new 32504；证据 `out/gui/v0.3.4-update-p16/`）；正式 bin 已换装官方 0.3.4（sha `769485af…`，current=0.3.4 previous=0.3.3）。
+- Linux GUI 点击更新 E2E 仍未重跑（手工 current + 动态 launcher/sync service 验证成功）；P16 真实剪贴板自动注入仍 blocked（见 §3.7），建议人工在 P16 上按 Ctrl+V 确认一次。

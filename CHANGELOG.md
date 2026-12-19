@@ -4,6 +4,8 @@
 
 基线：`cargo test` **609 passed / 3 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（15 场景 + 插件 CLI 冒烟 + secret scan，336 秒）。
 
+- 发布与落机：tag `v0.3.4`（`9c457cc`）；Release run `50538843423` 成功；assets Linux `b76b744f…` / mac `dd957f6c…` / Windows `769485af…`；`check_release_assets.sh 0.3.4` 全过；R2 latest.json sha `a3d50bf4…`。Hub 与 omarchy/mac/P16 均升级 0.3.4（Hub health notes15/seq24/version0.3.4）；mac/P16 `0.3.3→0.3.4` 更新 E2E PASS；三端 sync 收敛 seq24 / 0 conflicts；最新备份 `runenote-hub-20261220-050614.tar.gz` 由 `hub-offsite.sh --apply` 上传 R2 并回读 sha `e9195dfa…` 一致；`runenote-hub-offsite.timer` 每日 03:40 已启用。
+
 ### 真实使用 / 规模 / 插件实战
 
 - **大 vault 基准**：`scripts/bench-vault.py` + `docs/BENCH-v0.3.4.md`（8,000 篇 / 86.8MB 合成 vault 实测）：headless home 首帧 7.6–9.4s、search 首帧 9.6–12.7s / 峰值 RSS 361MB（搜索 body 克隆偏重）、`check-note --all` 6.36s；本地 Hub 500 篇首推 29.7–38.1s（`state.json` 每篇重写呈超线性）、no-op 2.1s；8000 篇 Hub 同步按成本外推 8–10min 已诚实标 skipped。这些是下一轮优化候选，本批不改核心。

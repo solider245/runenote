@@ -382,3 +382,12 @@ hub-restore-drill.sh [--host HOST|--local] [--archive PATH] [--backup-dir DIR]
 - `hub-offsite.sh install-timer --apply` 已安装 `~/.config/systemd/user/runenote-hub-offsite.{service,timer}`（每日 03:40，Persistent=true），`systemctl --user list-timers` 可见下一次 2026-12-21 03:40。
 - `hub-restore-drill.sh --host fnos-02 --apply` 恢复最新备份到临时目录，65 个文件 sha256 与线上逐一一致；临时端口 18787 `/health` = `notes:15, seq:24, version:0.3.3` 与线上一致；成功后临时目录/临时 Hub 已清理。
 - 本批未真实写 R2 图片镜像（`assets-mirror.py` 仅 mock/dry-run 测试，34 单测通过）。
+
+
+### 8.6 2026-12-20 05:0x 最终状态（v0.3.4 收口）
+
+- 生产 Hub 现运行官方 **v0.3.4**（`/health` → `{"notes":15,"ok":true,"seq":24,"service":"runenote-hub","version":"0.3.4"}`）；二进制备份：`bin/runenote.bak-20261220-032747`（0.3.1）、`041040`（0.3.2）、`050408`（0.3.3）；token 复用 0600；测试 Hub 8790 未动。
+- 三端均 **0.3.4**（`bin/current=0.3.4`，`previous=0.3.3`）；mac/P16 更新 E2E `0.3.3→0.3.4` PASS（`out/gui/v0.3.4-update-mac/`、`out/gui/v0.3.4-update-p16/`）；omarchy 动态 launcher/sync timer 成功；三端 sync 收敛 `seq=24 / 0 uploaded / 0 downloaded / 0 conflicts`。
+- 自动异地备份：`hub-offsite.sh --apply` 实际拉取 `runenote-hub-20261220-050614.tar.gz`，上传 `notes-backup/runenote-hub/` 并回读 sha `e9195dfa7a7cafb8accdd2085901e4857f1f41a81d14531d6e25f33e9e16fcc6` 一致；`runenote-hub-offsite.timer` 每日本地 03:40 已 enable。
+- 恢复演练：`hub-restore-drill.sh --host fnos-02 --apply` 实测恢复 `041319` 备份，65 个文件 sha256 与当时线上一致；临时端口 18787 `/health` notes15/seq24/version0.3.3 与线上一致；临时目录/进程已清。
+- 其余：assets-mirror.py 只做 mock/dry-run 测试（34 通过），未真实写 R2；P16 真实剪贴板自动注入 blocked（见 GUI-TESTING §3.7）；P16 4 个历史 `.conflict-*` 本地副本保留未删。

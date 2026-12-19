@@ -43,3 +43,10 @@
 - L5：`hub-offsite.sh --apply` 实测上传 `notes-backup/runenote-hub/runenote-hub-20261220-041319.tar.gz` 并回读 sha `e9195dfa…` 一致；`install-timer --apply` 安装 `runenote-hub-offsite.timer` 每日 03:40；`hub-restore-drill.sh --host fnos-02 --apply` 恢复 65 文件 sha 一致、临时端口 `/health` notes15/seq24/version0.3.3 与线上一致。修了 L5 的 3 个 bug（wrangler get `--remote --file`、is_uint 接受 0、restore-drill ssh `bash -s --` 参数与默认 hub-backup 路径、offsite dry-run cleanup/OFFSITE_OK）。
 - 主线：P16 真实剪贴板自动注入 blocked（见 GUI-TESTING §3.7）；Linux GUI 更新 E2E 未重跑；P16 冲突副本 4 个保留未删。
 - 发布：bump 0.3.4 + licenses；tag/Release/R2/三端更新 E2E 完成后另行记录。
+
+
+## 发布结果
+
+- v0.3.4 tag `9c457cc`；Release run `50538843423` success；R2 latest.json sha `a3d50bf4…`；三端资产 sha Linux `b76b744f…` / mac `dd957f6c…` / Windows `769485af…`。
+- Hub/omarchy/mac/P16 全部升级 0.3.4；mac/P16 `0.3.3→0.3.4` 更新 E2E PASS（`out/gui/v0.3.4-update-mac/`、`out/gui/v0.3.4-update-p16/`）；三端 sync seq24 0 conflicts。
+- 备份/异地自动化：`runenote-hub-offsite.timer` 03:40 已启用；`hub-offsite.sh --apply` 实测上传 `050614` 回读 sha 一致；恢复演练 65 文件 sha 一致。
