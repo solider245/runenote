@@ -92,6 +92,10 @@ pub struct SyncConfig {
     pub hub_token: String,
     /// Propagate deletions to/from the hub. Off by default (conservative: deletions stay local).
     pub hub_delete: bool,
+    /// Vault-relative glob patterns (`*`, `?`, `**`) excluded from sync in both directions.
+    pub ignore: Vec<String>,
+    /// Minutes between automatic sync runs; `0` (the default) only syncs at startup/manually.
+    pub interval_minutes: u32,
 }
 
 impl Default for SyncConfig {
@@ -108,6 +112,8 @@ impl Default for SyncConfig {
             hub_url: String::new(),
             hub_token: String::new(),
             hub_delete: false,
+            ignore: Vec::new(),
+            interval_minutes: 0,
         }
     }
 }
@@ -174,6 +180,18 @@ impl Default for NotifyConfig {
     }
 }
 
+/// Env override for the Telegram bot token; a non-empty value wins over `config.notify`.
+pub const TG_BOT_TOKEN_ENV: &str = "RUNENOTE_TG_BOT_TOKEN";
+
+/// Env token wins only when it is non-empty; otherwise the configured token is used.
+/// Pure so it can be tested without touching the process environment.
+pub fn pick_bot_token(config: &str, env: Option<&str>) -> String {
+    match env.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => v.to_string(),
+        None => config.trim().to_string(),
+    }
+}
+
 impl NotifyConfig {
     pub fn api_base() -> String {
         std::env::var("RUNENOTE_TG_API_BASE")
@@ -181,8 +199,21 @@ impl NotifyConfig {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "https://api.telegram.org".into())
     }
+    /// `RUNENOTE_TG_BOT_TOKEN` (non-empty) overrides the token from config.
+    pub fn effective_bot_token(&self) -> String {
+        let env = std::env::var(TG_BOT_TOKEN_ENV).ok();
+        pick_bot_token(&self.bot_token, env.as_deref())
+    }
+    /// Copy with the effective token, for the send paths (never logged or toasted).
+    pub fn with_effective_token(&self) -> Self {
+        let mut cfg = self.clone();
+        cfg.bot_token = self.effective_bot_token();
+        cfg
+    }
     pub fn ready(&self) -> bool {
-        self.enabled && !self.bot_token.trim().is_empty() && !self.chat_id.trim().is_empty()
+        self.enabled
+            && !self.effective_bot_token().is_empty()
+            && !self.chat_id.trim().is_empty()
     }
 }
 
@@ -568,6 +599,30 @@ mod tests {
         assert!(cfg.notify.on_sync);
         assert!(cfg.autosave);
     }
+
+    #[test]
+    fn telegram_env_token_overrides_config_only_when_non_empty() {
+        assert_eq!(pick_bot_token("cfg-token", Some("env-token")), "env-token");
+        assert_eq!(pick_bot_token("cfg-token", Some("   ")), "cfg-token", "blank env does not override");
+        assert_eq!(pick_bot_token("cfg-token", None), "cfg-token");
+        assert_eq!(pick_bot_token(" cfg ", Some(" env ")), "env");
+        assert_eq!(pick_bot_token("", None), "");
+    }
+
+    #[test]
+    fn sync_ignore_and_interval_survive_config_round_trip() {
+        let mut cfg = Config::default();
+        cfg.sync.ignore = vec!["*.tmp".into(), "drafts/**".into()];
+        cfg.sync.interval_minutes = 15;
+        let text = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.sync.ignore, cfg.sync.ignore);
+        assert_eq!(back.sync.interval_minutes, 15);
+        // Older configs without the fields keep safe defaults (sync everything, manual only).
+        let old: Config = serde_json::from_str(r#"{"sync":{"enabled":true}}"#).unwrap();
+        assert!(old.sync.ignore.is_empty());
+        assert_eq!(old.sync.interval_minutes, 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -772,6 +827,8 @@ pub struct SettingsEdits {
     pub sync_secret_key: TextEdit,
     pub sync_hub_url: TextEdit,
     pub sync_hub_token: TextEdit,
+    pub sync_ignore: TextEdit,
+    pub sync_interval: TextEdit,
     pub tg_token: TextEdit,
     pub tg_chat_id: TextEdit,
     pub ai_max_tokens: TextEdit,
@@ -795,6 +852,8 @@ impl SettingsEdits {
             sync_secret_key: TextEdit::new(&cfg.sync.secret_key),
             sync_hub_url: TextEdit::new(&cfg.sync.hub_url),
             sync_hub_token: TextEdit::new(&cfg.sync.hub_token),
+            sync_ignore: TextEdit::new(&cfg.sync.ignore.join(", ")),
+            sync_interval: TextEdit::new(&cfg.sync.interval_minutes.to_string()),
             tg_token: TextEdit::new(&cfg.notify.bot_token),
             tg_chat_id: TextEdit::new(&cfg.notify.chat_id),
             ai_max_tokens: TextEdit::new(&cfg.ai.max_tokens.to_string()),
@@ -855,11 +914,19 @@ pub struct SyncState {
     pub status_short: String,
     pub slot: Option<SyncSlot>,
     pub test_slot: Option<Arc<Mutex<Option<Result<usize, String>>>>>,
+    /// Rich S3 test result written by the same background thread as `test_slot`.
+    pub test_detail_slot: Option<sync::TestDetailSlot>,
     pub test_result: Option<String>,
     /// Live processed/total counters and the cancel flag for the running sync.
     pub progress: Arc<sync::SyncProgress>,
     /// Unix seconds of the last finished sync (for the relative "3 分钟前" label).
     pub last_sync_at: Option<i64>,
+    /// Unix seconds of the last interval auto-sync attempt; throttles retries after failures.
+    pub last_auto_try: Option<i64>,
+    /// Duration and transferred payload of the last finished run (also in `last_summary`).
+    pub last_duration_ms: u64,
+    pub last_uploaded_bytes: u64,
+    pub last_downloaded_bytes: u64,
     /// The five most recent runs, newest first.
     pub log: Vec<String>,
 }
@@ -873,9 +940,14 @@ impl Default for SyncState {
             status_short: String::new(),
             slot: None,
             test_slot: None,
+            test_detail_slot: None,
             test_result: None,
             progress: Arc::new(sync::SyncProgress::default()),
             last_sync_at: None,
+            last_auto_try: None,
+            last_duration_ms: 0,
+            last_uploaded_bytes: 0,
+            last_downloaded_bytes: 0,
             log: Vec::new(),
         }
     }
@@ -2923,6 +2995,31 @@ impl AppState {
         ));
     }
 
+    /// Interval auto-sync (#56): start a run when `sync.interval_minutes` has elapsed since
+    /// the last attempt. Never overlaps a running sync, and a failed run is retried only
+    /// after the next full interval (no per-frame retry spam). Driven by [`Self::notify_tick`]
+    /// because that is the hook `app::poll` calls on every frame.
+    pub fn auto_sync_tick(&mut self, now: i64) -> bool {
+        let interval = self.config.sync.interval_minutes;
+        if interval == 0
+            || !self.config.sync.enabled
+            || !self.config.sync.configured()
+            || self.vault.is_none()
+        {
+            return false;
+        }
+        let last = match (self.sync.last_sync_at, self.sync.last_auto_try) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if !sync::auto_sync_due(now, last, interval, self.sync.running) {
+            return false;
+        }
+        self.sync.last_auto_try = Some(now);
+        self.start_sync();
+        true
+    }
+
     /// Ask the running sync to stop after the current file (safe: no half-written note).
     pub fn cancel_sync(&mut self) {
         if self.sync.running {
@@ -2937,6 +3034,9 @@ impl AppState {
         self.sync.last_sync_display = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         self.sync.status_short = report.status_short();
         self.sync.last_sync_at = Some(sync::now_secs());
+        self.sync.last_duration_ms = report.duration_ms;
+        self.sync.last_uploaded_bytes = report.uploaded_bytes;
+        self.sync.last_downloaded_bytes = report.downloaded_bytes;
         self.sync.push_log(format!(
             "{} · {} · 已处理 {}",
             self.sync.last_sync_display,
@@ -2948,7 +3048,8 @@ impl AppState {
     }
 
     pub fn send_telegram_text(&mut self, text: String) {
-        let cfg = self.config.notify.clone();
+        // `RUNENOTE_TG_BOT_TOKEN` (non-empty) wins over config; the token is never logged.
+        let cfg = self.config.notify.with_effective_token();
         if cfg.bot_token.trim().is_empty() || cfg.chat_id.trim().is_empty() {
             self.notify_result = Some("失败: Telegram 未配置 token 或 chat id".into());
             self.set_toast("Telegram 未配置 token 或 chat id");
@@ -2971,7 +3072,7 @@ impl AppState {
 
     /// Settings "send test message": `getMe` first so the message names the bot.
     pub fn send_telegram_test(&mut self) {
-        let cfg = self.config.notify.clone();
+        let cfg = self.config.notify.with_effective_token();
         let slot = Arc::clone(&self.notify_slot);
         std::thread::spawn(move || {
             let res = crate::notify::send_test(&cfg).map(|_| ());
@@ -3006,7 +3107,7 @@ impl AppState {
     }
 
     pub fn notify_event(&mut self, event: crate::notify::NotifyEvent, text: String) {
-        let cfg = self.config.notify.clone();
+        let cfg = self.config.notify.with_effective_token();
         if !crate::notify::should_notify(&cfg, event) {
             return;
         }
@@ -3018,12 +3119,14 @@ impl AppState {
     }
 
     /// Flush a merged notification once the merge window closed (called from `app::poll`).
+    /// Also drives the interval auto-sync: this is the per-frame tick hook poll already calls.
     pub fn notify_tick(&mut self, now: i64) -> bool {
+        let changed = self.auto_sync_tick(now);
         if !self.notify_batch.has_pending() {
-            return false;
+            return changed;
         }
-        let Some(text) = self.notify_batch.flush_due(now) else { return false };
-        let cfg = self.config.notify.clone();
+        let Some(text) = self.notify_batch.flush_due(now) else { return changed };
+        let cfg = self.config.notify.with_effective_token();
         if cfg.ready() {
             self.spawn_telegram_send(cfg, text);
         }

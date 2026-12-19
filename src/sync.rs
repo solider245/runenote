@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
@@ -160,6 +160,97 @@ pub fn normalize_prefix(prefix: &str) -> String {
     }
 }
 
+/// Match `text` against a glob with `*` (any run of characters except `/`), `**` (any run
+/// including `/`) and `?` (exactly one character except `/`). The matcher is total: malformed
+/// or empty patterns simply never panic, they just fail (or match as literals).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = text.chars().collect();
+    // dp[j] = the pattern prefix seen so far matches text[..j]. A small DP (patterns and
+    // paths are short) keeps full backtracking, including revisiting an earlier `**`.
+    let mut dp = vec![false; s.len() + 1];
+    dp[0] = true;
+    let mut i = 0;
+    while i < pat.len() {
+        let mut next = vec![false; s.len() + 1];
+        match pat[i] {
+            '*' => {
+                let double = pat.get(i + 1) == Some(&'*');
+                next[0] = dp[0];
+                for j in 1..=s.len() {
+                    let can_consume = double || s[j - 1] != '/';
+                    next[j] = dp[j] || (next[j - 1] && can_consume);
+                }
+                i += if double { 2 } else { 1 };
+            }
+            '?' => {
+                for j in 1..=s.len() {
+                    next[j] = dp[j - 1] && s[j - 1] != '/';
+                }
+                i += 1;
+            }
+            c => {
+                for j in 1..=s.len() {
+                    next[j] = dp[j - 1] && s[j - 1] == c;
+                }
+                i += 1;
+            }
+        }
+        dp = next;
+    }
+    dp[s.len()]
+}
+
+/// True when a vault-relative path matches one of the `sync.ignore` patterns. Semantics
+/// follow gitignore loosely: patterns without `/` match any path component (`*.tmp`,
+/// `.trash/`), patterns with `/` match the whole relative path (`drafts/**`), a trailing `/`
+/// marks a directory and blank/`#` lines are skipped. Never panics.
+pub fn is_sync_ignored(rel: &str, patterns: &[String]) -> bool {
+    let rel = rel.replace('\\', "/");
+    let rel = rel.trim_start_matches("./").trim_start_matches('/');
+    if rel.is_empty() {
+        return false;
+    }
+    for raw in patterns {
+        let pat = raw.trim();
+        if pat.is_empty() || pat.starts_with('#') {
+            continue;
+        }
+        let dir_only = pat.ends_with('/');
+        let pat = pat.trim_end_matches('/');
+        if pat.is_empty() {
+            continue;
+        }
+        let hit = if pat.contains('/') {
+            glob_match(pat, rel) || (dir_only && rel.starts_with(&format!("{pat}/")))
+        } else {
+            rel.split('/').any(|comp| glob_match(pat, comp))
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+/// Split the settings text into ignore patterns: one per line or comma/semicolon separated.
+/// Blank entries are dropped; duplicates keep their first occurrence.
+pub fn parse_ignore_patterns(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split(['\n', '\r', ',', ';']) {
+        let p = part.trim();
+        if !p.is_empty() && !out.iter().any(|e| e == p) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+
+/// `sync.interval_minutes` from the settings text; `0` (manual only) on junk.
+pub fn parse_interval_minutes(text: &str) -> u32 {
+    text.trim().parse::<u32>().unwrap_or(0).min(1440)
+}
+
 pub struct S3Client {
     pub endpoint: String,
     pub region: String,
@@ -167,6 +258,8 @@ pub struct S3Client {
     pub prefix: String,
     pub access_key: String,
     pub secret_key: String,
+    /// `sync.ignore` globs applied to both the local scan and the remote listing.
+    pub ignore: Vec<String>,
     pub agent: ureq::Agent,
 }
 
@@ -192,6 +285,7 @@ impl S3Client {
             prefix: normalize_prefix(&cfg.prefix),
             access_key: cfg.access_key.trim().to_string(),
             secret_key: cfg.secret_key.trim().to_string(),
+            ignore: cfg.ignore.clone(),
             agent,
         }
     }
@@ -248,29 +342,34 @@ impl S3Client {
         Ok(req)
     }
 
-    /// List all objects under `prefix` (paging via continuation-token, max-keys=1000).
+    /// One ListObjectsV2 request (a single page), filtered by prefix and `sync.ignore`.
+    pub fn list_page(&self, max_keys: usize, token: Option<&str>) -> Result<ListPage, String> {
+        let mut pairs: Vec<(String, String)> = vec![
+            ("list-type".into(), "2".into()),
+            ("max-keys".into(), max_keys.to_string()),
+        ];
+        if !self.prefix.is_empty() {
+            pairs.push(("prefix".into(), self.prefix.clone()));
+        }
+        if let Some(t) = token {
+            pairs.push(("continuation-token".into(), t.to_string()));
+        }
+        let query = canonical_query(&pairs);
+        let url = format!("{}/{}?{}", self.endpoint, uri_encode(&self.bucket, true), query);
+        retry_once(|| {
+            let req = self.signed_request("GET", &url, BTreeMap::new(), b"")?;
+            let resp = req.call().map_err(|e| format!("ListObjectsV2 失败: {e}"))?;
+            let body = resp.into_string().map_err(|e| format!("ListObjectsV2 读取失败: {e}"))?;
+            parse_list_xml_with(&body, &self.prefix, &self.ignore)
+        })
+    }
+
+    /// List all objects under `prefix` (paging via continuation-token).
     pub fn list_objects(&self, max_keys: usize) -> Result<Vec<RemoteObject>, String> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         for _ in 0..1000 {
-            let mut pairs: Vec<(String, String)> = vec![
-                ("list-type".into(), "2".into()),
-                ("max-keys".into(), max_keys.to_string()),
-            ];
-            if !self.prefix.is_empty() {
-                pairs.push(("prefix".into(), self.prefix.clone()));
-            }
-            if let Some(t) = &token {
-                pairs.push(("continuation-token".into(), t.clone()));
-            }
-            let query = canonical_query(&pairs);
-            let url = format!("{}/{}?{}", self.endpoint, uri_encode(&self.bucket, true), query);
-            let page = retry_once(|| {
-                let req = self.signed_request("GET", &url, BTreeMap::new(), b"")?;
-                let resp = req.call().map_err(|e| format!("ListObjectsV2 失败: {e}"))?;
-                let body = resp.into_string().map_err(|e| format!("ListObjectsV2 读取失败: {e}"))?;
-                parse_list_xml(&body, &self.prefix)
-            })?;
+            let page = self.list_page(max_keys, token.as_deref())?;
             out.extend(page.objects);
             if !page.is_truncated {
                 break;
@@ -326,9 +425,58 @@ impl S3Client {
         })
     }
 
+    /// Plain count kept for hub/tests; the settings page uses [`Self::test_connection_info`].
+    #[allow(dead_code)]
     pub fn test_connection(&self) -> Result<usize, String> {
-        let objs = self.list_objects(1)?;
-        Ok(objs.len())
+        Ok(self.test_connection_info()?.objects)
+    }
+
+    /// First listing page, summarized for the settings "测试连接" line: object count, first
+    /// key and whether the bucket has more. A permission failure gets a clear hint instead
+    /// of a bare 403; credentials are never echoed.
+    pub fn test_connection_info(&self) -> Result<ConnectionInfo, String> {
+        let page = self.list_page(1000, None).map_err(describe_list_error)?;
+        Ok(ConnectionInfo {
+            objects: page.objects.len(),
+            first_key: page.objects.first().map(|o| o.key.clone()),
+            truncated: page.is_truncated,
+        })
+    }
+}
+
+/// What the S3 connection test can say without extra permissions: how many syncable
+/// objects the first listing page returned, the first key, and whether there are more.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectionInfo {
+    pub objects: usize,
+    pub first_key: Option<String>,
+    pub truncated: bool,
+}
+
+impl ConnectionInfo {
+    pub fn summary(&self) -> String {
+        if self.objects == 0 {
+            return "空桶（0 个对象）".into();
+        }
+        let mut s = format!("{} 个对象", self.objects);
+        if self.truncated {
+            s.push_str("（首页，可能还有更多）");
+        }
+        if let Some(key) = &self.first_key {
+            s.push_str(&format!("，首 key: {key}"));
+        }
+        s
+    }
+}
+
+/// Turn a ListObjectsV2 failure into a readable hint. 403/AccessDenied usually means the
+/// key may read objects but not list the bucket; other errors pass through unchanged.
+pub fn describe_list_error(err: String) -> String {
+    let l = err.to_ascii_lowercase();
+    if l.contains("403") || l.contains("accessdenied") || l.contains("access denied") {
+        format!("无法列出对象（可能缺少 ListBucket 权限）: {err}")
+    } else {
+        err
     }
 }
 
@@ -448,7 +596,14 @@ pub fn xml_unescape(s: &str) -> String {
 
 /// Parse ListBucketResult XML (Contents, Key, LastModified, IsTruncated, NextContinuationToken).
 /// Filters to `.md` objects under prefix and skips `.obsidian/`, `.trash/`, `.runenote/`.
+#[allow(dead_code)]
 pub fn parse_list_xml(xml: &str, prefix: &str) -> Result<ListPage, String> {
+    parse_list_xml_with(xml, prefix, &[])
+}
+
+/// [`parse_list_xml`] that also drops paths matching the `sync.ignore` globs, so ignored
+/// notes are never downloaded, compared or deleted remotely.
+pub fn parse_list_xml_with(xml: &str, prefix: &str, ignore: &[String]) -> Result<ListPage, String> {
     let mut page = ListPage::default();
     page.is_truncated = xml_tag(xml, "IsTruncated").map(|v| v.trim() == "true").unwrap_or(false);
     page.next_token = xml_tag(xml, "NextContinuationToken");
@@ -460,7 +615,7 @@ pub fn parse_list_xml(xml: &str, prefix: &str) -> Result<ListPage, String> {
         rest = &after[end + "</Contents>".len()..];
         let Some(key) = xml_tag(block, "Key") else { continue };
         let rel = key.strip_prefix(prefix).unwrap_or(&key).trim_start_matches('/').to_string();
-        if rel.is_empty() || !has_md_ext(&rel) || !syncable_rel(&rel) {
+        if rel.is_empty() || !has_md_ext(&rel) || !syncable_rel_with(&rel, ignore) {
             continue;
         }
         let lm = xml_tag(block, "LastModified")
@@ -481,6 +636,12 @@ pub fn has_md_ext(rel: &str) -> bool {
 }
 
 pub fn syncable_rel(rel: &str) -> bool {
+    syncable_rel_with(rel, &[])
+}
+
+/// [`syncable_rel`] plus the user's `sync.ignore` globs. Used for the local scan, the remote
+/// listing and therefore also for delete propagation (an ignored path is simply never seen).
+pub fn syncable_rel_with(rel: &str, ignore: &[String]) -> bool {
     let comps: Vec<&str> = rel.split('/').collect();
     if comps
         .iter()
@@ -490,7 +651,10 @@ pub fn syncable_rel(rel: &str) -> bool {
     }
     // Conflict copies stay local; uploading them would make them fight across devices.
     let Some(name) = comps.last() else { return false };
-    !name.contains(".conflict-")
+    if name.contains(".conflict-") {
+        return false;
+    }
+    !is_sync_ignored(rel, ignore)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -587,8 +751,13 @@ pub fn mtime_secs(path: &Path) -> i64 {
 }
 
 pub fn local_files(root: &Path) -> Vec<(NoteMeta, String, i64)> {
+    local_files_with(root, &[])
+}
+
+/// [`local_files`] with `sync.ignore` applied to every collected path.
+pub fn local_files_with(root: &Path, ignore: &[String]) -> Vec<(NoteMeta, String, i64)> {
     let mut rels = Vec::new();
-    walk_md(root, root, &mut rels);
+    walk_md(root, root, ignore, &mut rels);
     rels.sort();
     rels.dedup();
     rels.into_iter()
@@ -603,7 +772,7 @@ pub fn local_files(root: &Path) -> Vec<(NoteMeta, String, i64)> {
 }
 
 /// Collect local note paths with a case-insensitive `.md` suffix (so `笔记.MD` syncs too).
-fn walk_md(root: &Path, dir: &Path, out: &mut Vec<String>) {
+fn walk_md(root: &Path, dir: &Path, ignore: &[String], out: &mut Vec<String>) {
     let Ok(read) = fs::read_dir(dir) else { return };
     for entry in read.flatten() {
         let path = entry.path();
@@ -612,11 +781,11 @@ fn walk_md(root: &Path, dir: &Path, out: &mut Vec<String>) {
             continue;
         }
         if path.is_dir() {
-            walk_md(root, &path, out);
+            walk_md(root, &path, ignore, out);
         } else if has_md_ext(name) {
             if let Ok(rel) = path.strip_prefix(root) {
                 let rel = rel.to_string_lossy().replace('\\', "/");
-                if syncable_rel(&rel) {
+                if syncable_rel_with(&rel, ignore) {
                     out.push(rel);
                 }
             }
@@ -640,6 +809,12 @@ pub struct SyncReport {
     pub processed: usize,
     /// Stopped early because the user pressed cancel.
     pub cancelled: bool,
+    /// Wall-clock duration of the run in milliseconds (`0` when not measured, e.g. tests).
+    pub duration_ms: u64,
+    /// Payload bytes actually PUT to the bucket.
+    pub uploaded_bytes: u64,
+    /// Payload bytes actually GET from the bucket (downloads and conflict copies).
+    pub downloaded_bytes: u64,
     pub errors: Vec<String>,
 }
 
@@ -660,6 +835,10 @@ impl SyncReport {
         if self.deleted_remote > 0 {
             text.push_str(&format!(" 🗑{}", self.deleted_remote));
         }
+        if self.duration_ms > 0 {
+            text.push_str(" · ");
+            text.push_str(&format_speed(self.duration_ms, self.uploaded_bytes + self.downloaded_bytes));
+        }
         if self.cancelled {
             text.push_str("（已取消）");
         }
@@ -672,6 +851,40 @@ impl SyncReport {
     pub fn progress_label(&self) -> String {
         format!("{}/{}", self.processed, self.total)
     }
+}
+
+/// Compact duration for the sync summary: `3.2s`, `12s`, `1m5s`.
+pub fn format_secs(duration_ms: u64) -> String {
+    let secs = duration_ms as f64 / 1000.0;
+    if secs < 10.0 {
+        format!("{secs:.1}s")
+    } else if secs < 60.0 {
+        format!("{secs:.0}s")
+    } else {
+        format!("{}m{}s", (secs / 60.0) as u64, (secs % 60.0) as u64)
+    }
+}
+
+/// Human byte size (`0B`, `120KB`, `1.5MB`), binary units.
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.0}KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// `3.2s · 120KB/s` for the summary. A zero duration (not measured) reports `0B/s` instead
+/// of dividing by zero.
+pub fn format_speed(duration_ms: u64, bytes: u64) -> String {
+    let rate = if duration_ms == 0 {
+        0
+    } else {
+        ((bytes as u128 * 1000) / duration_ms as u128) as u64
+    };
+    format!("{} · {}/s", format_secs(duration_ms), format_bytes(rate))
 }
 
 /// Error text carried by a sync summary (`同步失败: …`), or `None` when the last run was clean.
@@ -790,10 +1003,10 @@ pub fn prune_manifest(manifest: &mut SyncManifest, live: &BTreeSet<String>) -> u
 /// What a worker did for one file. Applies to the manifest on the main thread afterwards, so
 /// the manifest stays deterministic no matter which worker finishes first.
 enum RelOutcome {
-    Uploaded { rel: String, sha: String, mtime: i64 },
-    Downloaded { rel: String, sha: String, mtime: i64 },
+    Uploaded { rel: String, sha: String, mtime: i64, bytes: u64 },
+    Downloaded { rel: String, sha: String, mtime: i64, bytes: u64 },
     Skipped { rel: String, sha: String, mtime: i64 },
-    Conflict,
+    Conflict { bytes: u64 },
     DeletedRemote { rel: String },
     Error(String),
 }
@@ -820,6 +1033,7 @@ pub fn sync_vault_with(
     opts: &SyncOptions,
     progress: Option<&SyncProgress>,
 ) -> Result<SyncReport, String> {
+    let started = Instant::now();
     if let Some(p) = progress {
         p.begin();
     }
@@ -836,7 +1050,7 @@ pub fn sync_vault_with(
     for o in remote_list {
         remote.insert(o.rel.clone(), o);
     }
-    let local: BTreeMap<String, (NoteMeta, String, i64)> = local_files(root)
+    let local: BTreeMap<String, (NoteMeta, String, i64)> = local_files_with(root, &client.ignore)
         .into_iter()
         .map(|(n, sha, mt)| (n.rel.clone(), (n, sha, mt)))
         .collect();
@@ -883,19 +1097,24 @@ pub fn sync_vault_with(
         for (_, outcome) in guard.drain(..) {
             report.processed += 1;
             match outcome {
-                RelOutcome::Uploaded { rel, sha, mtime } => {
+                RelOutcome::Uploaded { rel, sha, mtime, bytes } => {
                     report.uploaded += 1;
+                    report.uploaded_bytes += bytes;
                     manifest.files.insert(rel, SyncFile { sha256: sha, last_synced_mtime: mtime });
                 }
-                RelOutcome::Downloaded { rel, sha, mtime } => {
+                RelOutcome::Downloaded { rel, sha, mtime, bytes } => {
                     report.downloaded += 1;
+                    report.downloaded_bytes += bytes;
                     manifest.files.insert(rel, SyncFile { sha256: sha, last_synced_mtime: mtime });
                 }
                 RelOutcome::Skipped { rel, sha, mtime } => {
                     report.skipped += 1;
                     manifest.files.insert(rel, SyncFile { sha256: sha, last_synced_mtime: mtime });
                 }
-                RelOutcome::Conflict => report.conflicts += 1,
+                RelOutcome::Conflict { bytes } => {
+                    report.conflicts += 1;
+                    report.downloaded_bytes += bytes;
+                }
                 RelOutcome::DeletedRemote { rel } => {
                     report.deleted_remote += 1;
                     manifest.files.remove(&rel);
@@ -911,6 +1130,7 @@ pub fn sync_vault_with(
     report.pruned = prune_manifest(manifest, &live);
 
     manifest.last_sync = now_secs();
+    report.duration_ms = started.elapsed().as_millis() as u64;
     if let Some(p) = progress {
         p.finish();
     }
@@ -933,7 +1153,12 @@ fn process_rel(
         (Some((_, lsha, lmt)), None) => {
             let bytes = fs::read(root.join(rel)).unwrap_or_default();
             match client.put_object(rel, &bytes) {
-                Ok(()) => RelOutcome::Uploaded { rel: rel.to_string(), sha: lsha.clone(), mtime: *lmt },
+                Ok(()) => RelOutcome::Uploaded {
+                    rel: rel.to_string(),
+                    sha: lsha.clone(),
+                    mtime: *lmt,
+                    bytes: bytes.len() as u64,
+                },
                 Err(e) => RelOutcome::Error(e),
             }
         }
@@ -961,6 +1186,7 @@ fn process_rel(
                     rel: rel.to_string(),
                     sha: sha256_hex(&bytes),
                     mtime: robj.last_modified,
+                    bytes: bytes.len() as u64,
                 },
                 Err(e) => RelOutcome::Error(format!("写入失败 {rel}: {e}")),
             }
@@ -983,6 +1209,7 @@ fn process_rel(
                             rel: rel.to_string(),
                             sha: lsha.clone(),
                             mtime: *lmt,
+                            bytes: bytes.len() as u64,
                         },
                         Err(e) => RelOutcome::Error(e),
                     }
@@ -996,6 +1223,7 @@ fn process_rel(
                             rel: rel.to_string(),
                             sha: rsha,
                             mtime: robj.last_modified,
+                            bytes: remote_bytes.len() as u64,
                         },
                         Err(e) => RelOutcome::Error(format!("写入失败 {rel}: {e}")),
                     }
@@ -1009,7 +1237,7 @@ fn process_rel(
                         let _ = fs::create_dir_all(parent);
                     }
                     match fs::write(&path, &remote_bytes) {
-                        Ok(()) => RelOutcome::Conflict,
+                        Ok(()) => RelOutcome::Conflict { bytes: remote_bytes.len() as u64 },
                         Err(e) => RelOutcome::Error(format!("冲突副本写入失败 {crel}: {e}")),
                     }
                 }
@@ -1040,7 +1268,12 @@ pub fn spawn_sync(
         // Hub mode (sync.hub_url filled) replaces S3 completely; S3 stays untouched otherwise.
         if cfg.hub_mode() {
             let mut manifest = load_manifest(&state_path);
-            let result = crate::hub::sync_hub_vault(&root, &cfg, &mut manifest, &now_stamp());
+            let started = Instant::now();
+            let result = crate::hub::sync_hub_vault(&root, &cfg, &mut manifest, &now_stamp())
+                .map(|mut r| {
+                    r.duration_ms = started.elapsed().as_millis() as u64;
+                    r
+                });
             if result.is_ok() {
                 let _ = save_manifest(&state_path, &manifest);
             }
@@ -1063,9 +1296,21 @@ pub fn spawn_sync(
     slot
 }
 
-/// Test a connection in a background thread.
-pub fn spawn_test_connection(cfg: SyncConfig) -> Arc<std::sync::Mutex<Option<Result<usize, String>>>> {
-    let slot = Arc::new(std::sync::Mutex::new(None));
+pub type TestSlot = Arc<std::sync::Mutex<Option<Result<usize, String>>>>;
+/// Rich S3 test result (object count / first key) for the settings page.
+pub type TestDetailSlot = Arc<std::sync::Mutex<Option<Result<ConnectionInfo, String>>>>;
+
+/// Test a connection in a background thread (kept for hub/tests; settings uses the
+/// detail-carrying variant).
+#[allow(dead_code)]
+pub fn spawn_test_connection(cfg: SyncConfig) -> TestSlot {
+    spawn_test_connection_with_detail(cfg, Arc::new(std::sync::Mutex::new(None)))
+}
+
+/// [`spawn_test_connection`] that also fills `detail` with the bucket summary. The plain
+/// `usize` slot is kept because the poll loop already consumes it.
+pub fn spawn_test_connection_with_detail(cfg: SyncConfig, detail: TestDetailSlot) -> TestSlot {
+    let slot: TestSlot = Arc::new(std::sync::Mutex::new(None));
     let slot2 = Arc::clone(&slot);
     std::thread::spawn(move || {
         if cfg.hub_mode() {
@@ -1076,16 +1321,36 @@ pub fn spawn_test_connection(cfg: SyncConfig) -> Arc<std::sync::Mutex<Option<Res
             return;
         }
         let client = S3Client::from_config(&cfg);
-        let res = if cfg.bucket.trim().is_empty() || cfg.effective_endpoint().trim().is_empty() {
+        let info = if cfg.bucket.trim().is_empty() || cfg.effective_endpoint().trim().is_empty() {
             Err("请填写 endpoint 与 bucket".into())
         } else {
-            client.test_connection()
+            client.test_connection_info()
         };
+        let res = match &info {
+            Ok(i) => Ok(i.objects),
+            Err(e) => Err(e.clone()),
+        };
+        if let Ok(mut d) = detail.lock() {
+            *d = Some(info);
+        }
         if let Ok(mut s) = slot2.lock() {
             *s = Some(res);
         }
     });
     slot
+}
+
+/// True when the interval auto-sync should start: an interval is set, no run is in flight,
+/// and the last attempt is at least `interval_minutes` old (no timestamp counts as due).
+pub fn auto_sync_due(now: i64, last_attempt: Option<i64>, interval_minutes: u32, running: bool) -> bool {
+    if running || interval_minutes == 0 {
+        return false;
+    }
+    let interval = i64::from(interval_minutes) * 60;
+    match last_attempt {
+        Some(t) => now.saturating_sub(t) >= interval,
+        None => true,
+    }
 }
 
 #[cfg(test)]
@@ -1482,5 +1747,127 @@ mod tests {
         assert!(!syncable_rel("sub/a.conflict-20260101-000000.md"));
         assert!(!syncable_rel(".obsidian/x.md"));
         assert!(!syncable_rel(".trash/x.md"));
+    }
+
+    #[test]
+    fn glob_match_supports_star_double_star_and_question() {
+        assert!(glob_match("*.tmp", "a.tmp"));
+        assert!(!glob_match("*.tmp", "sub/a.tmp"), "single * never crosses /");
+        assert!(glob_match("drafts/**", "drafts/a/b.md"));
+        assert!(glob_match("drafts/**", "drafts/x.md"));
+        assert!(glob_match("**/*.md", "a/b/c.md"));
+        assert!(glob_match("a?c.md", "abc.md"));
+        assert!(!glob_match("a?c.md", "a/c.md"), "? never matches /");
+        assert!(glob_match("", ""));
+        assert!(!glob_match("", "a"));
+        assert!(!glob_match("[", "a"), "malformed patterns must not panic");
+        assert!(!glob_match("*", "/"), "a single * never crosses /");
+        assert!(glob_match("**", "/"), "only ** may cross /");
+    }
+
+    #[test]
+    fn sync_ignore_matches_components_directories_and_paths() {
+        let pats = vec!["*.tmp".to_string(), ".trash/".to_string(), "drafts/**".to_string()];
+        assert!(is_sync_ignored("sub/a.tmp", &pats));
+        assert!(is_sync_ignored(".trash/old.md", &pats));
+        assert!(is_sync_ignored("drafts/2026/a.md", &pats));
+        assert!(!is_sync_ignored("keep.md", &pats));
+        // Blank lines, comments and junk patterns are skipped, never panic.
+        let junk = vec![String::new(), "  # comment".into(), "[".into(), "!keep.md".into()];
+        assert!(!is_sync_ignored("keep.md", &junk));
+        assert!(!is_sync_ignored("", &pats));
+    }
+
+    #[test]
+    fn ignore_patterns_filter_the_local_scan_and_the_remote_listing() {
+        let root = std::env::temp_dir().join(format!("runenote-sync-ignore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("drafts/2026")).unwrap();
+        fs::create_dir_all(root.join("archive")).unwrap();
+        fs::write(root.join("keep.md"), "keep\n").unwrap();
+        fs::write(root.join("drafts/2026/a.md"), "draft\n").unwrap();
+        fs::write(root.join("archive/old.md"), "old\n").unwrap();
+        let ignore = vec!["drafts/**".to_string(), "archive/".to_string()];
+        let rels: Vec<String> = local_files_with(&root, &ignore).into_iter().map(|(n, _, _)| n.rel).collect();
+        assert_eq!(rels, vec!["keep.md".to_string()]);
+
+        let xml = r#"<ListBucketResult><IsTruncated>false</IsTruncated>
+        <Contents><Key>runenote/drafts/2026/a.md</Key><LastModified>2026-12-18T00:00:00.000Z</LastModified></Contents>
+        <Contents><Key>runenote/archive/old.md</Key><LastModified>2026-12-18T00:00:00.000Z</LastModified></Contents>
+        <Contents><Key>runenote/keep.md</Key><LastModified>2026-12-18T00:00:00.000Z</LastModified></Contents>
+        </ListBucketResult>"#;
+        let page = parse_list_xml_with(xml, "runenote/", &ignore).unwrap();
+        assert_eq!(page.objects.len(), 1, "ignored objects never reach the remote map");
+        assert_eq!(page.objects[0].rel, "keep.md");
+        assert_eq!(parse_list_xml(xml, "runenote/").unwrap().objects.len(), 3, "empty ignore keeps all");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_ignore_patterns_splits_lines_commas_and_dedupes() {
+        assert_eq!(
+            parse_ignore_patterns("*.tmp, .trash/\ndrafts/**\n\n*.tmp; !keep.md"),
+            vec!["*.tmp", ".trash/", "drafts/**", "!keep.md"]
+        );
+        assert!(parse_ignore_patterns(" , ;\n").is_empty());
+    }
+
+    #[test]
+    fn parse_interval_minutes_clamps_to_one_day() {
+        assert_eq!(parse_interval_minutes("30"), 30);
+        assert_eq!(parse_interval_minutes(" 0 "), 0);
+        assert_eq!(parse_interval_minutes("9999"), 1440);
+        assert_eq!(parse_interval_minutes("abc"), 0);
+        assert_eq!(parse_interval_minutes("-5"), 0);
+    }
+
+    #[test]
+    fn auto_sync_due_respects_interval_running_and_clock_skew() {
+        assert!(!auto_sync_due(10_000, None, 0, false), "0 disables");
+        assert!(!auto_sync_due(10_000, Some(9_999), 5, true), "never overlaps a run");
+        assert!(auto_sync_due(10_000, None, 5, false));
+        assert!(auto_sync_due(10_000, Some(10_000 - 300), 5, false), "exactly one interval");
+        assert!(!auto_sync_due(10_000, Some(10_000 - 299), 5, false));
+        assert!(!auto_sync_due(100, Some(200), 5, false), "clock skew waits instead of firing");
+    }
+
+    #[test]
+    fn speed_formatting_handles_zero_units_and_divide_by_zero() {
+        assert_eq!(format_secs(0), "0.0s");
+        assert_eq!(format_secs(3200), "3.2s");
+        assert_eq!(format_secs(12_000), "12s");
+        assert_eq!(format_secs(65_000), "1m5s");
+        assert_eq!(format_bytes(512), "512B");
+        assert_eq!(format_bytes(120 * 1024), "120KB");
+        assert_eq!(format_bytes(1536 * 1024), "1.5MB");
+        assert_eq!(format_speed(0, 1000), "0.0s · 0B/s", "zero duration must not divide by zero");
+        assert_eq!(format_speed(3200, 384_000), "3.2s · 117KB/s");
+        assert_eq!(format_speed(1000, 0), "1.0s · 0B/s");
+    }
+
+    #[test]
+    fn summary_appends_speed_only_when_the_run_was_timed() {
+        let untimed = SyncReport { uploaded: 3, downloaded: 1, skipped: 5, conflicts: 0, ..Default::default() };
+        assert_eq!(untimed.summary(), "同步: ↑3 ↓1 ~5 ⚠0", "old format preserved");
+        let timed = SyncReport {
+            uploaded: 2,
+            downloaded: 1,
+            duration_ms: 3200,
+            uploaded_bytes: 200_000,
+            downloaded_bytes: 184_000,
+            ..Default::default()
+        };
+        assert_eq!(timed.summary(), "同步: ↑2 ↓1 ~0 ⚠0 · 3.2s · 117KB/s");
+    }
+
+    #[test]
+    fn connection_info_summary_covers_empty_truncated_and_first_key() {
+        assert_eq!(ConnectionInfo::default().summary(), "空桶（0 个对象）");
+        let full = ConnectionInfo { objects: 3, first_key: Some("runenote/a.md".into()), truncated: false };
+        assert_eq!(full.summary(), "3 个对象，首 key: runenote/a.md");
+        let more = ConnectionInfo { objects: 1000, first_key: Some("x.md".into()), truncated: true };
+        assert!(more.summary().contains("可能还有更多"), "{}", more.summary());
+        assert!(describe_list_error("ListObjectsV2 失败: status code 403".into()).contains("ListBucket"));
+        assert_eq!(describe_list_error("timeout".into()), "timeout");
     }
 }
