@@ -48,12 +48,21 @@ This file is for any coding agent taking over the repo.
 - `src/mcp.rs` — `mcp.json` IO (unknown fields preserved) + stdio JSON-RPC connection test.
 - `src/skills.rs` — `skills/*.md` and `skills/<slug>/SKILL.md` scanning/saving.
 - `src/sync.rs` — self-implemented S3 SigV4 two-way sync, conflict copies, manifest.
+- `src/hub.rs` — `runenote serve` sync hub: headless HTTP + SSE, `/health` open, rest Bearer-token
+  guarded, `.runenote/state.json` + `history/<seq>/` snapshots; protocol in `docs/serve-hub.md`.
+- `src/log.rs` — `app_dir/runenote.log` (1 MB rolling), redacts `api_key`/tokens, panic hook +
+  one startup line per launch.
+- `src/instance.rs` — single-instance file lock on `app_dir`; a second launch exits and reports
+  the owning pid.
 - `src/plugins.rs` — plugin host (manifest v1, `plugins list|validate|test|enable|disable|run`, `publish`, subprocess JSON stdio, output cap/timeout, `plugin-data` config).
 - `src/templates.rs` — AI-first frontmatter `kind`, 9 built-in templates, template discovery/rendering, `runenote template list|show|new`.
 - `src/update.rs` — portable self-update: manifest, sha256 download, `bin/current|previous|ignored` pointers.
 - `src/main.rs` — CLI (`--version`, `--help`, `--vault`, `serve`, `init`, `template`, `plugins`, `publish`), window setup.
 - `src/init.rs` — idempotent `runenote init` (vault/templates/default config); app icon is `assets/icon.png` (Kubai `book-sparkle`, MIT) set via `rune::set_app_icon`.
-- Plugin framework plan/recipes/reference plugins: `docs/PLUGIN-FRAMEWORK-PLAN-2026-12-19.md`, `docs/recipes/`, `examples/plugins/`, fixtures in `fixtures/plugins/`.
+- Reference docs: `docs/serve-hub.md` (serve protocol, data format, extension points),
+  `docs/PLUGIN-FRAMEWORK-PLAN-2026-12-19.md` (plugin v1 protocol & roadmap), `docs/recipes/`
+  (recipes: competitor analysis, change ledger, incident review); reference plugins in
+  `examples/plugins/`, fixtures in `fixtures/plugins/`.
 
 ## Good next steps (pick something small and verifiable)
 

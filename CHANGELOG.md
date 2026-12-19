@@ -43,6 +43,11 @@
 - **关于页**：新增「打开应用数据目录」「打开 Vault 目录」按钮。
 - **Syncthing**：扫描自动忽略 `*.sync-conflict-*` 冲突文件（`.stfolder`/`.stversions`/`.trash` 等点目录原本已忽略）。
 
+### #44 / #45 快速切换与搜索历史
+
+- **⌘O 空查询列最近笔记**：`AppState` 新增最近打开笔记列表（最多 5 条，最新在前，只保留 vault 中仍存在的 rel，在 `open_note` 与 tab 切换后更新）；快速切换空查询时优先展示最近 5 篇，非空查询保持全库模糊搜索；渲染与键盘导航共用 `quick_open_matches`，避免选中索引错位。
+- **搜索历史**：`SearchState` 新增最近 5 条搜索查询历史（session 级，提交时记录，trim 去重、最新在前、空串忽略）；搜索框为空时在下方展示可点击的最近搜索 chips，点击填入并立即执行搜索，无历史时不显示。
+
 ### 参考插件与文档
 
 - **`edgeever-publish`**（publish）：通过 EdgeEver MCP 写入 notebook；dry-run 不联网不需要 token；按标题幂等（已存在则跳过）；token 只从 `EDGEEVER_TOKEN` 或 `~/.config/alma/secrets/edgeever.env` 读取，不打印。

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -515,11 +515,25 @@ pub fn load_manifest(path: &Path) -> SyncManifest {
         .unwrap_or_default()
 }
 
+/// Backup kept next to the manifest before an overwrite: `sync-state.json.bak`.
+pub fn manifest_backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".bak");
+    path.with_file_name(name)
+}
+
+/// Persist the manifest atomically: the previous file is kept as `.bak`, then the new JSON
+/// goes to a sibling temp file that is renamed over `path`. A failed write leaves the old
+/// state untouched and removes the temp file.
 pub fn save_manifest(path: &Path, m: &SyncManifest) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::write(path, serde_json::to_string_pretty(m).unwrap_or_default()).map_err(|e| e.to_string())
+    let text = serde_json::to_string_pretty(m).map_err(|e| e.to_string())?;
+    if path.exists() {
+        fs::copy(path, manifest_backup_path(path)).map_err(|e| format!("备份同步状态失败: {e}"))?;
+    }
+    crate::state::write_private_file(path, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -658,6 +672,28 @@ impl SyncReport {
     pub fn progress_label(&self) -> String {
         format!("{}/{}", self.processed, self.total)
     }
+}
+
+/// Error text carried by a sync summary (`同步失败: …`), or `None` when the last run was clean.
+/// Both the hard-error path and a run with per-file errors store their message there.
+pub fn summary_error(summary: &str) -> Option<&str> {
+    let rest = summary.strip_prefix("同步失败")?;
+    let rest = rest.trim_start_matches([':', '：']).trim();
+    if rest.is_empty() { None } else { Some(rest) }
+}
+
+/// One-line, length-capped rendering of an error for the settings banner: newlines and
+/// whitespace runs collapse to single spaces, and text longer than `limit` chars ends with `…`.
+pub fn truncate_error(err: &str, limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    let flat = err.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= limit {
+        return flat;
+    }
+    let end = flat.char_indices().nth(limit - 1).map(|(i, _)| i).unwrap_or(flat.len());
+    format!("{}…", &flat[..end])
 }
 
 pub fn now_secs() -> i64 {
@@ -1193,6 +1229,71 @@ mod tests {
         save_manifest(&path, &m).unwrap();
         assert_eq!(load_manifest(&path), m);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_save_is_atomic_keeps_a_backup_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("runenote-sync-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("sync-state.json");
+        let mut old = SyncManifest::default();
+        old.files.insert("a.md".into(), SyncFile { sha256: "old".into(), last_synced_mtime: 1 });
+        save_manifest(&path, &old).unwrap();
+        assert!(!manifest_backup_path(&path).exists(), "first save has nothing to back up");
+
+        let mut new = old.clone();
+        new.last_sync = 42;
+        new.files.insert("b.md".into(), SyncFile { sha256: "new".into(), last_synced_mtime: 2 });
+        save_manifest(&path, &new).unwrap();
+        assert_eq!(load_manifest(&path), new);
+        assert_eq!(load_manifest(&manifest_backup_path(&path)), old, "previous state kept in .bak");
+        assert_eq!(manifest_backup_path(&path), dir.join("sync-state.json.bak"));
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_save_failure_keeps_the_old_state() {
+        let dir = std::env::temp_dir().join(format!("runenote-sync-atomic-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("sync-state.json");
+        let mut old = SyncManifest::default();
+        old.files.insert("a.md".into(), SyncFile { sha256: "old".into(), last_synced_mtime: 1 });
+        save_manifest(&path, &old).unwrap();
+        // A directory where the backup file should go makes the backup copy fail.
+        fs::create_dir(manifest_backup_path(&path)).unwrap();
+        let mut new = old.clone();
+        new.last_sync = 99;
+        assert!(save_manifest(&path, &new).is_err());
+        assert_eq!(load_manifest(&path), old, "failed save must not touch the old manifest");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summary_error_reads_only_failed_runs() {
+        assert_eq!(summary_error("同步失败: GET 失败: 403"), Some("GET 失败: 403"));
+        assert_eq!(summary_error("同步失败：网络错误（↑0 ↓0 ~0 ⚠0）"), Some("网络错误（↑0 ↓0 ~0 ⚠0）"));
+        assert_eq!(summary_error("同步失败"), None);
+        assert_eq!(summary_error("同步失败: "), None);
+        assert_eq!(summary_error("同步: ↑1 ↓0 ~0 ⚠0"), None);
+        assert_eq!(summary_error(""), None);
+    }
+
+    #[test]
+    fn truncate_error_collapses_whitespace_and_caps_length() {
+        assert_eq!(truncate_error("a\n b   c", 80), "a b c");
+        let long = "x".repeat(50);
+        let cut = truncate_error(&long, 10);
+        assert_eq!(cut.chars().count(), 10);
+        assert!(cut.ends_with('…'), "{cut}");
+        assert_eq!(truncate_error(&long, 50), long);
+        assert_eq!(truncate_error("abc", 0), "");
     }
 
     #[test]

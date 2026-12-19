@@ -522,4 +522,82 @@ mod tests {
         assert!(rt.find("vault-scanning").is_some(), "placeholder while the scan is pending");
         let _ = fs::remove_dir_all(&root);
     }
+
+    // #44: ⌘O 空查询列最近笔记（最新在前），无最近时回退全部笔记；回车选中索引与共享列表对齐。
+    #[test]
+    fn quick_open_empty_query_lists_recent_notes_and_enter_opens() {
+        let (root, mut rt) = runtime("quick-open-recent");
+        let vault_dir = rt.state.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("旧笔记.md"), "# 旧笔记\n").unwrap();
+        fs::write(vault_dir.join("最近笔记.md"), "# 最近笔记\n").unwrap();
+        rt.update(|s, _| {
+            s.refresh_vault();
+            s.open_note("旧笔记.md");
+            s.open_note("最近笔记.md");
+        });
+        rt.frame(0.0);
+        let matches = rt.state.quick_open_matches();
+        let recents: Vec<&str> = matches.iter().map(|n| n.rel.as_str()).collect();
+        assert_eq!(recents, vec!["最近笔记.md", "旧笔记.md", "a.md"], "启动时已打开的 a.md 也在最近列表内");
+
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('o'),
+            mods: rune::Mods::CMD,
+        });
+        rt.frame(0.0);
+        assert!(rt.state.quick_open);
+        assert!(rt.find("quick-input").is_some());
+        assert!(rt.find("quick-note-最近笔记.md").is_some(), "最近笔记排在列表第一");
+
+        // ↓ 选第二条，回车打开：索引必须与 quick_open_matches 共享列表对齐，不能锯齿。
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Down,
+            mods: rune::Mods::NONE,
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.quick_index, 1);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::NONE,
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.quick_open);
+        assert_eq!(rt.state.active_tab().unwrap().note_path, "旧笔记.md");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #45: 无历史不显示 chips；有历史且查询为空时展示，点击 chip 填入查询并触发搜索。
+    #[test]
+    fn search_recent_chips_render_and_fill_query() {
+        let (root, mut rt) = runtime("search-chips");
+        rt.frame(0.0);
+        assert!(
+            rt.find("search-recent-chips").is_none(),
+            "无历史时不显示最近搜索 chips"
+        );
+
+        rt.update(|s, _| {
+            s.search.mode = SearchMode::Body;
+            s.search.record_recent_search("紫水晶");
+            s.search.record_recent_search("石英");
+        });
+        rt.frame(0.0);
+        assert!(rt.find("search-recent-chips").is_some());
+        assert!(rt.find("search-chip-紫水晶").is_some());
+        assert!(rt.find("search-chip-石英").is_some());
+
+        // 点击 chip：查询框被填入，并立即触发正文搜索（紫水晶命中 a.md）。
+        rt.click("search-chip-紫水晶");
+        rt.frame(0.0);
+        assert_eq!(rt.state.search.query.text, "紫水晶");
+        assert!(
+            !rt.state.search.body_hits.is_empty(),
+            "chip 点击应触发搜索并产生命中"
+        );
+        assert!(
+            rt.find("search-recent-chips").is_none(),
+            "查询非空时 chips 收起"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }

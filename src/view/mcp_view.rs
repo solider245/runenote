@@ -3,7 +3,7 @@
 use rune::{El, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Switch, TextArea, TextInput};
 
-use crate::mcp::{McpStatus, TOOL_CHIP_LIMIT};
+use crate::mcp::{command_preview, McpStatus, TOOL_CHIP_LIMIT};
 use crate::state::{AppState, View};
 
 pub fn build(s: &AppState, k: &Kit) -> El {
@@ -134,15 +134,19 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                         .key(format!("mcp-enabled-{name}")),
                 ),
         );
-        let mut cmd = server.command.clone();
-        if !server.args.is_empty() {
-            cmd.push(' ');
-            cmd.push_str(&server.args.join(" "));
-        }
+        // Subtitle: command + args, capped so same-named servers stay distinguishable.
+        let preview = command_preview(&server.command, &server.args, 80);
+        let mut cmd = if preview.is_empty() { "（未配置命令）".to_string() } else { preview };
         if let Some(cwd) = &server.cwd {
             cmd.push_str(&format!("  ·  cwd: {cwd}"));
         }
-        card = card.child(text(cmd).font(k.ty.mono).color(c.text_muted).truncate());
+        card = card.child(
+            text(cmd)
+                .font(k.ty.mono)
+                .color(c.text_muted)
+                .truncate()
+                .key(format!("mcp-command-{name}")),
+        );
         if let Some(ms) = server.last_ms {
             card = card.child(
                 text(format!("上次测试 {ms} ms"))

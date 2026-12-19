@@ -1,13 +1,14 @@
 //! `runenote serve` — a minimal sync hub (VPS-friendly single-token HTTP + SSE server) and the
 //! matching client side that syncs a local vault against it.
 //!
-//! Server (`runenote serve --bind 127.0.0.1:8787 --data <dir> --token <token>`):
-//!   * `GET /health`               — open, returns `{ok, seq, version}`
+//! Server (`runenote serve --bind 127.0.0.1:8787 --data <dir> --token <token>`,
+//! or `--token-file <path>` to keep the token out of `ps`):
+//!   * `GET /health`               — open, returns `{ok, seq, notes, service, version}`
 //!   * `GET /api/notes?since=<seq>` — `{seq, changes:[{seq, path, deleted, mtime, content?}]}`
 //!   * `GET /api/note?path=<rel>`  — raw Markdown body (`text/markdown`)
-//!   * `PUT /api/note?path=<rel>`  — raw body → atomic write, `seq+1`, history snapshot
+//!   * `PUT /api/note?path=<rel>`  — raw body (max 8 MiB) → atomic write, `seq+1`, history snapshot
 //!   * `DELETE /api/note?path=`    — tombstone, `seq+1` (idempotent when already gone)
-//!   * `GET /events?since=<seq>`   — SSE (`text/event-stream`), one `change` event per change
+//!   * `GET /events?since=<seq>`   — SSE (`text/event-stream`, `retry: 3000`), one `change` event per change
 //! Everything under `/api/*` and `/events` requires `Authorization: Bearer <token>`.
 //!
 //! Storage layout under the data directory: plain `.md` files at `<data>/<rel>`,
@@ -16,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::state::SyncConfig;
 use crate::sync::{self, SyncFile, SyncManifest, SyncReport};
@@ -218,8 +220,12 @@ impl HubServer {
         &self.token
     }
 
-    pub fn seq(&self) -> u64 {
-        self.store.lock().map(|s| s.seq).unwrap_or(0)
+    /// `(seq, live notes)` read under one lock so `/health` cannot report a torn pair.
+    pub fn stats(&self) -> (u64, usize) {
+        match self.store.lock() {
+            Ok(s) => (s.seq, s.files.values().filter(|f| !f.deleted).count()),
+            Err(_) => (0, 0),
+        }
     }
 
     pub fn shutdown(&self) {
@@ -417,9 +423,24 @@ impl Request {
             .or_else(|| raw.strip_prefix("bearer "))
             .unwrap_or("")
             .trim();
-        // Length-checked byte compare; not a side-channel-hardened comparison.
-        given.len() == token.len() && given.as_bytes() == token.as_bytes()
+        token_matches(token, given)
     }
+}
+
+/// Constant-time bearer-token check. Both sides are hashed to a fixed 32-byte SHA-256 digest
+/// first, so the comparison never short-circuits on the first differing byte and does not
+/// expose the token length; an empty expected or presented token is always rejected.
+fn token_matches(expected: &str, given: &str) -> bool {
+    if expected.is_empty() || given.is_empty() {
+        return false;
+    }
+    let want = Sha256::digest(expected.as_bytes());
+    let got = Sha256::digest(given.as_bytes());
+    let mut diff = 0u8;
+    for (a, b) in want.iter().zip(got.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 enum Parsed {
@@ -428,7 +449,7 @@ enum Parsed {
     Bad,
 }
 
-fn read_request(reader: &mut BufReader<TcpStream>) -> Parsed {
+fn read_request<R: BufRead>(reader: &mut R) -> Parsed {
     let mut line = String::new();
     match reader.read_line(&mut line) {
         Ok(0) | Err(_) => return Parsed::Bad,
@@ -456,22 +477,82 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Parsed {
             break;
         }
     }
-    let len = headers
-        .iter()
-        .find(|(k, _)| k == "content-length")
-        .and_then(|(_, v)| v.parse::<usize>().ok())
-        .unwrap_or(0);
-    let mut body = Vec::new();
-    if len > MAX_BODY {
-        return Parsed::TooBig;
+    let body = match read_body(reader, &headers) {
+        Ok(body) => body,
+        Err(BodyError::TooBig) => return Parsed::TooBig,
+        Err(BodyError::Bad) => return Parsed::Bad,
+    };
+    Parsed::Ok(Request { method, target, headers, body })
+}
+
+#[derive(Debug)]
+enum BodyError {
+    TooBig,
+    Bad,
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+/// Read a request body while never buffering more than [`MAX_BODY`] bytes. Covers both
+/// `Content-Length` (rejected up front when the declared size is too large) and chunked
+/// streaming (`Transfer-Encoding: chunked`, decoded chunk by chunk with the same cap).
+fn read_body<R: BufRead>(reader: &mut R, headers: &[(String, String)]) -> Result<Vec<u8>, BodyError> {
+    let chunked = header_value(headers, "transfer-encoding")
+        .map(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked")))
+        .unwrap_or(false);
+    if chunked {
+        return read_chunked_body(reader, MAX_BODY);
     }
-    if len > 0 {
-        body.resize(len, 0);
-        if reader.read_exact(&mut body).is_err() {
-            return Parsed::Bad;
+    let len = match header_value(headers, "content-length") {
+        Some(v) => v.parse::<usize>().map_err(|_| BodyError::Bad)?,
+        None => 0,
+    };
+    if len > MAX_BODY {
+        return Err(BodyError::TooBig);
+    }
+    let mut body = vec![0u8; len];
+    if len > 0 && reader.read_exact(&mut body).is_err() {
+        return Err(BodyError::Bad);
+    }
+    Ok(body)
+}
+
+/// Decode an HTTP/1.1 chunked body, refusing as soon as `max` bytes would be exceeded.
+fn read_chunked_body<R: BufRead>(reader: &mut R, max: usize) -> Result<Vec<u8>, BodyError> {
+    let mut body = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).map_err(|_| BodyError::Bad)? == 0 {
+            return Err(BodyError::Bad);
+        }
+        let size_text = line.trim().split(';').next().unwrap_or("");
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| BodyError::Bad)?;
+        if size == 0 {
+            // Consume optional trailers up to the terminating empty line.
+            loop {
+                let mut trailer = String::new();
+                if reader.read_line(&mut trailer).map_err(|_| BodyError::Bad)? == 0 {
+                    return Err(BodyError::Bad);
+                }
+                if trailer.trim().is_empty() {
+                    return Ok(body);
+                }
+            }
+        }
+        if body.len().saturating_add(size) > max {
+            return Err(BodyError::TooBig);
+        }
+        let start = body.len();
+        body.resize(start + size, 0);
+        reader.read_exact(&mut body[start..]).map_err(|_| BodyError::Bad)?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).map_err(|_| BodyError::Bad)?;
+        if crlf != *b"\r\n" {
+            return Err(BodyError::Bad);
         }
     }
-    Parsed::Ok(Request { method, target, headers, body })
 }
 
 fn split_target(target: &str) -> (String, Vec<(String, String)>) {
@@ -553,9 +634,11 @@ fn handle_conn(stream: TcpStream, srv: Arc<HubServer>) {
     let (path, query) = split_target(&req.target);
 
     if path == "/health" && req.method == "GET" {
+        let (seq, notes) = srv.stats();
         let body = json!({
             "ok": true,
-            "seq": srv.seq(),
+            "seq": seq,
+            "notes": notes,
             "service": "runenote-hub",
             "version": crate::state::APP_VERSION,
         });
@@ -596,6 +679,10 @@ fn handle_conn(stream: TcpStream, srv: Arc<HubServer>) {
                 let _ = respond_json(&mut out, 400, "Bad Request", &json!({"error": "bad path"}));
                 return;
             };
+            if req.body.len() > MAX_BODY {
+                let _ = respond_json(&mut out, 413, "Payload Too Large", &json!({"error": "body too large"}));
+                return;
+            }
             if std::str::from_utf8(&req.body).is_err() {
                 let _ = respond_json(&mut out, 400, "Bad Request", &json!({"error": "body must be UTF-8"}));
                 return;
@@ -644,7 +731,11 @@ fn handle_conn(stream: TcpStream, srv: Arc<HubServer>) {
 fn handle_sse(mut out: TcpStream, srv: Arc<HubServer>, since: u64) {
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\
 Connection: close\r\nX-Accel-Buffering: no\r\n\r\n";
-    if out.write_all(head.as_bytes()).is_err() || out.flush().is_err() {
+    // `retry:` is an SSE field (blank line terminated): tell clients to reconnect after 3s.
+    if out.write_all(head.as_bytes()).is_err()
+        || out.write_all(b"retry: 3000\n\n").is_err()
+        || out.flush().is_err()
+    {
         return;
     }
     let mut cursor = since;
@@ -687,18 +778,88 @@ Connection: close\r\nX-Accel-Buffering: no\r\n\r\n";
 pub fn serve_help() -> String {
     format!(
         "RuneNote serve — sync hub (HTTP + SSE)\n\n\
-USAGE:\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n\n\
-OPTIONS:\n  --bind <addr>    listen address (default {DEFAULT_BIND})\n  \
---data <dir>     data directory: notes + .runenote/state.json + history\n  \
---token <token>  bearer token required by /api/* and /events (or env {TOKEN_ENV})\n  \
--h, --help       print this help and exit\n\n\
-API:\n  GET    /health              (open)  -> {{ok, seq, version}}\n  \
+USAGE:\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token> | --token-file <path>]\n\n\
+OPTIONS:\n  --bind <addr>      listen address (default {DEFAULT_BIND})\n  \
+--data <dir>       data directory: notes + .runenote/state.json + history\n  \
+--token <token>    bearer token required by /api/* and /events\n  \
+--token-file <p>   read the bearer token from a file (trimmed; keeps it out of ps/logs)\n  \
+-h, --help         print this help and exit\n\n\
+TOKEN:\n  --token / --token-file (mutually exclusive) override the {TOKEN_ENV} env var.\n\n\
+API:\n  GET    /health              (open)  -> {{ok, seq, notes, service, version}}\n  \
 GET    /api/notes?since=<n>          -> {{seq, changes:[{{seq,path,deleted,mtime,content?}}]}}\n  \
 GET    /api/note?path=<rel>          -> raw markdown body\n  \
-PUT    /api/note?path=<rel>          -> write body, seq+1 -> {{seq}}\n  \
+PUT    /api/note?path=<rel>          -> write body (max 8 MiB), seq+1 -> {{seq}}\n  \
 DELETE /api/note?path=<rel>          -> tombstone, seq+1 -> {{seq}}\n  \
-GET    /events?since=<n>             -> text/event-stream of changes\n"
+GET    /events?since=<n>             -> text/event-stream of changes (retry: 3000)\n"
     )
+}
+
+/// Parsed `serve` flags, before token/env resolution.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ServeArgs {
+    bind: String,
+    data: Option<String>,
+    token: Option<String>,
+    token_file: Option<String>,
+}
+
+/// Parse `serve` flags. Unknown flags are reported without echoing their value, so an
+/// accidentally misplaced token never reaches stderr.
+fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
+    let mut parsed = ServeArgs { bind: DEFAULT_BIND.to_string(), ..Default::default() };
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if !matches!(flag, "--bind" | "--data" | "--token" | "--token-file") {
+            return Err(if flag.starts_with('-') {
+                format!("未知参数: {flag}")
+            } else {
+                "未知参数（已省略值）".to_string()
+            });
+        }
+        let Some(value) = args.get(i + 1).cloned() else {
+            return Err(format!("{flag} 需要一个值"));
+        };
+        match flag {
+            "--bind" => parsed.bind = value,
+            "--data" => parsed.data = Some(value),
+            "--token" => parsed.token = Some(value),
+            _ => parsed.token_file = Some(value),
+        }
+        i += 2;
+    }
+    Ok(parsed)
+}
+
+/// Read the bearer token from `path`, trimming surrounding whitespace. Errors mention only
+/// the path, never the file content.
+fn read_token_file(path: &Path) -> Result<String, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("无法读取 --token-file {}: {e}", path.display()))?;
+    let token = text.trim();
+    if token.is_empty() {
+        return Err(format!("--token-file {} 内容为空", path.display()));
+    }
+    Ok(token.to_string())
+}
+
+/// Resolve the bearer token. Precedence: `--token` / `--token-file` (mutually exclusive)
+/// override `RUNENOTE_HUB_TOKEN`. Empty values count as unset.
+fn resolve_serve_token(
+    token: Option<String>,
+    token_file: Option<String>,
+    env_token: Option<String>,
+) -> Result<Option<String>, String> {
+    let token = token.filter(|t| !t.trim().is_empty());
+    let token_file = token_file.filter(|p| !p.trim().is_empty());
+    if token.is_some() && token_file.is_some() {
+        return Err("--token 与 --token-file 只能二选一".into());
+    }
+    let chosen = match (token, token_file) {
+        (Some(t), _) => Some(t),
+        (_, Some(path)) => Some(read_token_file(Path::new(&path))?),
+        _ => env_token,
+    };
+    Ok(chosen.filter(|t| !t.trim().is_empty()))
 }
 
 /// Parse `serve` arguments, run the server and never return (except on error/--help).
@@ -708,42 +869,31 @@ pub fn cli_serve(args: &[String]) -> i32 {
         print!("{}", serve_help());
         return 0;
     }
-    let mut bind = DEFAULT_BIND.to_string();
-    let mut data: Option<String> = None;
-    let mut token: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        let flag = match arg {
-            "--bind" | "--data" | "--token" => arg,
-            other => {
-                eprintln!("未知参数: {other}\n\n{}", serve_help());
-                return 2;
-            }
-        };
-        let Some(value) = args.get(i + 1).cloned() else {
-            eprintln!("错误: {flag} 需要一个值");
+    let parsed = match parse_serve_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("错误: {e}\n\n{}", serve_help());
             return 2;
-        };
-        match flag {
-            "--bind" => bind = value,
-            "--data" => data = Some(value),
-            _ => token = Some(value),
         }
-        i += 2;
-    }
-    let token = token
-        .filter(|t| !t.trim().is_empty())
-        .or_else(|| std::env::var(TOKEN_ENV).ok().filter(|t| !t.trim().is_empty()));
+    };
+    let token = match resolve_serve_token(parsed.token, parsed.token_file, std::env::var(TOKEN_ENV).ok()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("错误: {e}");
+            return 2;
+        }
+    };
     let Some(token) = token else {
-        eprintln!("错误: 需要 --token <token> 或环境变量 {TOKEN_ENV}");
+        eprintln!("错误: 需要 --token <token>、--token-file <path> 或环境变量 {TOKEN_ENV}");
         return 2;
     };
-    let data = data
+    let data = parsed
+        .data
         .filter(|d| !d.trim().is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var(DATA_ENV).ok().filter(|d| !d.trim().is_empty()).map(PathBuf::from))
         .unwrap_or_else(|| crate::state::app_dir().join("hub"));
+    let bind = parsed.bind;
     let handle = match ServerHandle::start(&bind, &data, &token) {
         Ok(h) => h,
         Err(e) => {
@@ -1043,6 +1193,7 @@ pub fn sync_hub_vault(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -1104,6 +1255,16 @@ mod tests {
         }
     }
 
+    /// Send a raw HTTP/1.1 request and return the whole response (server closes the socket).
+    fn raw_http(addr: &str, request: &[u8]) -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.write_all(request).unwrap();
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).unwrap();
+        String::from_utf8_lossy(&out).to_string()
+    }
+
     fn raw_put(url: &str, token: &str, body: &str) -> Result<String, String> {
         let agent = ureq::AgentBuilder::new().timeout_read(Duration::from_secs(5)).build();
         match agent
@@ -1160,13 +1321,24 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["ok"], true);
         assert_eq!(v["seq"], 0);
-        assert!(v["version"].is_string());
+        assert_eq!(v["notes"], 0);
+        assert_eq!(v["service"], "runenote-hub");
+        assert_eq!(v["version"], crate::state::APP_VERSION);
 
         let seq = hub.client().put_note("a.md", "A\n").unwrap();
         assert_eq!(seq, 1);
+        hub.client().put_note("b.md", "B\n").unwrap();
         let body = raw_get(&format!("{}/health", hub.url()), None).unwrap();
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["seq"], 1);
+        assert_eq!(v["seq"], 2);
+        assert_eq!(v["notes"], 2, "two live notes");
+
+        // A tombstone bumps seq but not the live-note count.
+        hub.client().delete_note("a.md").unwrap();
+        let body = raw_get(&format!("{}/health", hub.url()), None).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["seq"], 3);
+        assert_eq!(v["notes"], 1);
     }
 
     #[test]
@@ -1186,6 +1358,83 @@ mod tests {
         );
         // /health stays open.
         assert!(raw_get(&format!("{base}/health"), None).is_ok());
+    }
+
+    #[test]
+    fn token_comparison_accepts_only_the_exact_token() {
+        assert!(token_matches(TOKEN, TOKEN));
+        assert!(!token_matches(TOKEN, "hub-test-toke"), "prefix must not match");
+        assert!(!token_matches(TOKEN, "hub-test-tokenX"), "different length must not match");
+        assert!(!token_matches(TOKEN, ""));
+        assert!(!token_matches("", TOKEN));
+        assert!(!token_matches("", ""));
+    }
+
+    #[test]
+    fn failed_auth_does_not_echo_the_presented_token() {
+        let hub = Hub::start("auth-leak");
+        let secret = "super-secret-wrong-token";
+        let request = format!(
+            "GET /api/notes?since=0 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {secret}\r\n\r\n"
+        );
+        let resp = raw_http(&hub.handle.addr, request.as_bytes());
+        assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+        assert!(!resp.contains(secret), "401 response leaked the token: {resp}");
+    }
+
+    #[test]
+    fn body_reading_caps_content_length_and_chunked_streams() {
+        assert_eq!(MAX_BODY, 8 * 1024 * 1024, "documented PUT cap");
+
+        // Content-Length above the cap is rejected before any body is read.
+        let headers = vec![("content-length".to_string(), (MAX_BODY + 1).to_string())];
+        let mut empty = BufReader::new(&b""[..]);
+        assert!(matches!(read_body(&mut empty, &headers), Err(BodyError::TooBig)));
+
+        let chunked = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let headers = vec![("transfer-encoding".to_string(), "chunked".to_string())];
+        let mut reader = BufReader::new(chunked.as_bytes());
+        assert_eq!(read_body(&mut reader, &headers).unwrap(), b"hello world".to_vec());
+
+        // Streaming bodies are capped too: 11 bytes do not fit under a 10-byte limit.
+        let mut over = BufReader::new(chunked.as_bytes());
+        assert!(matches!(read_chunked_body(&mut over, 10), Err(BodyError::TooBig)));
+    }
+
+    #[test]
+    fn oversized_content_length_gets_413_and_leaves_state_untouched() {
+        let hub = Hub::start("too-big-cl");
+        let request = format!(
+            "PUT /api/note?path=a.md HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY + 1
+        );
+        let resp = raw_http(&hub.handle.addr, request.as_bytes());
+        assert!(resp.starts_with("HTTP/1.1 413"), "{resp}");
+        assert_eq!(hub.handle.server.stats().0, 0);
+        assert!(!hub.data.join("a.md").exists());
+        assert!(!state_path(&hub.data).exists(), "state must not be written");
+    }
+
+    #[test]
+    fn chunked_put_is_decoded_and_stored() {
+        let hub = Hub::start("chunked-put");
+        let request = format!(
+            "PUT /api/note?path=a.md HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        );
+        let resp = raw_http(&hub.handle.addr, request.as_bytes());
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert_eq!(hub.handle.server.stats().0, 1);
+        assert_eq!(fs::read_to_string(hub.data.join("a.md")).unwrap(), "hello world");
+    }
+
+    #[test]
+    fn put_note_rejects_an_oversized_body_without_touching_state() {
+        let hub = Hub::start("too-big-direct");
+        let big = vec![b'a'; MAX_BODY + 1];
+        assert!(hub.handle.server.put_note("big.md", &big).is_err());
+        assert_eq!(hub.handle.server.stats().0, 0);
+        assert!(!hub.data.join("big.md").exists());
+        assert!(!state_path(&hub.data).exists());
     }
 
     #[test]
@@ -1215,7 +1464,7 @@ mod tests {
         assert_eq!(d.changes[1].path, "a.md");
         assert_eq!(d.changes[1].seq, 3);
         assert_eq!(d.changes[1].content.as_deref(), Some("A-v2\n"));
-        assert_eq!(hub.handle.server.seq(), 3);
+        assert_eq!(hub.handle.server.stats().0, 3);
     }
 
     #[test]
@@ -1250,7 +1499,7 @@ mod tests {
         // Untouched filesystem outside the data dir.
         assert!(!hub.root.join("evil.md").exists());
         assert!(!hub.root.parent().unwrap().join("evil.md").exists());
-        assert_eq!(hub.handle.server.seq(), 0);
+        assert_eq!(hub.handle.server.stats().0, 0);
         // A valid nested path still works.
         assert_eq!(hub.client().put_note("sub/ok.md", "ok\n").unwrap(), 1);
     }
@@ -1353,6 +1602,7 @@ mod tests {
             }
         }
         assert!(found, "no change event received; saw:\n{seen}");
+        assert!(seen.contains("retry: 3000\n"), "missing SSE retry hint; saw:\n{seen}");
         assert!(seen.contains("event: change"), "missing event name; saw:\n{seen}");
         assert!(seen.contains("\"seq\":1"), "missing seq; saw:\n{seen}");
     }
@@ -1636,5 +1886,43 @@ mod tests {
         bad.hub_token = "wrong".into();
         let err = HubClient::from_config(&bad).test().unwrap_err();
         assert!(err.contains("401"), "{err}");
+    }
+
+    #[test]
+    fn serve_args_parse_and_resolve_token_sources() {
+        let args: Vec<String> =
+            ["--bind", "127.0.0.1:9000", "--data", "/tmp/x", "--token", "abc"].iter().map(|s| s.to_string()).collect();
+        let p = parse_serve_args(&args).unwrap();
+        assert_eq!(p.bind, "127.0.0.1:9000");
+        assert_eq!(p.data.as_deref(), Some("/tmp/x"));
+        assert_eq!(p.token.as_deref(), Some("abc"));
+        assert_eq!(p.token_file, None);
+        assert_eq!(parse_serve_args(&[]).unwrap().bind, DEFAULT_BIND);
+
+        // Explicit flags override the env var; empty values count as unset.
+        assert_eq!(resolve_serve_token(Some("flag".into()), None, Some("env".into())).unwrap().as_deref(), Some("flag"));
+        assert_eq!(resolve_serve_token(None, None, Some("env".into())).unwrap().as_deref(), Some("env"));
+        assert_eq!(resolve_serve_token(Some(" ".into()), None, Some("env".into())).unwrap().as_deref(), Some("env"));
+        assert_eq!(resolve_serve_token(None, None, Some(" ".into())).unwrap(), None);
+        assert!(resolve_serve_token(Some("a".into()), Some("f".into()), None).is_err(), "--token and --token-file are exclusive");
+
+        // Token file content is trimmed; errors mention the path only, never the content.
+        let dir = tmp_dir("token-file");
+        let path = dir.join("token");
+        fs::write(&path, "  file-token\n").unwrap();
+        let resolved = resolve_serve_token(None, Some(path.display().to_string()), Some("env".into())).unwrap();
+        assert_eq!(resolved.as_deref(), Some("file-token"));
+        fs::write(&path, "   \n").unwrap();
+        let err = resolve_serve_token(None, Some(path.display().to_string()), None).unwrap_err();
+        assert!(err.contains("内容为空"), "{err}");
+        assert!(!err.contains("file-token"), "{err}");
+        let err = resolve_serve_token(None, Some(dir.join("missing").display().to_string()), None).unwrap_err();
+        assert!(err.contains("无法读取"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Unknown arguments never echo their value (it could be a misplaced token).
+        let bad: Vec<String> = vec!["secret-looking-value".into()];
+        let err = parse_serve_args(&bad).unwrap_err();
+        assert!(!err.contains("secret-looking-value"), "{err}");
     }
 }

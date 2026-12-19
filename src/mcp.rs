@@ -97,6 +97,103 @@ pub fn run_test(name: &str, server: &McpServer) -> McpTestOutcome {
     McpTestOutcome { name: name.to_string(), result, elapsed_ms }
 }
 
+/// Persisted summary of a server's most recent connection test (`mcp-state.json`).
+///
+/// The server name is the map key. Only non-sensitive fields are kept: success, tool names,
+/// latency and a timestamp. Commands, args, env, headers and error/stderr text never reach
+/// this file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpTestSummary {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub tested_at: u64,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct McpStateFile {
+    #[serde(default)]
+    servers: BTreeMap<String, McpTestSummary>,
+}
+
+/// Seconds since the Unix epoch (0 when the clock is unavailable or before it).
+pub fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Summary for a finished test, derived from the status it produced.
+pub fn summary_from_status(status: &McpStatus, elapsed_ms: u64) -> McpTestSummary {
+    let (ok, tools) = match status {
+        McpStatus::Connected(tools) => (true, tools.clone()),
+        _ => (false, Vec::new()),
+    };
+    McpTestSummary { ok, tools, elapsed_ms, tested_at: now_epoch_secs() }
+}
+
+/// Fill cached test status into servers with the same name, keeping every configuration field
+/// (command, args, env, cwd, extra) untouched.
+pub fn apply_test_summaries(servers: &mut [McpServer], summaries: &BTreeMap<String, McpTestSummary>) {
+    for server in servers.iter_mut() {
+        let Some(summary) = summaries.get(&server.name) else { continue };
+        server.last_ms = Some(summary.elapsed_ms);
+        server.status = if summary.ok {
+            McpStatus::Connected(summary.tools.clone())
+        } else {
+            McpStatus::Error("上次测试失败".to_string())
+        };
+    }
+}
+
+/// Read `mcp-state.json`. A missing or corrupt file is treated as empty (never a startup error).
+pub fn load_mcp_state(path: &Path) -> BTreeMap<String, McpTestSummary> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<McpStateFile>(&text).ok())
+        .map(|file| file.servers)
+        .unwrap_or_default()
+}
+
+/// Atomically write `mcp-state.json` (0600) with exactly the given summaries.
+pub fn save_mcp_state(path: &Path, summaries: &BTreeMap<String, McpTestSummary>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let file = McpStateFile { servers: summaries.clone() };
+    let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
+    crate::state::write_private_file(path, text.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// `command arg1 arg2`, truncated to `limit` characters (ellipsis included) for card subtitles.
+pub fn command_preview(command: &str, args: &[String], limit: usize) -> String {
+    let mut line = command.trim().to_string();
+    for arg in args {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(arg);
+    }
+    truncate_chars(&line, limit)
+}
+
+fn truncate_chars(s: &str, limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= limit {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(limit - 1).collect();
+    out.push('…');
+    out
+}
+
 #[derive(Serialize, Deserialize)]
 struct McpEntry {
     #[serde(default)]
@@ -644,6 +741,74 @@ mod tests {
         assert!(parse_import_json("[]").is_err());
         assert!(parse_import_json("{\"nope\":1}").is_err());
         assert!(parse_import_json("not json").is_err());
+    }
+
+    #[test]
+    fn command_preview_joins_and_truncates() {
+        assert_eq!(command_preview("python3", &["a.py".into()], 80), "python3 a.py");
+        assert_eq!(command_preview("  node  ", &["server.js".into()], 80), "node server.js");
+        assert_eq!(command_preview("", &[], 80), "");
+        let long: Vec<String> = (0..20).map(|i| format!("--flag-{i}")).collect();
+        let out = command_preview("tool", &long, 80);
+        assert_eq!(out.chars().count(), 80);
+        assert!(out.ends_with('…'));
+        assert_eq!(command_preview("tool", &long, 0), "");
+    }
+
+    #[test]
+    fn apply_test_summaries_fills_status_and_keeps_config() {
+        let mut servers = vec![McpServer::new(
+            "a",
+            "cmd",
+            vec!["x.py".into()],
+            BTreeMap::from([("K".to_string(), "V".to_string())]),
+        )];
+        let ok = BTreeMap::from([(
+            "a".to_string(),
+            McpTestSummary { ok: true, tools: vec!["read_file".into()], elapsed_ms: 5, tested_at: 1 },
+        )]);
+        apply_test_summaries(&mut servers, &ok);
+        assert_eq!(servers[0].command, "cmd");
+        assert_eq!(servers[0].args, vec!["x.py"]);
+        assert_eq!(servers[0].env.get("K").map(String::as_str), Some("V"));
+        assert_eq!(servers[0].status, McpStatus::Connected(vec!["read_file".into()]));
+        assert_eq!(servers[0].last_ms, Some(5));
+
+        let failed = BTreeMap::from([(
+            "a".to_string(),
+            McpTestSummary { ok: false, tools: vec![], elapsed_ms: 8, tested_at: 2 },
+        )]);
+        apply_test_summaries(&mut servers, &failed);
+        assert!(matches!(servers[0].status, McpStatus::Error(_)));
+        assert_eq!(servers[0].last_ms, Some(8));
+    }
+
+    #[test]
+    fn mcp_state_roundtrip_corrupt_and_permissions() {
+        let dir = std::env::temp_dir().join(format!("runenote-mcp-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcp-state.json");
+        assert!(load_mcp_state(&path).is_empty(), "missing file is empty");
+
+        let summaries = BTreeMap::from([(
+            "mock".to_string(),
+            McpTestSummary { ok: true, tools: vec!["read_file".into()], elapsed_ms: 12, tested_at: 7 },
+        )]);
+        save_mcp_state(&path, &summaries).unwrap();
+        assert_eq!(load_mcp_state(&path), summaries);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        fs::write(&path, "{not json").unwrap();
+        assert!(load_mcp_state(&path).is_empty(), "corrupt cache is ignored");
+        fs::write(&path, r#"["wrong shape"]"#).unwrap();
+        assert!(load_mcp_state(&path).is_empty(), "wrong shape is ignored");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -314,6 +314,10 @@ pub fn config_path(dir: &Path) -> PathBuf {
 pub fn mcp_path(dir: &Path) -> PathBuf {
     dir.join("mcp.json")
 }
+/// Persisted last-test summary per MCP server (#31); separate from the user-owned `mcp.json`.
+pub fn mcp_state_path(dir: &Path) -> PathBuf {
+    dir.join("mcp-state.json")
+}
 pub fn skills_dir(dir: &Path) -> PathBuf {
     dir.join("skills")
 }
@@ -342,10 +346,42 @@ pub fn open_in_file_manager(target: &Path) -> Result<(), String> {
 }
 
 pub fn load_config(dir: &Path) -> Config {
+    // #89: a config left group/world-readable (older versions, manual edits, sync tools)
+    // is tightened once on load. Best effort so a read-only file never blocks startup.
+    tighten_private_permissions(&config_path(dir), dir);
+    tighten_private_permissions(&mcp_path(dir), dir);
     fs::read_to_string(config_path(dir))
         .ok()
         .and_then(|s| serde_json::from_str::<Config>(&s).ok())
         .unwrap_or_default()
+}
+
+/// If `path` is group/world readable, chmod it back to 0600 and note it once in the log.
+/// Missing, non-Unix or unchangeable files are silently ignored.
+fn tighten_private_permissions(path: &Path, log_dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = fs::metadata(path) else { return };
+        if !meta.is_file() {
+            return;
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 == 0 {
+            return;
+        }
+        if fs::set_permissions(path, fs::Permissions::from_mode(0o600)).is_err() {
+            return;
+        }
+        crate::log::log_line(
+            log_dir,
+            &format!("已收紧文件权限 {} {mode:03o} -> 600", path.display()),
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, log_dir);
+    }
 }
 
 /// Write a file readable/writable only by the current user (0600 on Unix). Used for
@@ -385,12 +421,14 @@ fn write_private_file_direct(path: &Path, data: &[u8]) -> std::io::Result<()> {
         opts.mode(0o600);
     }
     let mut f = opts.open(path)?;
-    f.write_all(data)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        // `OpenOptionsExt::mode` only applies when the file is created, so tighten an
+        // existing file *before* the payload is written into it (#82).
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
+    f.write_all(data)?;
     f.flush()?;
     Ok(())
 }
@@ -418,6 +456,61 @@ mod tests {
             assert_eq!(mode, 0o600);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_over_an_existing_world_readable_file_tightens_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("runenote-perm-rewrite-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secret.json");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_private_file_direct(&path, b"new payload").unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "an existing file must be tightened, not just new ones");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new payload");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loading_config_tightens_loose_permissions_and_logs_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("runenote-perm-load-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.theme = ThemePref::Dark;
+        fs::write(config_path(&dir), serde_json::to_string(&cfg).unwrap()).unwrap();
+        fs::set_permissions(config_path(&dir), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(mcp_path(&dir), "{}").unwrap();
+        fs::set_permissions(mcp_path(&dir), fs::Permissions::from_mode(0o640)).unwrap();
+
+        assert_eq!(load_config(&dir), cfg);
+        for p in [config_path(&dir), mcp_path(&dir)] {
+            let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} should be tightened", p.display());
+        }
+        let log = fs::read_to_string(crate::log::log_path(&dir)).unwrap();
+        assert!(log.contains("config.json"), "{log}");
+        assert!(log.contains("mcp.json"), "{log}");
+
+        // A second load sees 0600 and must not append more lines.
+        let before = log.len();
+        let _ = load_config(&dir);
+        let after = fs::read_to_string(crate::log::log_path(&dir)).unwrap();
+        assert_eq!(after.len(), before, "no log spam: {after}");
+
+        // An unreadable/unwritable app dir must never make loading fail.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let _ = load_config(&dir);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -495,6 +588,11 @@ use crate::vault::{self, NoteMeta, Vault};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RUNE_PINNED_REV: &str = "6751b5f0a1494b9456f996237a08401c044f8633";
+
+/// ⌘O 空查询时最多展示的最近打开笔记数（session 级，不持久化）。
+pub const QUICK_OPEN_RECENT_LEN: usize = 5;
+/// 搜索历史最多保留的最近查询数（session 级，不持久化）。
+pub const SEARCH_RECENT_LEN: usize = 5;
 
 /// Set by the `on_ready` hook once the first frame is on screen, so `poll` knows it may run the
 /// deferred vault scan (#71). Headless/test runs never set it and fall back to a short delay.
@@ -792,6 +890,12 @@ impl SyncState {
         self.log.insert(0, line);
         self.log.truncate(SYNC_LOG_LEN);
     }
+
+    /// Message of the last failed run (hard error or per-file errors), read back from
+    /// `last_summary`; `None` once a clean run overwrites it.
+    pub fn last_error(&self) -> Option<&str> {
+        sync::summary_error(&self.last_summary)
+    }
 }
 
 #[derive(Default)]
@@ -811,6 +915,8 @@ pub struct SearchState {
     pub query: TextEdit,
     pub mode: SearchMode,
     pub body_hits: Vec<SearchHit>,
+    /// 最近搜索查询历史（最新在前，最多 [`SEARCH_RECENT_LEN`] 条，session 内有效，不持久化）。
+    pub recent_searches: Vec<String>,
     /// Debounce marker for body search: `Some(NEG_INFINITY)` = wait for the next poll tick,
     /// otherwise the frame timestamp when the typing burst started.
     pub pending_at: Option<f64>,
@@ -818,7 +924,27 @@ pub struct SearchState {
 
 impl Default for SearchState {
     fn default() -> Self {
-        Self { query: TextEdit::new(""), mode: SearchMode::Title, body_hits: Vec::new(), pending_at: None }
+        Self {
+            query: TextEdit::new(""),
+            mode: SearchMode::Title,
+            body_hits: Vec::new(),
+            recent_searches: Vec::new(),
+            pending_at: None,
+        }
+    }
+}
+
+impl SearchState {
+    /// Record a user-submitted search query: trimmed, empty ignored, deduplicated with the
+    /// newest first, capped at [`SEARCH_RECENT_LEN`]. Session only.
+    pub fn record_recent_search(&mut self, query: &str) {
+        let q = query.trim();
+        if q.is_empty() {
+            return;
+        }
+        self.recent_searches.retain(|r| r != q);
+        self.recent_searches.insert(0, q.to_string());
+        self.recent_searches.truncate(SEARCH_RECENT_LEN);
     }
 }
 
@@ -868,6 +994,8 @@ pub struct UpdateState {
     pub ready: Option<ReadyUpdate>,
     pub error: Option<String>,
     pub last_note: Option<String>,
+    /// Local time of the last finished check (this session), shown in About.
+    pub last_check: Option<String>,
     pub manual: bool,
     pub auto_started: bool,
     pub task: Option<Arc<Mutex<Option<crate::update::UpdateEvent>>>>,
@@ -881,6 +1009,7 @@ impl Default for UpdateState {
             ready: None,
             error: None,
             last_note: None,
+            last_check: None,
             manual: false,
             auto_started: false,
             task: None,
@@ -907,6 +1036,8 @@ pub struct AppState {
     pub quick_open: bool,
     pub quick_query: TextEdit,
     pub quick_index: usize,
+    /// 最近打开的笔记（最新在前，最多 [`QUICK_OPEN_RECENT_LEN`] 条，只保留 vault 中仍存在的 rel）。
+    pub recent_notes: Vec<String>,
     pub settings_open: bool,
     pub settings_section: SettingsSection,
     pub edits: SettingsEdits,
@@ -915,6 +1046,8 @@ pub struct AppState {
     pub ai_test_slot: Option<Arc<Mutex<Option<Result<Vec<String>, String>>>>>,
     pub ai_test_result: Option<String>,
     pub mcp: Vec<McpServer>,
+    /// Last-test summaries loaded from `mcp-state.json`; pruned to the configured servers on save.
+    pub mcp_test_cache: BTreeMap<String, mcp::McpTestSummary>,
     pub mcp_form: McpForm,
     /// In-flight connection tests (one per server, so 「全部测试」 can run them in parallel).
     pub mcp_tasks: Vec<McpTask>,
@@ -1028,6 +1161,7 @@ impl AppState {
             quick_open: false,
             quick_query: TextEdit::new(""),
             quick_index: 0,
+            recent_notes: Vec::new(),
             settings_open: false,
             settings_section: SettingsSection::Ai,
             edits,
@@ -1036,6 +1170,7 @@ impl AppState {
             ai_test_slot: None,
             ai_test_result: None,
             mcp: Vec::new(),
+            mcp_test_cache: BTreeMap::new(),
             mcp_form: McpForm::default(),
             mcp_tasks: Vec::new(),
             mcp_import_open: false,
@@ -1088,6 +1223,9 @@ impl AppState {
             mcp_skills_sig: None,
         };
         s.mcp = mcp::load_mcp(&mcp_path(&s.app_dir));
+        // A missing or corrupt cache is silently ignored; only test summaries are restored.
+        s.mcp_test_cache = mcp::load_mcp_state(&mcp_state_path(&s.app_dir));
+        mcp::apply_test_summaries(&mut s.mcp, &s.mcp_test_cache);
         s.skills = skills::scan_skills(&skills_dir(&s.app_dir));
         s.mcp_skills_sig = Some(mcp_skills_signature(&s.app_dir));
         if let Some(first) = s.skills.first() {
@@ -1294,6 +1432,7 @@ impl AppState {
         if let Some(idx) = self.tabs.iter().position(|t| t.note_path == rel) {
             self.active_tab = Some(idx);
             self.load_editor_for_active();
+            self.register_recent_note(rel);
             self.remember_last_note();
             return;
         }
@@ -1306,7 +1445,45 @@ impl AppState {
         self.tabs.push(Tab::new(id, rel.to_string(), title, body, fm, EditorMode::Edit));
         self.active_tab = Some(self.tabs.len() - 1);
         self.load_editor_for_active();
+        self.register_recent_note(rel);
         self.remember_last_note();
+    }
+
+    /// 记录一次打开笔记：去重、最新在前、只保留 vault 中仍存在的 rel、上限
+    /// [`QUICK_OPEN_RECENT_LEN`]。供 `open_note` 与 `switch_tab` 共用。
+    fn register_recent_note(&mut self, rel: &str) {
+        let Some(v) = &self.vault else { return };
+        let present: BTreeSet<String> = v.notes.iter().map(|n| n.rel.clone()).collect();
+        // 只保留 vault 中仍存在的条目。
+        self.recent_notes.retain(|r| present.contains(r.as_str()));
+        if !present.contains(rel) {
+            return;
+        }
+        self.recent_notes.retain(|r| r != rel);
+        self.recent_notes.insert(0, rel.to_string());
+        self.recent_notes.truncate(QUICK_OPEN_RECENT_LEN);
+    }
+
+    /// ⌘O 候选列表：空查询时最近打开的笔记优先（最新在前、仅 vault 中仍存在），
+    /// 非空查询沿用全库模糊搜索；无最近笔记时回退到全部笔记的前 20 条。
+    /// 渲染与键盘导航共用此列表，避免选中索引与展示列表错位。
+    pub fn quick_open_matches(&self) -> Vec<NoteMeta> {
+        let Some(v) = &self.vault else { return Vec::new() };
+        let q = self.quick_query.text.trim();
+        if !q.is_empty() {
+            return crate::search::filter_notes(&v.notes, q).into_iter().cloned().collect();
+        }
+        let present: BTreeSet<String> = v.notes.iter().map(|n| n.rel.clone()).collect();
+        let recents: Vec<NoteMeta> = self
+            .recent_notes
+            .iter()
+            .filter(|r| present.contains(r.as_str()))
+            .filter_map(|r| v.notes.iter().find(|n| &n.rel == r).map(NoteMeta::clone))
+            .collect();
+        if !recents.is_empty() {
+            return recents;
+        }
+        v.notes.iter().take(20).cloned().collect()
     }
 
     /// Open `rel` (creating the tab if needed) and put the caret on the `#heading` line.
@@ -1339,6 +1516,9 @@ impl AppState {
         self.active_tab = Some(idx);
         self.load_editor_for_active();
         self.remember_last_note();
+        if let Some(rel) = self.active_tab().map(|t| t.note_path.clone()) {
+            self.register_recent_note(&rel);
+        }
     }
 
     /// Persist the active note path so the next launch restores it (writes only on change).
@@ -2081,6 +2261,7 @@ impl AppState {
             return false;
         }
         self.mcp = mcp::load_mcp(&mcp_path(&self.app_dir));
+        mcp::apply_test_summaries(&mut self.mcp, &self.mcp_test_cache);
         self.skills = skills::scan_skills(&skills_dir(&self.app_dir));
         skills::sort_skills(&mut self.skills);
         self.mcp_skills_sig = Some(sig);
@@ -2405,6 +2586,7 @@ impl AppState {
 
     pub fn reload_mcp_from_disk(&mut self) {
         self.mcp = mcp::load_mcp(&mcp_path(&self.app_dir));
+        mcp::apply_test_summaries(&mut self.mcp, &self.mcp_test_cache);
         self.mcp_skills_sig = Some(mcp_skills_signature(&self.app_dir));
     }
 
@@ -2412,8 +2594,30 @@ impl AppState {
         if let Err(e) = mcp::save_mcp(&mcp_path(&self.app_dir), &self.mcp) {
             self.set_toast(format!("保存 mcp.json 失败: {e}"));
         }
+        self.persist_mcp_test_cache();
         // Our own write must not look like an external change on the next focus.
         self.mcp_skills_sig = Some(mcp_skills_signature(&self.app_dir));
+    }
+
+    /// Write the test-result cache, pruning entries whose server was deleted. Cache IO failures
+    /// never surface as a toast: the cache is an optimization and a broken/absent file must not
+    /// affect the app.
+    fn persist_mcp_test_cache(&mut self) {
+        self.mcp_test_cache.retain(|name, _| self.mcp.iter().any(|s| &s.name == name));
+        let _ = mcp::save_mcp_state(&mcp_state_path(&self.app_dir), &self.mcp_test_cache);
+    }
+
+    /// Forget cached results for servers whose status was reset by a config edit or import.
+    fn drop_reset_mcp_cache(&mut self) {
+        let reset: Vec<String> = self
+            .mcp
+            .iter()
+            .filter(|s| s.status == McpStatus::Untested)
+            .map(|s| s.name.clone())
+            .collect();
+        for name in reset {
+            self.mcp_test_cache.remove(&name);
+        }
     }
 
     /// Save the edit dialog. Creating never overwrites an existing entry: a taken name gets a
@@ -2459,6 +2663,7 @@ impl AppState {
             }
         };
         self.mcp.sort_by(|a, b| a.name.cmp(&b.name));
+        self.drop_reset_mcp_cache();
         self.persist_mcp();
         self.mcp_form.open = false;
         self.mcp_form.editing = None;
@@ -2482,6 +2687,7 @@ impl AppState {
         match mcp::parse_import_json(&text) {
             Ok(incoming) => {
                 let (added, updated) = mcp::merge_servers(&mut self.mcp, incoming);
+                self.drop_reset_mcp_cache();
                 self.persist_mcp();
                 self.mcp_import_open = false;
                 self.set_toast(format!("已导入 MCP server：新增 {added} 个，更新 {updated} 个"));
@@ -2548,12 +2754,17 @@ impl AppState {
             let taken = slot.lock().ok().and_then(|mut g| g.take());
             match taken {
                 Some(outcome) => {
-                    if let Some(srv) = self.mcp.iter_mut().find(|x| x.name == outcome.name) {
-                        srv.status = match outcome.result {
-                            Ok(tools) => McpStatus::Connected(tools),
-                            Err(e) => McpStatus::Error(e),
-                        };
-                        srv.last_ms = Some(outcome.elapsed_ms);
+                    let name = outcome.name;
+                    let elapsed_ms = outcome.elapsed_ms;
+                    let status = match outcome.result {
+                        Ok(tools) => McpStatus::Connected(tools),
+                        Err(e) => McpStatus::Error(e),
+                    };
+                    if let Some(srv) = self.mcp.iter_mut().find(|x| x.name == name) {
+                        srv.status = status;
+                        srv.last_ms = Some(elapsed_ms);
+                        let summary = mcp::summary_from_status(&srv.status, elapsed_ms);
+                        self.mcp_test_cache.insert(name, summary);
                         changed = true;
                     }
                 }
@@ -2561,6 +2772,9 @@ impl AppState {
             }
         }
         self.mcp_tasks = pending;
+        if changed {
+            self.persist_mcp_test_cache();
+        }
         changed
     }
 
@@ -2594,6 +2808,7 @@ impl AppState {
     pub fn apply_update_event(&mut self, ev: crate::update::UpdateEvent) {
         self.update.checking = false;
         self.update.task = None;
+        self.update.last_check = Some(chrono::Local::now().format("%Y-%m-%d %H:%M").to_string());
         let manual = self.update.manual;
         match ev {
             crate::update::UpdateEvent::UpToDate { version } => {
@@ -3489,6 +3704,97 @@ mod ui_robust_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // #31 cached MCP test results are restored on startup without touching the config.
+    #[test]
+    fn mcp_test_cache_restores_status_on_setup() {
+        let root = tmp("mcp-cache-restore");
+        let app_dir = root.join("app");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(
+            mcp_path(&app_dir),
+            r#"{"mcpServers":{"cached":{"command":"python3","args":["cached.py"],"env":{"TOKEN":"hidden"}},"fresh":{"command":"node"}}}"#,
+        )
+        .unwrap();
+        let summaries = BTreeMap::from([(
+            "cached".to_string(),
+            mcp::McpTestSummary { ok: true, tools: vec!["read_file".into()], elapsed_ms: 42, tested_at: 99 },
+        )]);
+        mcp::save_mcp_state(&mcp_state_path(&app_dir), &summaries).unwrap();
+
+        let s = AppState::setup(app_dir, Some(vault_dir));
+        let cached = s.mcp.iter().find(|x| x.name == "cached").unwrap();
+        assert_eq!(cached.command, "python3");
+        assert_eq!(cached.args, vec!["cached.py"]);
+        assert_eq!(cached.env.get("TOKEN").map(String::as_str), Some("hidden"));
+        assert_eq!(cached.status, McpStatus::Connected(vec!["read_file".into()]));
+        assert_eq!(cached.last_ms, Some(42));
+        let fresh = s.mcp.iter().find(|x| x.name == "fresh").unwrap();
+        assert_eq!(fresh.status, McpStatus::Untested);
+        assert_eq!(fresh.last_ms, None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #31 a finished test is written back; a corrupt cache is ignored and later rebuilt; deleted
+    // servers are pruned on the next save.
+    #[test]
+    fn mcp_test_cache_persists_and_is_pruned() {
+        let root = tmp("mcp-cache-persist");
+        let app_dir = root.join("app");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(mcp_state_path(&app_dir), "{broken").unwrap();
+
+        let mut s = AppState::setup(app_dir, Some(vault_dir));
+        assert!(s.mcp.is_empty(), "corrupt cache must not affect startup");
+
+        s.mcp.push(McpServer::new("mock", "python3", vec!["mock.py".into()], Default::default()));
+        s.mcp_tasks.push(Arc::new(Mutex::new(Some(mcp::McpTestOutcome {
+            name: "mock".into(),
+            result: Ok(vec!["read_file".into()]),
+            elapsed_ms: 9,
+        }))));
+        assert!(s.drain_mcp_tasks());
+        let saved = mcp::load_mcp_state(&mcp_state_path(&s.app_dir));
+        assert!(saved["mock"].ok);
+        assert_eq!(saved["mock"].tools, vec!["read_file"]);
+        assert_eq!(saved["mock"].elapsed_ms, 9);
+        // The corrupt file was rebuilt as valid JSON.
+        let text = fs::read_to_string(mcp_state_path(&s.app_dir)).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&text).is_ok());
+
+        // Deleting the server prunes its cached entry on the next save.
+        s.mcp.clear();
+        s.persist_mcp();
+        assert!(mcp::load_mcp_state(&mcp_state_path(&s.app_dir)).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #31 the cache stores summaries only: no env values, tokens, commands or error text.
+    #[test]
+    fn mcp_test_cache_never_stores_secrets() {
+        let (root, mut s) = state_with_vault("mcp-cache-secret");
+        let mut server = McpServer::new("mock", "python3", vec!["mock.py".into()], Default::default());
+        server.env.insert("TOKEN".into(), "super-secret-token".into());
+        s.mcp = vec![server];
+        s.mcp_tasks.push(Arc::new(Mutex::new(Some(mcp::McpTestOutcome {
+            name: "mock".into(),
+            result: Err("Authorization: Bearer super-secret-token\nstderr: boom".into()),
+            elapsed_ms: 3,
+        }))));
+        assert!(s.drain_mcp_tasks());
+        let text = fs::read_to_string(mcp_state_path(&s.app_dir)).unwrap();
+        for needle in ["super-secret-token", "Authorization", "stderr", "mock.py", "python3"] {
+            assert!(!text.contains(needle), "cache leaked {needle:?}: {text}");
+        }
+        let saved = mcp::load_mcp_state(&mcp_state_path(&s.app_dir));
+        assert!(!saved["mock"].ok);
+        assert!(saved["mock"].tools.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn scan_signature_tracks_file_contents() {
         let root = tmp("sig");
@@ -3924,5 +4230,106 @@ mod ui_robust_tests {
             .as_deref()
             .unwrap_or("")
             .contains("保存插件配置失败"));
+    }
+
+    // --- #44 快速切换：最近打开笔记 ---------------------------------------------
+
+    // #44: 打开笔记更新最近列表：去重、最新在前、上限 5，旧条目被挤出。
+    #[test]
+    fn open_note_updates_recent_notes_deduped_newest_first_capped() {
+        let (root, mut s) = state_with_vault("recent-notes");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        for name in ["a.md", "b.md", "c.md", "d.md", "e.md", "f.md"] {
+            fs::write(vault_dir.join(name), format!("# {name}\n")).unwrap();
+        }
+        s.refresh_vault();
+        for rel in ["a.md", "b.md", "c.md", "d.md", "e.md", "f.md", "c.md"] {
+            s.open_note(rel);
+        }
+        assert_eq!(
+            s.recent_notes,
+            vec!["c.md", "f.md", "e.md", "d.md", "b.md"],
+            "重复打开的 c.md 移至最前，a.md 超出上限被挤出"
+        );
+        assert_eq!(s.recent_notes.len(), QUICK_OPEN_RECENT_LEN);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #44: 最近列表只保留 vault 中仍存在的笔记。
+    #[test]
+    fn recent_notes_prune_missing_rel() {
+        let (root, mut s) = state_with_vault("recent-prune");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.recent_notes.push("ghost.md".to_string());
+        s.register_recent_note("a.md");
+        assert_eq!(s.recent_notes, vec!["a.md"], "已删除的 ghost.md 应被剔除");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #44: quick_open_matches 空查询优先返回最近笔记；非空查询走全库模糊搜索；
+    // 无最近笔记时回退全部笔记的前 20 条。
+    #[test]
+    fn quick_open_matches_empty_query_lists_recents_first() {
+        let (root, mut s) = state_with_vault("quick-matches");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "# B\n").unwrap();
+        fs::write(vault_dir.join("c.md"), "# C\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.open_note("b.md");
+
+        let rels: Vec<String> = s
+            .quick_open_matches()
+            .iter()
+            .map(|n| n.rel.clone())
+            .collect();
+        assert_eq!(rels, vec!["b.md", "a.md"], "空查询按最近顺序列出");
+
+        // 非空查询：全库模糊搜索，最近顺序不干扰匹配结果。
+        s.quick_query = rune::TextEdit::new("c");
+        let rels: Vec<String> = s
+            .quick_open_matches()
+            .iter()
+            .map(|n| n.rel.clone())
+            .collect();
+        assert_eq!(rels, vec!["c.md"]);
+
+        // 无最近笔记时回退现有行为（全部笔记的前 20 条）。
+        s.recent_notes.clear();
+        s.quick_query = rune::TextEdit::new("");
+        let mut rels: Vec<String> = s
+            .quick_open_matches()
+            .iter()
+            .map(|n| n.rel.clone())
+            .collect();
+        rels.sort();
+        assert_eq!(rels, vec!["a.md", "b.md", "c.md"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // --- #45 搜索历史 ----------------------------------------------------------
+
+    // #45: record_recent_search trim 去重、最新在前、空串忽略、上限 5。
+    #[test]
+    fn search_recent_searches_deduped_newest_first_capped() {
+        let mut st = SearchState::default();
+        st.record_recent_search("  紫水晶  ");
+        st.record_recent_search("石英");
+        st.record_recent_search("紫水晶");
+        st.record_recent_search("");
+        st.record_recent_search("   ");
+        for i in 0..7 {
+            st.record_recent_search(&format!("q{i}"));
+        }
+        assert_eq!(
+            st.recent_searches,
+            vec!["q6", "q5", "q4", "q3", "q2"],
+            "最多保留 5 条，最新在前，空串与重复查询不新增条目"
+        );
+        assert_eq!(st.recent_searches.len(), SEARCH_RECENT_LEN);
     }
 }

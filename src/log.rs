@@ -54,7 +54,9 @@ fn is_secret_key(key: &str) -> bool {
     if k.is_empty() {
         return false;
     }
-    SECRET_KEYS.iter().any(|s| k == *s || k.ends_with(s))
+    // Every RUNENOTE_* variable is treated as credential-bearing: the hub token and the
+    // smoke-test keys live there, and an unknown future name should not leak by default.
+    SECRET_KEYS.iter().any(|s| k == *s || k.ends_with(s)) || k.starts_with("runenote_")
 }
 
 /// The identifier immediately before a separator: `api_key` in `api_key=abc`, `Token` in `Token:`.
@@ -134,6 +136,11 @@ fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'
 }
 
+/// Identifier characters: a hex run touching one is part of a longer word, not a bare token.
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
 /// Mask `sk-...` keys and Telegram `123456:AA...` bot tokens that appear without a key name.
 fn mask_patterns(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
@@ -168,6 +175,18 @@ fn mask_patterns(input: &str) -> String {
                     i = end;
                     continue;
                 }
+            }
+        }
+        // Bare hex token (e.g. a 64-char digest): >=32 hex chars at a word boundary.
+        if chars[i].is_ascii_hexdigit() && (i == 0 || !is_word_char(chars[i - 1])) {
+            let mut end = i;
+            while end < chars.len() && chars[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            if end - i >= 32 && (end == chars.len() || !is_word_char(chars[end])) {
+                out.push_str("[redacted]");
+                i = end;
+                continue;
             }
         }
         out.push(chars[i]);
@@ -296,6 +315,38 @@ mod tests {
     #[test]
     fn redact_leaves_plain_text_alone() {
         for text in ["已保存 3 个文件", "git commit 1a2b3c4", "同步: ↑2 ↓1 ~1 ⚠0", ""] {
+            assert_eq!(redact(text), text);
+        }
+    }
+
+    #[test]
+    fn redact_masks_runenote_env_values() {
+        let out = redact("RUNENOTE_HUB_TOKEN=hub-value-123");
+        assert!(!out.contains("hub-value-123"), "{out}");
+        assert!(out.contains("RUNENOTE_HUB_TOKEN=***"), "{out}");
+
+        let out = redact("env RUNENOTE_SMOKE_AI_KEY: smoke-value tail");
+        assert!(!out.contains("smoke-value"), "{out}");
+        assert!(out.contains("RUNENOTE_SMOKE_AI_KEY: ***"), "{out}");
+        assert!(out.contains("tail"), "{out}");
+
+        // Any RUNENOTE_* name is masked, even one that does not look secret.
+        assert_eq!(redact("RUNENOTE_APP_DIR=/tmp/app"), "RUNENOTE_APP_DIR=***");
+    }
+
+    #[test]
+    fn redact_masks_bare_long_hex_tokens_only() {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(digest.len(), 64);
+        let out = redact(&format!("checksum {digest} done"));
+        assert!(!out.contains(digest), "{out}");
+        assert_eq!(out, "checksum [redacted] done");
+
+        // A long ordinary word, and a hex run embedded in one, must survive.
+        for text in [
+            "supercalifragilisticexpialidocious1234567890",
+            "zz0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefzz",
+        ] {
             assert_eq!(redact(text), text);
         }
     }
