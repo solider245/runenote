@@ -32,13 +32,71 @@ pub const SCENES: &[(&str, fn(&mut AppState))] = &[
 ];
 
 pub fn spec() -> AppSpec<AppState> {
+    // Saved content size for the first frame; headless snapshots stay deterministic.
+    let size = if headless_scene_run() {
+        crate::state::WINDOW_DEFAULT_SIZE
+    } else {
+        crate::state::load_config(&crate::state::app_dir())
+            .window
+            .size_or(crate::state::WINDOW_MIN_SIZE, None)
+    };
     AppSpec {
         scenes: SCENES,
-        min_size: Some((960.0, 600.0)),
+        min_size: Some(crate::state::WINDOW_MIN_SIZE),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new("RuneNote", (1280.0, 800.0), init, view::view)
+        ..AppSpec::new("RuneNote", size, init, view::view)
     }
+}
+
+/// Connected display work areas in logical points (primary first): the space
+/// [`rune::WindowPlacement::logical_position`] and `WindowHandle::set_logical_position` use.
+pub fn logical_work_areas() -> Vec<[f32; 4]> {
+    let displays = rune::displays();
+    let mut areas: Vec<[f32; 4]> = displays
+        .iter()
+        .map(|d| {
+            let ((x, y), (w, h)) = d.work_area();
+            let scale = if d.scale.is_finite() && d.scale > 0.0 { d.scale as f32 } else { 1.0 };
+            [x as f32 / scale, y as f32 / scale, w as f32 / scale, h as f32 / scale]
+        })
+        .collect();
+    if let Some(i) = displays.iter().position(|d| d.primary) {
+        areas.swap(0, i);
+    }
+    areas
+}
+
+/// Saved window origin, applied before the first frame so an on-screen window does not jump.
+pub fn saved_window_position() -> Option<(f32, f32)> {
+    crate::state::load_config(&crate::state::app_dir()).window.position()
+}
+
+/// #42: restore the saved frame, clamped to the connected displays' work areas.
+pub fn restore_window(handle: &rune::WindowHandle) {
+    let cfg = crate::state::load_config(&crate::state::app_dir());
+    let areas = logical_work_areas();
+    let max = areas.first().map(|a| (a[2], a[3]));
+    let size = cfg.window.size_or(crate::state::WINDOW_MIN_SIZE, max);
+    handle.resize_instant(size);
+    if let Some([x, y, _, _]) = cfg.window.clamped_frame(crate::state::WINDOW_MIN_SIZE, &areas) {
+        handle.set_logical_position((f64::from(x), f64::from(y)));
+    }
+}
+
+/// #42: keep the latest normal placement in memory; `poll` persists it after a short
+/// debounce. Maximized / full-screen / minimized frames must not overwrite the restore frame.
+pub fn on_placement(s: &mut AppState, placement: rune::WindowPlacement, tx: &mut Tx) -> bool {
+    if placement.maximized || placement.full_screen || placement.minimized {
+        return false;
+    }
+    let (x, y) = placement.logical_position();
+    let (w, h) = placement.logical_content_size();
+    if s.config.window.record_frame([x as f32, y as f32, w, h]) {
+        s.window_save_at = Some(f64::NEG_INFINITY);
+        tx.wake_after(std::time::Duration::from_millis(1200));
+    }
+    false
 }
 
 pub fn init() -> AppState {
@@ -363,6 +421,16 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
             if s.check_external_changes() {
                 changed = true;
             }
+        }
+    }
+
+    // 2c2. Window frame (#42): persist once a move/resize settles, so a crash keeps it too.
+    if let Some(since) = s.window_save_at {
+        if since == f64::NEG_INFINITY {
+            s.window_save_at = Some(t);
+        } else if t - since >= 1.0 {
+            s.window_save_at = None;
+            s.persist_config();
         }
     }
 

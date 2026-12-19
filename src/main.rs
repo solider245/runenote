@@ -174,10 +174,20 @@ fn main() {
         }
     }
     rune::prewarm_gpu();
-    let spec = app::spec();
-    rune::App::new(spec)
+    let mut restored = false;
+    let mut app = rune::App::new(app::spec())
         // #71: the shell is on screen once the first frame is up; the vault scan starts there.
-        .on_ready(|_| state::mark_ui_ready())
+        .on_ready(move |handle| {
+            state::mark_ui_ready();
+            if !restored {
+                restored = true;
+                // #42: clamp the saved frame to the real displays and apply it.
+                app::restore_window(handle);
+            }
+        })
+        // #42: track moves/resizes (persisted on a debounce and again at close).
+        .on_placement(app::on_placement)
+        .on_close(|s: &mut state::AppState, _| s.persist_config())
         // #76: coming back to the window re-checks the vault for external modifications.
         .on_focus(|s: &mut state::AppState, focused: bool, _tx: &mut rune::Tx| {
             if focused {
@@ -190,11 +200,17 @@ fn main() {
         })
         .on_close_request(|s: &mut state::AppState, _| {
             s.save_all_tabs();
+            s.persist_config();
             rune::CloseResponse::Close
         })
         .script_fallback(*b"Hani", "PingFang SC")
-        .script_fallback(*b"Hant", "PingFang TC")
-        .run();
+        .script_fallback(*b"Hant", "PingFang TC");
+    // Pre-place the window from the saved origin so an on-screen window does not jump;
+    // `restore_window` re-clamps it to the real displays in `on_ready`.
+    if let Some((x, y)) = app::saved_window_position() {
+        app = app.logical_position((f64::from(x), f64::from(y)));
+    }
+    app.run();
 }
 
 #[cfg(test)]
