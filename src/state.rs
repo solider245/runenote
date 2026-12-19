@@ -1472,6 +1472,8 @@ impl SearchState {
 pub struct FindState {
     pub open: bool,
     pub query: TextEdit,
+    /// Replacement text for the current / all matches; empty means delete.
+    pub replace: TextEdit,
     /// `(start, end)` byte ranges into the active tab's draft, in document order.
     pub matches: Vec<(usize, usize)>,
     /// Index into `matches` of the current match.
@@ -1488,6 +1490,7 @@ impl Default for FindState {
         Self {
             open: false,
             query: TextEdit::new(""),
+            replace: TextEdit::new(""),
             matches: Vec::new(),
             index: 0,
             tab_id: None,
@@ -1502,6 +1505,7 @@ impl FindState {
     pub fn reset(&mut self) {
         self.open = false;
         self.query = TextEdit::new("");
+        self.replace = TextEdit::new("");
         self.matches.clear();
         self.index = 0;
         self.tab_id = None;
@@ -1578,6 +1582,55 @@ pub fn find_step_index(index: usize, total: usize, forward: bool) -> usize {
     } else {
         (index + total - 1) % total
     }
+}
+
+/// Replace one match `(start, end)` of `needle` in `haystack` with `replacement` (empty
+/// deletes), then recompute the matches. Returns `(new_text, new_matches, next_index)` where
+/// `next_index` points at the first match at/after the replacement, wrapping to the first
+/// match (0 when nothing is left). `None` when the range is stale/out of bounds or not on
+/// UTF-8 boundaries, or when the query is empty.
+pub fn find_replace_one(
+    haystack: &str,
+    needle: &str,
+    range: (usize, usize),
+    replacement: &str,
+) -> Option<(String, Vec<(usize, usize)>, usize)> {
+    let (start, end) = range;
+    if needle.is_empty()
+        || start > end
+        || end > haystack.len()
+        || !haystack.is_char_boundary(start)
+        || !haystack.is_char_boundary(end)
+    {
+        return None;
+    }
+    let mut text = String::with_capacity(haystack.len() + replacement.len());
+    text.push_str(&haystack[..start]);
+    text.push_str(replacement);
+    text.push_str(&haystack[end..]);
+    let matches = find_matches(&text, needle);
+    let after = start + replacement.len();
+    // Next match at/after the replacement, wrapping to the first (0 also covers "none left").
+    let index = matches.iter().position(|(s, _)| *s >= after).unwrap_or(0);
+    Some((text, matches, index))
+}
+
+/// Replace every non-overlapping match of `needle` in `haystack` with `replacement`.
+/// Returns `(new_text, replaced_count)`; an empty query replaces nothing.
+pub fn find_replace_all(haystack: &str, needle: &str, replacement: &str) -> (String, usize) {
+    let matches = find_matches(haystack, needle);
+    if matches.is_empty() {
+        return (haystack.to_string(), 0);
+    }
+    let mut text = String::with_capacity(haystack.len());
+    let mut last = 0;
+    for (start, end) in &matches {
+        text.push_str(&haystack[last..*start]);
+        text.push_str(replacement);
+        last = *end;
+    }
+    text.push_str(&haystack[last..]);
+    (text, matches.len())
 }
 
 #[derive(Default)]
@@ -2750,6 +2803,7 @@ impl AppState {
         self.find.tab_id = Some(self.tabs[idx].id);
         self.find.query = TextEdit::new("");
         self.find.query.focused = true;
+        self.find.replace = TextEdit::new("");
         self.find.last_query.clear();
         self.find.last_source_len = self.tabs[idx].draft.len();
         self.find.matches.clear();
@@ -2783,11 +2837,14 @@ impl AppState {
             if tab.mode != EditorMode::Edit || self.editor_tab != Some(tab.id) {
                 return;
             }
-            let mut cut = start.min(tab.draft.len());
-            while cut > 0 && !tab.draft.is_char_boundary(cut) {
+            // The editor buffer is authoritative while editing (it may be a frame ahead of
+            // the tab draft right after a programmatic replace).
+            let source = &self.editor.text;
+            let mut cut = start.min(source.len());
+            while cut > 0 && !source.is_char_boundary(cut) {
                 cut -= 1;
             }
-            tab.draft[..cut].bytes().filter(|&b| b == b'\n').count()
+            source[..cut].bytes().filter(|&b| b == b'\n').count()
         };
         self.editor.set_selection(start, end);
         let line_height = if self.config.editor_line_height.is_finite() && self.config.editor_line_height > 0.0 {
@@ -2825,6 +2882,65 @@ impl AppState {
             self.find.index = self.find.index.min(self.find.matches.len().saturating_sub(1));
         }
         true
+    }
+
+    /// Replace the current match in the active editor buffer and select the next one.
+    /// An empty replacement deletes the match. No-op with an empty query; a missing match
+    /// only shows a toast. Poll copies the editor text into the tab draft (marking it dirty)
+    /// so the normal save/autosave path persists it.
+    pub fn replace_current_match(&mut self, tx: &mut rune::Tx) {
+        if !self.find.open || self.find.query.text.is_empty() {
+            return;
+        }
+        let Some(range) = self.find.current() else {
+            self.set_toast("没有可替换的匹配");
+            return;
+        };
+        let Some(tab) = self.active_tab() else { return };
+        if tab.mode != EditorMode::Edit || self.editor_tab != Some(tab.id) {
+            return;
+        }
+        let query = self.find.query.text.clone();
+        let replacement = self.find.replace.text.clone();
+        let source = self.editor.text.clone();
+        let Some((text, matches, index)) = find_replace_one(&source, &query, range, &replacement) else {
+            return;
+        };
+        self.editor.set_selection(range.0, range.1);
+        self.editor.insert(&replacement);
+        self.find.matches = matches;
+        self.find.index = index;
+        self.find.last_query = query;
+        self.find.last_source_len = text.len();
+        self.find_apply_current(tx);
+    }
+
+    /// Replace every match in the active editor buffer in one edit (one undo step) and
+    /// refresh the match counter. No-op with an empty query or no match.
+    pub fn replace_all_matches(&mut self, tx: &mut rune::Tx) {
+        if !self.find.open || self.find.query.text.is_empty() {
+            return;
+        }
+        let Some(tab) = self.active_tab() else { return };
+        if tab.mode != EditorMode::Edit || self.editor_tab != Some(tab.id) {
+            return;
+        }
+        let query = self.find.query.text.clone();
+        let replacement = self.find.replace.text.clone();
+        let (text, count) = find_replace_all(&self.editor.text, &query, &replacement);
+        if count == 0 {
+            self.set_toast("没有可替换的匹配");
+            return;
+        }
+        let len = self.editor.text.len();
+        self.editor.set_selection(0, len);
+        self.editor.insert(&text);
+        self.find.matches = find_matches(&self.editor.text, &query);
+        self.find.index = 0;
+        self.find.last_query = query;
+        self.find.last_source_len = self.editor.text.len();
+        self.find_apply_current(tx);
+        self.set_toast(format!("已替换 {count} 处"));
     }
 
     pub fn begin_rename_active(&mut self) {
@@ -6139,6 +6255,93 @@ mod ui_robust_tests {
         st.index = 2;
         assert_eq!(st.counter_label(), "3/3");
         assert_eq!(st.current(), Some((6, 9)));
+    }
+
+    #[test]
+    fn find_replace_one_replaces_current_and_selects_next() {
+        let text = "foo bar foo baz foo";
+        let matches = find_matches(text, "foo");
+        assert_eq!(matches.len(), 3);
+        let (out, new_matches, index) = find_replace_one(text, "foo", matches[1], "FOO").unwrap();
+        assert_eq!(out, "foo bar FOO baz foo");
+        assert_eq!(new_matches, find_matches(&out, "foo"));
+        assert_eq!(index, 2, "index moves to the match after the replacement");
+        assert_eq!(new_matches[index], (16, 19));
+        // Replacing the last match wraps the selection back to the first.
+        let (out, new_matches, index) = find_replace_one(&out, "foo", new_matches[2], "FOO").unwrap();
+        assert_eq!(out, "foo bar FOO baz FOO");
+        assert_eq!(index, 0);
+        assert_eq!(new_matches[index], (0, 3));
+    }
+
+    #[test]
+    fn find_replace_one_empty_replacement_deletes_the_match() {
+        let text = "甲中文乙";
+        let m = find_matches(text, "中文");
+        assert_eq!(m.len(), 1);
+        let (out, new_matches, index) = find_replace_one(text, "中文", m[0], "").unwrap();
+        assert_eq!(out, "甲乙");
+        assert!(new_matches.is_empty());
+        assert_eq!(index, 0);
+        assert!(out.is_char_boundary(index));
+    }
+
+    #[test]
+    fn find_replace_one_rejects_stale_or_partial_ranges() {
+        assert!(find_replace_one("abc", "b", (1, 9), "x").is_none());
+        assert!(find_replace_one("abc", "b", (2, 1), "x").is_none());
+        assert!(find_replace_one("abc", "", (0, 0), "x").is_none(), "empty query");
+        // Inside a multi-byte character: never splice invalid UTF-8.
+        assert!(find_replace_one("中", "中", (1, 2), "x").is_none());
+    }
+
+    #[test]
+    fn find_replace_all_replaces_every_non_overlapping_match() {
+        let (out, count) = find_replace_all("a a a", "a", "b");
+        assert_eq!((out.as_str(), count), ("b b b", 3));
+        // Same non-overlapping rule as find_matches.
+        let (out, count) = find_replace_all("aaa", "aa", "x");
+        assert_eq!((out.as_str(), count), ("xa", 1));
+        // Replacement may contain the query; it is not re-scanned.
+        let (out, count) = find_replace_all("a.a", "a", "aa");
+        assert_eq!((out.as_str(), count), ("aa.aa", 2));
+    }
+
+    #[test]
+    fn find_replace_all_without_match_is_a_noop() {
+        assert_eq!(find_replace_all("你好", "zzz", "x"), ("你好".to_string(), 0));
+        assert_eq!(find_replace_all("abc", "", "x"), ("abc".to_string(), 0));
+    }
+
+    #[test]
+    fn find_replace_unicode_offsets_stay_on_char_boundaries() {
+        let text = "前🙂后🙂尾";
+        let m = find_matches(text, "🙂");
+        assert_eq!(m.len(), 2);
+        let (out, matches, index) = find_replace_one(text, "🙂", m[0], "★").unwrap();
+        assert_eq!(out, "前★后🙂尾");
+        assert!(out.is_char_boundary(index));
+        assert_eq!(matches.len(), 1);
+        assert_eq!(&out[matches[0].0..matches[0].1], "🙂");
+        // Deleting an emoji leaves the seam valid UTF-8.
+        let (out, _, _) = find_replace_one(text, "🙂", m[0], "").unwrap();
+        assert_eq!(out, "前后🙂尾");
+        let (out, count) = find_replace_all("中🙂中", "中", "文");
+        assert_eq!((out.as_str(), count), ("文🙂文", 2));
+    }
+
+    #[test]
+    fn find_state_reset_clears_query_replacement_and_matches() {
+        let mut st = FindState::default();
+        st.open = true;
+        st.query.text = "a".into();
+        st.replace.text = "b".into();
+        st.matches = find_matches("aa", "a");
+        st.index = 1;
+        st.reset();
+        assert!(!st.open);
+        assert!(st.query.text.is_empty() && st.replace.text.is_empty());
+        assert!(st.matches.is_empty() && st.index == 0);
     }
 
     // #78: 标签标题省略，hover 显示完整名（纯函数：truncate_title）。

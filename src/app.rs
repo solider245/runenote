@@ -770,6 +770,10 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.find_step(!ev.mods.shift, tx);
         return true;
     }
+    if s.find.open && s.find.replace.focused && ev.key == Key::Enter {
+        s.replace_current_match(tx);
+        return true;
+    }
     if ev.key == Key::Escape {
         let mut hit = false;
         if s.keys_help_open {
