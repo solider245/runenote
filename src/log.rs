@@ -270,7 +270,10 @@ pub fn take_crash_notice(dir: &Path) -> Option<String> {
     let _ = fs::remove_file(&marker);
     let short = crate::ai::truncate_chars(text.trim(), 60);
     let detail = if short.is_empty() { String::new() } else { format!("（{short}）") };
-    Some(format!("上次运行异常退出{detail}，日志: {}", log_path(dir).display()))
+    Some(format!(
+        "上次运行异常退出{detail}，日志: {}（命令面板 → 打开应用数据目录）",
+        log_path(dir).display()
+    ))
 }
 
 #[cfg(test)]
@@ -386,6 +389,32 @@ mod tests {
         let text = fs::read_to_string(log_path(&dir)).unwrap();
         assert!(!text.contains("SUPERSECRET"), "{text}");
         assert!(text.contains("token=***"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_and_error_lines_are_kept_in_the_log() {
+        let dir = tmp("keep");
+        log_line(
+            &dir,
+            &format!("启动 RuneNote 0.3.0 (pid 4242)，应用目录 {}", dir.display()),
+        );
+        log_line(&dir, "设置应用图标失败: boom");
+        let text = fs::read_to_string(log_path(&dir)).unwrap();
+        assert!(text.contains("启动 RuneNote 0.3.0 (pid 4242)"), "{text}");
+        assert!(text.contains("设置应用图标失败: boom"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_notice_names_the_full_log_path_and_stays_redacted() {
+        let dir = tmp("crash-path");
+        write_crash_marker(&dir, "index out of bounds token=SUPERSECRET");
+        let notice = take_crash_notice(&dir).expect("notice");
+        let expected = log_path(&dir).display().to_string();
+        assert!(notice.contains(&expected), "{notice} must name {expected}");
+        assert!(notice.contains("打开应用数据目录"), "{notice}");
+        assert!(!notice.contains("SUPERSECRET"), "{notice}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
