@@ -3,7 +3,7 @@
 use rune::{El, TextEdit, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, SegmentedControl, Switch, TextInput};
 
-use crate::state::{AppState, SettingsSection, ThemePref, APP_VERSION, RUNE_PINNED_REV};
+use crate::state::{AppState, SettingsSection, SyncMode, ThemePref, APP_VERSION, RUNE_PINNED_REV};
 
 pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     if !s.settings_open {
@@ -114,6 +114,76 @@ fn field_wrap(k: &Kit, label: &str, el: El, help: Option<&str>) -> El {
     c
 }
 
+/// 同步模式徽标（#76）：Hub / S3 / 未配置，与 `SyncConfig::sync_mode`（即 `configured`）
+/// 同一套判定，只展示不做网络决策。
+fn sync_mode_badge(k: &Kit, mode: SyncMode) -> El {
+    let (label, color) = match mode {
+        SyncMode::Hub => ("Hub · 已配置", k.c.text_accent),
+        SyncMode::S3 => ("S3 兼容 · 已配置", k.c.text_base),
+        SyncMode::Unconfigured => ("未配置", k.c.text_faint),
+    };
+    row().w_full().gap(6.0).items_center()
+        .child(text("同步模式").font(k.ty.small).color(k.c.text_muted))
+        .child(
+            el()
+                .h(20.0)
+                .px(6.0)
+                .radius(4.0)
+                .fill(k.c.layer_01)
+                .center_y()
+                .child(text(label).font(k.ty.small).color(color)),
+        )
+        .child(spacer())
+}
+
+/// 设置各分区底部的「恢复此分区默认」：首次点击进入 5 s 二次确认（按钮文案变
+/// 「再点一次确认」），再点才重置该分区的 Config 字段与同步的 SettingsEdits 并 persist；
+/// `app::poll` 过期后自动取消。只重置该分区，不删 vault 笔记和插件数据。key 稳定，
+/// 便于 GUI 测试（如 `settings-reset-general`）。
+fn settings_reset_button(s: &AppState, k: &Kit, sec: SettingsSection) -> El {
+    let pending = s.settings_reset_section == Some(sec);
+    let label = if pending { "再点一次确认" } else { "恢复此分区默认" };
+    let sec_key = match sec {
+        SettingsSection::General => "general",
+        SettingsSection::Ai => "ai",
+        SettingsSection::Sync => "sync",
+        SettingsSection::Notify => "notify",
+        SettingsSection::Git => "git",
+        SettingsSection::Plugins => "plugins",
+        SettingsSection::About => "about",
+    };
+    let sec_for_move = sec;
+    row()
+        .w_full()
+        .gap(8.0)
+        .child(
+            Button::new(label)
+                .variant(if pending {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    if pending {
+                        s.reset_settings_section(sec_for_move);
+                        s.settings_reset_section = None;
+                        s.settings_reset_until = None;
+                    } else {
+                        s.settings_reset_section = Some(sec_for_move);
+                        s.settings_reset_arm = true;
+                        s.set_toast(format!(
+                            "再点一次「{}」将恢复 {} 默认（5 秒后自动取消）",
+                            label,
+                            sec_for_move.label()
+                        ));
+                    }
+                })
+                .build(k)
+                .key(format!("settings-reset-{sec_key}")),
+        )
+}
+
 fn general_section(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let idx = match s.theme {
@@ -165,6 +235,7 @@ fn general_section(s: &AppState, k: &Kit) -> El {
             .build(k)
             .key("settings-autosave"), Some("关闭后仍可在 ⌘S 或切换标签页时保存；切换标签页前总会保存 dirty 文档")))
         .child(field_wrap(k, "界面布局", text(format!("Ribbon 40px · 侧栏 {:.0}px · 右侧栏 {:.0}px · 标签栏 36px · 状态栏 24px（侧栏宽度在 config.json 的 left_width / right_width）", s.left_width, s.right_width)).font(k.ty.ui).color(c.text_base), None))
+        .child(settings_reset_button(s, k, SettingsSection::General))
 }
 
 fn ai_section(s: &AppState, k: &Kit) -> El {
@@ -249,6 +320,7 @@ fn ai_section(s: &AppState, k: &Kit) -> El {
                 }),
         )
         .child(hint(k, "AI 只返回文本，不会写入任何文件。当前笔记正文超过 24000 字符时会被截断后附加到系统提示词，聊天历史只保留最近 12 条且总长不超过 24000 字符。"))
+        .child(settings_reset_button(s, k, SettingsSection::Ai))
 }
 
 fn sync_section(s: &AppState, k: &Kit) -> El {
@@ -293,6 +365,7 @@ fn sync_section(s: &AppState, k: &Kit) -> El {
     }
     col_el = col_el
         .child(heading(k, "同步中心（runenote serve）"))
+        .child(sync_mode_badge(k, s.config.sync.sync_mode()))
         .child(field_wrap(k, "Hub URL", TextInput::new(&s.edits.sync_hub_url)
             .width(None)
             .placeholder("http://127.0.0.1:8787")
@@ -416,6 +489,7 @@ fn sync_section(s: &AppState, k: &Kit) -> El {
         col_el = col_el.child(log_col);
     }
     col_el = col_el.child(hint(k, "规则：双向同步 .md；sha256 相同跳过；Hub 模式按 seq 拉增量；双方都改则生成 .conflict-YYYYMMDD-HHMMSS.md（冲突副本不参与同步）；S3 模式下绝不传播删除，Hub 模式的删除需要打开上面的「传播删除」。"));
+    col_el = col_el.child(settings_reset_button(s, k, SettingsSection::Sync));
     col_el
 }
 
@@ -484,6 +558,7 @@ fn notify_section(s: &AppState, k: &Kit) -> El {
         col_el = col_el.child(text(format!("通知状态: {r}")).font(k.ty.small).color(c.text_muted).key("tg-result"));
     }
     col_el = col_el.child(hint(k, "超过 3900 字符的消息会拆成多条发送；60 秒内的多条事件合并成一条；失败自动重试 1 次，请求超时 10 秒。"));
+    col_el = col_el.child(settings_reset_button(s, k, SettingsSection::Notify));
     col_el
 }
 
@@ -557,6 +632,7 @@ fn git_section(s: &AppState, k: &Kit) -> El {
                 .child(text(format!("提示: {}", if s.git.is_repo { "编辑并保存笔记后稍候即可在 git log 看到提交" } else { "点上方按钮即可 git init 把 vault 变为仓库" }))
                     .font(k.ty.small).color(c.text_muted).wrap().wrap_anywhere()),
         );
+    page = page.child(settings_reset_button(s, k, SettingsSection::Git));
     page
 }
 
@@ -651,14 +727,15 @@ fn plugins_section(s: &AppState, k: &Kit) -> El {
                     .wrap()
                     .wrap_anywhere(),
                 )
-                .child(
-                    text("支持三种类型：recipe（模板）/ publish（发布）/ command（命令）；仓库 fixtures/plugins 下有 3 个示例。")
-                        .font(k.ty.small)
-                        .color(c.text_faint)
-                        .wrap()
-                        .wrap_anywhere(),
-                ),
-        );
+                        .child(
+                            text("支持三种类型：recipe（模板）/ publish（发布）/ command（命令）；仓库 fixtures/plugins 下有 3 个示例。")
+                                .font(k.ty.small)
+                                .color(c.text_faint)
+                                .wrap()
+                                .wrap_anywhere(),
+                        )
+                        .child(settings_reset_button(s, k, SettingsSection::Plugins)),
+                );
     }
     for entry in &s.plugins {
         let id = entry.id();
@@ -845,6 +922,7 @@ fn plugins_section(s: &AppState, k: &Kit) -> El {
         }
         page = page.child(card);
     }
+    page = page.child(settings_reset_button(s, k, SettingsSection::Plugins));
     page
 }
 
@@ -921,7 +999,7 @@ fn about_section(s: &AppState, k: &Kit) -> El {
         )
         .child(text(format!("笔记数: {notes} · Skills: {} · MCP servers: {}", s.skills.len(), s.mcp.len()))
             .font(k.ty.small).color(c.text_muted))
-        .child(text("快捷键: ⌘K/⌘P 命令面板 · ⌘O 快速切换 · ⌘D 每日笔记 · ⌘E 编辑/预览 · ⌘, 设置 · ⌘S 保存 · ⌘W 关闭标签")
+        .child(text("快捷键: ⌘K/⌘P 命令面板 · ⌘O 快速切换 · ⌘D 每日笔记 · ⌘E 编辑/预览 · ⌘+ / ⌘- / ⌘0 调整字号 · ⌘1/2/3 右侧面板 · ⌘, 设置 · ⌘S 保存 · ⌘W 关闭标签")
             .font(k.ty.small).color(c.text_muted).wrap().wrap_anywhere())
         .child(heading(k, "更新（便携版）"))
         .child(text("更新源 URL（latest.json，https；本机测试可用 http://127.0.0.1）").font(k.ty.small).color(c.text_muted))
@@ -977,6 +1055,7 @@ fn about_section(s: &AppState, k: &Kit) -> El {
             );
         }
     }
+    page = page.child(settings_reset_button(s, k, SettingsSection::About));
     page
 }
 
