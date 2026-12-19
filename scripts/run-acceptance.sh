@@ -73,12 +73,12 @@ render daily 11-daily.png
 #   keys-help     (#83) keyboard shortcut overview dialog
 #   focus-mode    (#82) `Cmd/Ctrl+\` focus mode (editor only)
 #   search-empty  (#81) search with no matches, clear button visible
-# They are registered in `crate::app::SCENES` (src/app.rs) together with the L5 work.
-# Until then `runenote --scene <name>` exits 2 with `no scene "<name>"`, so an
-# unavailable scene is reported as pending instead of failing this harness. Once the
-# scenes exist the same loop renders and checks them exactly like the 11 mandatory ones.
+#   plugins       plugin framework: settings plugins section (v0.3 P1)
+# They are registered in `crate::app::SCENES` (src/app.rs). An unavailable scene is
+# reported as pending instead of failing this harness; once the scene exists the loop
+# renders and checks it like the 11 mandatory ones.
 for spec in "keys-help:12-keys-help.png" "focus-mode:13-focus-mode.png" \
-            "search-empty:14-search-empty.png"; do
+            "search-empty:14-search-empty.png" "plugins:15-plugins.png"; do
   scene="${spec%%:*}"
   shot="${spec##*:}"
   rm -f "out/$shot"
@@ -112,6 +112,15 @@ for f in out/01-home.png out/02-preview.png out/03-palette.png out/04-settings.p
   file "$f" | grep -q "PNG image data" || { echo "$f is not a PNG" >&2; exit 1; }
   echo "$f  $size bytes  $(file -b "$f")" | tee -a logs/acceptance.log
 done
+
+# 4b. CLI smoke for P1 plugin framework: templates + fixture plugins (no network).
+echo "== plugin framework CLI smoke ==" | tee -a logs/acceptance.log
+RUNENOTE_APP_DIR=fixtures ./target/debug/runenote template list --json --vault fixtures/vault >/dev/null
+RUNENOTE_APP_DIR=fixtures ./target/debug/runenote plugins validate demo-recipe --json >/dev/null
+RUNENOTE_APP_DIR=fixtures ./target/debug/runenote plugins validate demo-publish --json >/dev/null
+RUNENOTE_APP_DIR=fixtures ./target/debug/runenote plugins test demo-recipe --dry-run --json >/dev/null
+RUNENOTE_APP_DIR=fixtures ./target/debug/runenote plugins test demo-publish --dry-run --json >/dev/null
+echo "templates + demo-recipe/demo-publish validate/test passed" | tee -a logs/acceptance.log
 
 # 5. Secret scan: fixture placeholders & AWS example secret must never appear in out/ or logs.
 echo "== secret scan ==" | tee -a logs/acceptance.log
