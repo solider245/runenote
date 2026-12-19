@@ -984,6 +984,9 @@ pub struct AppState {
     pub focus_check_at: Option<f64>,
     /// Fingerprint of the last vault scan, used to detect external modifications (#76).
     pub vault_sig: Option<u64>,
+    /// Fingerprint of `mcp.json` + the skill files, refreshed on focus so external edits
+    /// reload without a restart (#32).
+    pub mcp_skills_sig: Option<u64>,
 }
 
 impl AppState {
@@ -1082,9 +1085,11 @@ impl AppState {
             tab_menu_target: None,
             focus_check_at: None,
             vault_sig: None,
+            mcp_skills_sig: None,
         };
         s.mcp = mcp::load_mcp(&mcp_path(&s.app_dir));
         s.skills = skills::scan_skills(&skills_dir(&s.app_dir));
+        s.mcp_skills_sig = Some(mcp_skills_signature(&s.app_dir));
         if let Some(first) = s.skills.first() {
             let slug = first.slug.clone();
             s.select_skill(&slug);
@@ -2068,6 +2073,35 @@ impl AppState {
         self.set_toast(format!("已保存插件配置: {id}"));
     }
 
+    /// Reload `mcp.json` and `skills/` when another program edited them (#32). Runs on window
+    /// focus; returns true only when something actually changed.
+    pub fn reload_mcp_skills_if_changed(&mut self) -> bool {
+        let sig = mcp_skills_signature(&self.app_dir);
+        if self.mcp_skills_sig == Some(sig) {
+            return false;
+        }
+        self.mcp = mcp::load_mcp(&mcp_path(&self.app_dir));
+        self.skills = skills::scan_skills(&skills_dir(&self.app_dir));
+        skills::sort_skills(&mut self.skills);
+        self.mcp_skills_sig = Some(sig);
+        // The selected skill may have been deleted or renamed outside the app: never keep a
+        // stale selection pointing at a slug that no longer exists.
+        if let Some(slug) = self.skills_selected.clone() {
+            if !self.skills.iter().any(|s| s.slug == slug) {
+                self.skills_selected = None;
+                self.skill_name = TextEdit::new("");
+                self.skill_desc = TextEdit::new("");
+                self.skill_body = TextEdit::new("");
+                self.skill_slug = TextEdit::new("");
+                self.skill_enabled = false;
+                self.skill_delete_confirm = false;
+            }
+        }
+        crate::log::log_line(&self.app_dir, "检测到 MCP/Skills 外部修改，已重新加载");
+        self.set_toast("已重新加载 MCP 与 Skills");
+        true
+    }
+
     /// Persist one plugin's enabled flag, refresh the list and report the result.
     pub fn set_plugin_enabled(&mut self, id: &str, enabled: bool) {
         match crate::plugins::set_enabled(&self.app_dir, id, enabled) {
@@ -2371,12 +2405,15 @@ impl AppState {
 
     pub fn reload_mcp_from_disk(&mut self) {
         self.mcp = mcp::load_mcp(&mcp_path(&self.app_dir));
+        self.mcp_skills_sig = Some(mcp_skills_signature(&self.app_dir));
     }
 
     pub fn persist_mcp(&mut self) {
         if let Err(e) = mcp::save_mcp(&mcp_path(&self.app_dir), &self.mcp) {
             self.set_toast(format!("保存 mcp.json 失败: {e}"));
         }
+        // Our own write must not look like an external change on the next focus.
+        self.mcp_skills_sig = Some(mcp_skills_signature(&self.app_dir));
     }
 
     /// Save the edit dialog. Creating never overwrites an existing entry: a taken name gets a
@@ -3095,6 +3132,57 @@ fn note_mtime_ns(root: &Path, rel: &str) -> i64 {
         .unwrap_or(0)
 }
 
+/// Fingerprint of the externally editable MCP/skills files: `mcp.json` (missing counts too) and
+/// every `.md` file under `skills/` (relative path + mtime + size, so additions, deletions and
+/// renames are all visible). Used to reload them when another program edits them (#32).
+pub fn mcp_skills_signature(app_dir: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn stamp(path: &Path) -> (u64, u64) {
+        let meta = fs::metadata(path).ok();
+        let mtime = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        (mtime, meta.as_ref().map(|m| m.len()).unwrap_or(0))
+    }
+    let mut entries: Vec<(String, u64, u64)> = Vec::new();
+    let mcp = mcp_path(app_dir);
+    if mcp.exists() {
+        let (mtime, len) = stamp(&mcp);
+        entries.push(("mcp.json".to_string(), mtime, len));
+    } else {
+        entries.push(("mcp.json (missing)".to_string(), 0, 0));
+    }
+    let skills = skills_dir(app_dir);
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, u64, u64)>) {
+        let Ok(read) = fs::read_dir(dir) else { return };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("md") {
+                let rel = path
+                    .strip_prefix(root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let (mtime, len) = stamp(&path);
+                out.push((rel, mtime, len));
+            }
+        }
+    }
+    walk(&skills, &skills, &mut entries);
+    entries.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    entries.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Cheap fingerprint of the vault contents (relative path + mtime + size of every `.md`), used to
 /// notice edits made by other programs (#76). Ignores hidden entries like [`vault::scan`].
 pub fn scan_signature(root: &Path) -> u64 {
@@ -3345,6 +3433,59 @@ mod ui_robust_tests {
         s.reload_plugins();
         assert_eq!(s.plugins.len(), 1);
         assert!(!s.plugins[0].errors.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #32 MCP/Skills files edited outside the app reload on focus, and a vanished selection is cleared.
+    #[test]
+    fn reload_mcp_skills_detects_external_changes() {
+        let (root, mut s) = state_with_vault("mcp-skills-reload");
+        assert!(!s.reload_mcp_skills_if_changed(), "nothing changed since startup");
+
+        // A new mcp.json appears behind our back.
+        fs::write(
+            mcp_path(&s.app_dir),
+            r#"{"mcpServers":{"mock":{"command":"python3","args":["mock.py"]}}}"#,
+        )
+        .unwrap();
+        assert!(s.reload_mcp_skills_if_changed());
+        assert_eq!(s.mcp.len(), 1);
+        assert_eq!(s.mcp[0].name, "mock");
+        assert!(s.toast.as_deref().unwrap_or("").contains("重新加载"));
+        assert!(!s.reload_mcp_skills_if_changed(), "signature is cached after a reload");
+
+        // Editing mcp.json is picked up as well.
+        fs::write(
+            mcp_path(&s.app_dir),
+            r#"{"mcpServers":{"other":{"command":"node","args":["server.js"]}}}"#,
+        )
+        .unwrap();
+        assert!(s.reload_mcp_skills_if_changed());
+        assert_eq!(s.mcp.len(), 1);
+        assert_eq!(s.mcp[0].name, "other");
+
+        // New flat and nested skill files show up.
+        let dir = skills_dir(&s.app_dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("alpha.md"), "---\nname: Alpha\ndescription: d\n---\n\nA\n").unwrap();
+        assert!(s.reload_mcp_skills_if_changed());
+        assert!(s.skills.iter().any(|k| k.slug == "alpha"));
+        fs::create_dir_all(dir.join("beta")).unwrap();
+        fs::write(dir.join("beta/SKILL.md"), "---\nname: Beta\n---\n\nB\n").unwrap();
+        assert!(s.reload_mcp_skills_if_changed());
+        assert!(s.skills.iter().any(|k| k.slug == "beta"));
+
+        // Deleting the selected skill clears the selection and its editor state.
+        s.select_skill("beta");
+        assert_eq!(s.skills_selected.as_deref(), Some("beta"));
+        assert!(!s.skill_slug.text.is_empty());
+        fs::remove_file(dir.join("beta/SKILL.md")).unwrap();
+        assert!(s.reload_mcp_skills_if_changed());
+        assert!(s.skills_selected.is_none());
+        assert!(s.skill_slug.text.is_empty());
+        assert!(s.skill_body.text.is_empty());
+        assert!(!s.skill_enabled);
+        assert!(!s.reload_mcp_skills_if_changed());
         let _ = fs::remove_dir_all(&root);
     }
 

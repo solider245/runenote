@@ -84,6 +84,52 @@ pub fn truncate_chars(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
+/// Trailing `详情: …` for an error body: trimmed, capped at 200 chars, and omitted when empty so
+/// an empty body never leaves a dangling colon or newline.
+fn error_detail(body: &str) -> String {
+    let body = body.trim();
+    if body.is_empty() {
+        String::new()
+    } else {
+        format!(" 详情: {}", truncate_chars(body, 200))
+    }
+}
+
+/// HTTP error from the AI endpoint with an actionable next step. The status code and the raw
+/// (truncated) body are kept so the failure stays diagnosable.
+pub fn friendly_http_error(code: u16, body: &str) -> String {
+    let msg = match code {
+        401 | 403 => {
+            format!("AI 鉴权失败（HTTP {code}）：请检查设置里的 API Key 是否正确、是否有权限。")
+        }
+        429 => "AI 请求被限流（HTTP 429）：额度用尽或请求过快，请稍后重试或检查套餐额度。".to_string(),
+        404 => "AI 接口不存在（HTTP 404）：请检查 Base URL 与模型名是否正确。".to_string(),
+        500..=599 => format!("AI 请求失败（HTTP {code}）：服务端错误，请稍后重试。"),
+        _ => format!("AI 请求失败（HTTP {code}）：请检查 Base URL、模型名或稍后重试。"),
+    };
+    format!("{msg}{}", error_detail(body))
+}
+
+/// Actionable message for a request that never got a response (timeout, refused connection, …).
+/// `err` is the raw transport error text; it is kept (truncated) for troubleshooting.
+pub fn friendly_transport_error(err: &str) -> String {
+    let raw = err.trim();
+    let lower = raw.to_ascii_lowercase();
+    let msg = if lower.contains("timeout") || lower.contains("timed out") || raw.contains("超时") {
+        "连接 AI 服务超时：请检查 Base URL、网络或代理后重试。"
+    } else if lower.contains("connection")
+        || lower.contains("refused")
+        || lower.contains("dns")
+        || lower.contains("failed to lookup")
+        || lower.contains("connect")
+    {
+        "无法连接 AI 服务：请检查 Base URL、网络或本地网关是否启动。"
+    } else {
+        "AI 请求发送失败：请检查 Base URL 与网络。"
+    };
+    format!("{msg}{}", error_detail(raw))
+}
+
 /// Temperature clamped into `0..=2`; non-finite or missing values fall back to [`DEFAULT_TEMPERATURE`].
 pub fn clamp_temperature(value: f32) -> f32 {
     if !value.is_finite() {
@@ -345,7 +391,7 @@ pub fn chat_stream_with_agent(
         Ok(r) => r,
         Err(ureq::Error::Status(code, r)) => {
             let text = r.into_string().unwrap_or_default();
-            let msg = format!("AI 请求失败: HTTP {code} {}", truncate_chars(text.trim(), 200));
+            let msg = friendly_http_error(code, &text);
             if let Ok(mut t) = task.lock() {
                 t.error = Some(msg.clone());
                 t.done = true;
@@ -353,7 +399,7 @@ pub fn chat_stream_with_agent(
             return Err(msg);
         }
         Err(e) => {
-            let msg = format!("AI 请求失败: {e}");
+            let msg = friendly_transport_error(&e.to_string());
             if let Ok(mut t) = task.lock() {
                 t.error = Some(msg.clone());
                 t.done = true;
@@ -453,9 +499,9 @@ pub fn test_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String>
         Ok(r) => r,
         Err(ureq::Error::Status(code, r)) => {
             let text = r.into_string().unwrap_or_default();
-            return Err(format!("HTTP {code} {}", truncate_chars(text.trim(), 160)));
+            return Err(friendly_http_error(code, &text));
         }
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(friendly_transport_error(&e.to_string())),
     };
     let text = resp.into_string().map_err(|e| e.to_string())?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("响应不是 JSON: {e}"))?;
@@ -741,6 +787,82 @@ mod tests {
         assert_eq!(format_duration(1_500), "1.5s");
     }
 
+    // #22 HTTP failures keep the code/body and say what to do next.
+    #[test]
+    fn friendly_http_errors_are_actionable_and_keep_the_body() {
+        let auth = friendly_http_error(401, r#"{"error":"invalid api key"}"#);
+        assert!(auth.contains("HTTP 401"), "{auth}");
+        assert!(auth.contains("鉴权失败"), "{auth}");
+        assert!(auth.contains("API Key"), "{auth}");
+        assert!(auth.contains("invalid api key"), "{auth}");
+        assert!(friendly_http_error(403, "forbidden").contains("HTTP 403"));
+
+        let rate = friendly_http_error(429, "rate limit exceeded");
+        assert!(rate.contains("HTTP 429"), "{rate}");
+        assert!(rate.contains("限流"), "{rate}");
+        assert!(rate.contains("稍后重试"), "{rate}");
+        assert!(rate.contains("rate limit exceeded"), "{rate}");
+
+        let missing = friendly_http_error(404, "model not found");
+        assert!(missing.contains("HTTP 404"), "{missing}");
+        assert!(missing.contains("Base URL"), "{missing}");
+        assert!(missing.contains("模型名"), "{missing}");
+
+        let server = friendly_http_error(500, "boom");
+        assert!(server.contains("HTTP 500"), "{server}");
+        assert!(server.contains("稍后重试"), "{server}");
+        assert!(server.contains("boom"), "{server}");
+
+        let other = friendly_http_error(418, "teapot");
+        assert!(other.contains("HTTP 418"), "{other}");
+        assert!(other.contains("Base URL"), "{other}");
+        assert!(other.contains("teapot"), "{other}");
+    }
+
+    // #22 an empty body adds no dangling separator, and long bodies are capped at 200 chars.
+    #[test]
+    fn friendly_http_error_handles_empty_and_long_bodies() {
+        let empty = friendly_http_error(502, "  \n ");
+        assert!(empty.contains("HTTP 502"), "{empty}");
+        assert!(!empty.contains("详情"), "{empty}");
+        assert!(!empty.trim_end().ends_with(':'), "{empty}");
+        assert!(!empty.ends_with('\n'), "{empty}");
+
+        let long = "x".repeat(500);
+        let msg = friendly_http_error(400, &long);
+        let kept = msg.split("详情: ").nth(1).unwrap();
+        assert_eq!(kept.chars().count(), 200);
+        // Multi-byte bodies are cut on char boundaries, not bytes.
+        let cjk = "错".repeat(300);
+        let msg = friendly_http_error(400, &cjk);
+        assert_eq!(msg.split("详情: ").nth(1).unwrap().chars().count(), 200);
+    }
+
+    // #22 transport failures classify timeout / connection / other and keep the raw text.
+    #[test]
+    fn friendly_transport_errors_classify_and_keep_the_raw_text() {
+        let timeout = friendly_transport_error("Network Error: timed out reading response");
+        assert!(timeout.contains("超时"), "{timeout}");
+        assert!(timeout.contains("Base URL"), "{timeout}");
+        assert!(timeout.contains("timed out reading response"), "{timeout}");
+        assert!(friendly_transport_error("请求超时").contains("超时"));
+
+        let refused = friendly_transport_error("Connection refused (os error 111)");
+        assert!(refused.contains("无法连接"), "{refused}");
+        assert!(refused.contains("本地网关"), "{refused}");
+        assert!(refused.contains("Connection refused"), "{refused}");
+        let dns = friendly_transport_error("failed to lookup address information");
+        assert!(dns.contains("无法连接"), "{dns}");
+
+        let other = friendly_transport_error("some weird failure");
+        assert!(other.contains("发送失败"), "{other}");
+        assert!(other.contains("some weird failure"), "{other}");
+
+        let empty = friendly_transport_error("   ");
+        assert!(!empty.contains("详情"), "{empty}");
+        assert!(!empty.trim_end().ends_with(':'), "{empty}");
+    }
+
     #[test]
     fn sse_parser_ignores_comments_and_bad_json() {
         assert_eq!(parse_sse_line(": keep-alive"), SseEvent::Ignore);
@@ -782,7 +904,9 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5), "request must stop at the read timeout");
         let t = task.lock().unwrap();
         assert!(t.done);
-        assert!(t.error.as_deref().unwrap().contains("AI 请求失败"));
+        let err = t.error.as_deref().unwrap();
+        assert!(err.contains("超时"), "timed-out request must say so: {err}");
+        assert!(err.contains("Base URL"), "timeout hint must be actionable: {err}");
     }
 
     // §19 production timeouts match the documented values.
