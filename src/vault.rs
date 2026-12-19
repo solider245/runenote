@@ -202,6 +202,75 @@ pub fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Age after which an atomic-write temp file is considered abandoned (#66).
+pub const TMP_FILE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// True for the sibling temp names written by [`write_file_atomic`] (and the hub):
+/// `.<name>.tmp-<pid>` or `.<name>.tmp-<pid>-<n>`. Anything else is a user file and is
+/// never touched by the cleanup.
+pub fn is_atomic_tmp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else { return false };
+    let Some((stem, suffix)) = rest.rsplit_once(".tmp-") else { return false };
+    !stem.is_empty()
+        && !suffix.is_empty()
+        && suffix.split('-').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Remove abandoned atomic-write temp files older than `max_age` under `root` (#66).
+/// Only regular files matching [`is_atomic_tmp_name`] are removed; symlinks are never
+/// followed and hidden/build directories are skipped like [`scan`] does. `now` is
+/// injectable so the age check is testable. Returns the removed vault-relative paths.
+pub fn cleanup_stale_tmp_files(
+    root: &Path,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    cleanup_walk(root, root, &root_canon, now, max_age, &mut removed);
+    removed.sort();
+    removed
+}
+
+fn cleanup_walk(
+    root: &Path,
+    dir: &Path,
+    root_canon: &Path,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+    removed: &mut Vec<String>,
+) {
+    let Ok(read) = fs::read_dir(dir) else { return };
+    for entry in read.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if is_ignored_component(name) {
+                continue;
+            }
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if canon.starts_with(root_canon) {
+                cleanup_walk(root, &path, root_canon, now, max_age, removed);
+            }
+        } else if meta.is_file() && is_atomic_tmp_name(name) {
+            let stale = meta
+                .modified()
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age > max_age);
+            if stale && fs::remove_file(&path).is_ok() {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    removed.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+}
+
 /// Splits a note into its raw frontmatter prefix (including delimiters and trailing newline)
 /// and body. Only recognizes a `---` block at the very beginning. Byte-exact prefix.
 pub fn split_frontmatter(content: &str) -> (String, String) {
@@ -946,6 +1015,42 @@ mod tests {
         let crlf = "# A\r\n## B\r\nx\r\n";
         let off = heading_byte_offset(crlf, "b").unwrap();
         assert_eq!(&crlf[off..], "## B\r\nx\r\n");
+    }
+
+    #[test]
+    fn atomic_tmp_names_match_only_our_temp_pattern() {
+        for name in [".a.md.tmp-123", ".note.tmp-42-7", ".x.tmp-0"] {
+            assert!(is_atomic_tmp_name(name), "{name} should match");
+        }
+        for name in ["a.md.tmp-123", ".a.md.tmp", ".tmp-1", ".a.md.tmp-x", ".a.md.tmp-1-x", ".gitignore", "note.md"] {
+            assert!(!is_atomic_tmp_name(name), "{name} should not match");
+        }
+    }
+
+    #[test]
+    fn stale_tmp_cleanup_removes_only_old_atomic_temp_files() {
+        use std::time::{Duration, SystemTime};
+        let root = tmp("tmp-cleanup");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join(".a.md.tmp-123"), "x").unwrap();
+        fs::write(root.join("sub/.b.md.tmp-456-1"), "x").unwrap();
+        // Not our naming: must survive even when old.
+        fs::write(root.join(".keep.tmp"), "x").unwrap();
+        fs::write(root.join("note.md"), "x").unwrap();
+
+        let now = SystemTime::now() + Duration::from_secs(2 * 60 * 60);
+        let removed = cleanup_stale_tmp_files(&root, now, TMP_FILE_MAX_AGE);
+        assert_eq!(removed, vec![".a.md.tmp-123", "sub/.b.md.tmp-456-1"]);
+        assert!(!root.join(".a.md.tmp-123").exists());
+        assert!(!root.join("sub/.b.md.tmp-456-1").exists());
+        assert!(root.join(".keep.tmp").exists(), "user file must not be removed");
+        assert!(root.join("note.md").exists());
+
+        // A fresh temp file (younger than the max age) is left alone.
+        fs::write(root.join(".c.md.tmp-789"), "x").unwrap();
+        assert!(cleanup_stale_tmp_files(&root, SystemTime::now(), TMP_FILE_MAX_AGE).is_empty());
+        assert!(root.join(".c.md.tmp-789").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

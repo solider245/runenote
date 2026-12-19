@@ -365,6 +365,12 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    // 2d. Backlinks are computed on demand (#62): only while the right panel shows them.
+    if s.backlinks_stale && s.right_tab == RightTab::Backlinks {
+        s.refresh_backlinks();
+        changed = true;
+    }
+
     // 3. Git auto-commit: configurable debounce (default 2s) after save.
     if let Some((name, since)) = s.git.pending.clone() {
         let debounce = s.config.git.debounce_secs.max(0.5);

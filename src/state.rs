@@ -255,6 +255,31 @@ impl Default for UpdateConfig {
     }
 }
 
+/// Default body-search hit cap (`search.max_hits`).
+pub const DEFAULT_SEARCH_MAX_HITS: usize = crate::search::DEFAULT_MAX_HITS;
+/// Supported upper bound for `search.max_hits`.
+pub const SEARCH_MAX_HITS_LIMIT: usize = crate::search::MAX_HITS_LIMIT;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SearchConfig {
+    /// Maximum number of body-search hits (clamped to `1..=SEARCH_MAX_HITS_LIMIT`).
+    pub max_hits: usize,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self { max_hits: DEFAULT_SEARCH_MAX_HITS }
+    }
+}
+
+impl SearchConfig {
+    /// `max_hits` clamped into the supported range, applied wherever the cap is used.
+    pub fn effective_max_hits(&self) -> usize {
+        self.max_hits.clamp(1, SEARCH_MAX_HITS_LIMIT)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -266,6 +291,7 @@ pub struct Config {
     pub notify: NotifyConfig,
     pub git: GitConfig,
     pub update: UpdateConfig,
+    pub search: SearchConfig,
     pub left_width: f32,
     pub right_width: f32,
     pub autosave: bool,
@@ -296,6 +322,7 @@ impl Default for Config {
             notify: NotifyConfig::default(),
             git: GitConfig::default(),
             update: UpdateConfig::default(),
+            search: SearchConfig::default(),
             left_width: 260.0,
             right_width: 320.0,
             autosave: true,
@@ -1159,6 +1186,18 @@ pub struct BodyCacheEntry {
     pub body: String,
 }
 
+/// Drop cached bodies whose note no longer exists (#70) so a long session does not keep
+/// deleted notes in memory. Returns how many entries were removed.
+pub fn retain_existing_bodies(
+    cache: &mut std::collections::HashMap<String, BodyCacheEntry>,
+    notes: &[vault::NoteMeta],
+) -> usize {
+    let before = cache.len();
+    let present: std::collections::HashSet<&str> = notes.iter().map(|n| n.rel.as_str()).collect();
+    cache.retain(|rel, _| present.contains(rel.as_str()));
+    before - cache.len()
+}
+
 pub struct McpForm {
     pub open: bool,
     /// Name of the server being edited; `None` while creating a new one.
@@ -1297,6 +1336,9 @@ pub struct AppState {
     pub delete_confirm: bool,
     pub delete_target: Option<String>,
     pub backlinks: Vec<vault::NoteMeta>,
+    /// A note/save/vault change happened while backlinks were not visible; recompute when
+    /// the right panel shows them again (#62).
+    pub backlinks_stale: bool,
     pub note_menu_open: bool,
     pub note_menu_target: Option<String>,
     /// Parsed note bodies keyed by rel path, invalidated by (mtime, size) or explicit clears.
@@ -1415,6 +1457,7 @@ impl AppState {
             delete_confirm: false,
             delete_target: None,
             backlinks: Vec::new(),
+            backlinks_stale: true,
             note_menu_open: false,
             note_menu_target: None,
             body_cache: std::collections::HashMap::new(),
@@ -1476,6 +1519,8 @@ impl AppState {
             }
         }
         let (notes, dirs) = vault::scan(path);
+        // #66: remove abandoned atomic-write temp files from earlier crashes.
+        vault::cleanup_stale_tmp_files(path, std::time::SystemTime::now(), vault::TMP_FILE_MAX_AGE);
         let mut expanded = BTreeSet::new();
         for d in &dirs {
             if !d.contains('/') {
@@ -1515,11 +1560,13 @@ impl AppState {
     pub fn refresh_vault(&mut self) {
         let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
         let (notes, dirs) = vault::scan(&root);
+        vault::cleanup_stale_tmp_files(&root, std::time::SystemTime::now(), vault::TMP_FILE_MAX_AGE);
+        // #70: keep valid cached bodies, drop entries for notes that disappeared.
+        retain_existing_bodies(&mut self.body_cache, &notes);
         if let Some(v) = &mut self.vault {
             v.notes = notes;
             v.dirs = dirs;
         }
-        self.body_cache.clear();
         self.refresh_search();
         if self.git.is_repo {
             self.git.last_commit = crate::git::last_commit_short(&root);
@@ -1540,8 +1587,9 @@ impl AppState {
             return;
         }
         let bodies = self.cached_bodies();
+        let max_hits = self.config.search.effective_max_hits();
         if let Some(v) = &self.vault {
-            self.search.body_hits = search::search_body(&v.notes, &bodies, &q);
+            self.search.body_hits = search::search_body(&v.notes, &bodies, &q, max_hits);
         }
     }
 
@@ -1625,8 +1673,18 @@ impl AppState {
         self.refresh_backlinks();
     }
 
-    /// Recompute backlinks for the active note from disk (called off the view path).
+    /// Mark backlinks dirty; they are only recomputed while the right panel shows them (#62).
     pub fn refresh_backlinks(&mut self) {
+        if self.right_tab != RightTab::Backlinks {
+            self.backlinks_stale = true;
+            return;
+        }
+        self.recompute_backlinks();
+    }
+
+    /// Recompute backlinks for the active note from disk (called off the view path).
+    fn recompute_backlinks(&mut self) {
+        self.backlinks_stale = false;
         let Some(rel) = self.active_tab().map(|t| t.note_path.clone()) else {
             self.backlinks.clear();
             return;
@@ -3997,6 +4055,72 @@ mod ui_robust_tests {
         fs::write(vault_dir.join("外部2.md"), "# 外部2\n").unwrap();
         assert!(!s.check_external_changes(), "dirty tabs must not be refreshed");
         assert!(s.vault.as_ref().unwrap().notes.iter().all(|n| n.rel != "外部2.md"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // --- search / backlinks / body cache (#62 #64 #67 #70) --------------------
+
+    #[test]
+    fn search_config_defaults_and_clamps_max_hits() {
+        let cfg = Config::default();
+        assert_eq!(cfg.search.max_hits, 100);
+        assert_eq!(cfg.search.effective_max_hits(), 100);
+        // Configs written before `search` existed keep the default.
+        let legacy: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.search, SearchConfig::default());
+
+        let mut c = SearchConfig { max_hits: 0 };
+        assert_eq!(c.effective_max_hits(), 1);
+        c.max_hits = 250;
+        assert_eq!(c.effective_max_hits(), 250);
+        c.max_hits = 5000;
+        assert_eq!(c.effective_max_hits(), 1000);
+    }
+
+    #[test]
+    fn backlinks_are_computed_only_while_the_panel_shows_them() {
+        let root = tmp("backlinks-lazy");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(vault_dir.join("目标.md"), "# 目标\n").unwrap();
+        fs::write(vault_dir.join("来源.md"), "链接 [[目标]]\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let mut s = AppState::setup(app_dir, Some(vault_dir));
+        s.right_tab = RightTab::Ai;
+        s.open_note("目标.md");
+        s.refresh_backlinks();
+        assert!(s.backlinks.is_empty(), "hidden panel must not scan the vault");
+        assert!(s.backlinks_stale, "the skipped refresh is remembered");
+
+        s.right_tab = RightTab::Backlinks;
+        s.refresh_backlinks();
+        assert_eq!(
+            s.backlinks.iter().map(|n| n.rel.as_str()).collect::<Vec<_>>(),
+            vec!["来源.md"]
+        );
+        assert!(!s.backlinks_stale);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refresh_vault_prunes_body_cache_for_deleted_notes() {
+        let (root, mut s) = state_with_vault("cache-prune");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "alpha\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "beta\n").unwrap();
+        s.refresh_vault();
+
+        s.search.mode = SearchMode::Body;
+        s.search.query = TextEdit::new("alpha");
+        s.refresh_search();
+        assert!(s.body_cache.contains_key("a.md"));
+        assert!(s.body_cache.contains_key("b.md"));
+
+        fs::remove_file(vault_dir.join("a.md")).unwrap();
+        s.refresh_vault();
+        assert!(!s.body_cache.contains_key("a.md"), "deleted note must leave the cache");
+        assert!(s.body_cache.contains_key("b.md"), "existing note stays cached");
         let _ = fs::remove_dir_all(&root);
     }
 
