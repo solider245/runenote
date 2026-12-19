@@ -1,4 +1,9 @@
 #![deny(unsafe_code)]
+// Windows GUI subsystem: no console window when launched from Explorer/shortcuts/updater.
+// CLI stdout/stderr still works when redirected/piped (CI, scripts, serve > log); an
+// interactive terminal needs a pipe/redirect because we deliberately avoid unsafe FFI
+// to AttachConsole. Test binaries keep the console subsystem so `cargo test` output works.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod ai;
 mod app;

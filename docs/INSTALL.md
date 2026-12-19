@@ -110,3 +110,14 @@ scripts/install/linux.sh --apply --autostart  # 此外写入 systemd 单元
 - README §8「自动更新怎么工作」：`latest.json` manifest、`bin/current|previous|ignored` 指针
 - `docs/serve-hub.md`：`runenote serve` 同步中心与 Hub token 使用
 - `docs/PLAN-v0.3.1-daily-2026-12-19.md` L6/L7：lane 验收与 `runenote sync` CLI（0.3.1+）
+
+
+## Windows 控制台行为（v0.3.1+）
+
+Windows 版 `runenote.exe` 使用 **GUI 子系统**（PE `Subsystem = 2`），从桌面/开始菜单/快捷方式/更新器启动时**不再弹出黑色控制台窗口**；release CI 会校验 PE 子系统。
+
+CLI 子命令（`--version`、`--help`、`serve`、`sync`、`plugins`、`publish`、`init`、`template`）保持原有输出逻辑，但 GUI 子系统没有自动附加控制台：
+
+- **重定向/管道/CI 下输出正常**：`runenote.exe --version > version.txt 2>&1`、`Start-Process -RedirectStandardOutput`、脚本/CI 捕获都能拿到 stdout/stderr；`serve` 建议 `runenote.exe serve ... > hub.log 2>&1` 或交给服务管理器。
+- **直接交互式运行**（在 PowerShell/cmd 里直接敲 `runenote.exe --version`）不会显示文本，因为进程未附加控制台——这是为了保持 `#![deny(unsafe_code)]` 不引入 `AttachConsole` FFI；需要看输出时用重定向或 `| Out-String`/`> out.txt`。
+- GUI 启动（Explorer/快捷方式）不会创建控制台；更新器/计划任务启动旧版控制台 exe 时若还挂着终端窗口，先正常退出 RuneNote（`CloseMainWindow` / 关闭主窗口）再关闭终端窗口，不要直接强关终端导致进程被一起结束。

@@ -6,6 +6,8 @@
 
 ### 日用化迭代
 
+- **Windows GUI 子系统**：`src/main.rs` 加 `#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]`，桌面/快捷方式/更新器启动不再弹控制台黑窗；CLI 输出在重定向/管道下保持正常（交互终端需重定向，文档已说明）；release CI 增加 PE Subsystem=2 守卫；不引入 unsafe。
+
 - **超长文件名原子写修复**（真实 NAS 同步测试发现）：vault/Hub 原子写临时名改为不算目标 basename 的固定短名 `.runenote-tmp-<pid>-<seq>-<nanos>`；旧 `.tmp-*` 清理仍兼容；240+ 字节中文文件名保存与 Hub PUT/GET/DELETE 有回归测试。
 - **AI 对话持久化**：`app_dir/ai-chats.json`（0600 原子写，每篇 200 条上限）按当前笔记保存；启动/切笔记恢复、清空仅删当前条目、损坏/缺失容错、改名迁移。
 - **查找替换**：`⌘F` 查找条新增替换输入、替换当前、全部替换（空替换=删除、Unicode 边界安全、dirty 保存照旧）。
