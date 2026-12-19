@@ -13,6 +13,7 @@ mod log;
 mod hub;
 mod mcp;
 mod notify;
+mod plugins;
 mod search;
 mod skills;
 mod state;
@@ -27,11 +28,30 @@ fn help_text() -> String {
         "RuneNote {ver} — local-first Markdown notes with AI, MCP and skills\n\n\
 USAGE:\n  runenote [--vault <path>]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n\n\
 OPTIONS:\n  --vault <path>   open a vault directory (created only if it is the default vault)\n  -V, --version    print version and exit\n  -h, --help       print this help and exit\n\n\
-SUBCOMMANDS:\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n\n\
+SUBCOMMANDS:\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  plugins          list / validate / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
 ENVIRONMENT:\n  RUNENOTE_APP_DIR  app data directory (config.json / mcp.json / skills / bin)\n  RUNENOTE_VAULT    default vault path when --vault is not given\n  RUNENOTE_HUB_TOKEN / RUNENOTE_HUB_DATA  defaults for `runenote serve` and Hub sync\n\n\
 DEV:\n  --scene <name> --snap <png>   render a headless scene (debug builds)\n",
         ver = state::APP_VERSION
     )
+}
+
+/// True when the first positional argument is a plugin-host subcommand. Global
+/// flags such as `--vault <path>` may come before it (`runenote --vault V plugins list`).
+fn plugin_cli_requested(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--vault" {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--vault=") {
+            i += 1;
+            continue;
+        }
+        return matches!(arg, "plugins" | "publish");
+    }
+    false
 }
 
 fn handle_cli_meta(args: &[String]) -> bool {
@@ -51,6 +71,10 @@ fn main() {
     // `runenote serve …` runs the headless sync hub: no window, no GPU warmup.
     if args.first().map(String::as_str) == Some("serve") {
         std::process::exit(hub::cli_serve(&args[1..]));
+    }
+    // Plugin host CLI: `runenote plugins …` / `runenote publish …` never open a window.
+    if plugin_cli_requested(&args) {
+        std::process::exit(plugins::cli(&args, &state::app_dir()));
     }
     if handle_cli_meta(&args) {
         return;
@@ -112,6 +136,16 @@ mod tests {
             assert!(names.contains(&expected), "missing scene {expected}");
         }
         assert_eq!(names.len(), 14);
+    }
+
+    #[test]
+    fn plugin_cli_dispatch_skips_global_vault_flag() {
+        let args = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<String>>();
+        assert!(crate::plugin_cli_requested(&args(&["plugins", "list"])));
+        assert!(crate::plugin_cli_requested(&args(&["--vault", "/tmp/v", "publish", "x", "n.md"])));
+        assert!(crate::plugin_cli_requested(&args(&["--vault=/tmp/v", "plugins", "list"])));
+        assert!(!crate::plugin_cli_requested(&args(&["--help"])));
+        assert!(!crate::plugin_cli_requested(&args(&["--vault", "/tmp/v"])));
     }
 
     #[test]

@@ -1,0 +1,1476 @@
+//! Plugin host: a plugin is a directory with a `plugin.json` manifest and an
+//! optional subprocess entry point speaking JSON over stdio (protocol v1).
+//!
+//! Layout (see `docs/PLUGIN-FRAMEWORK-PLAN-2026-12-19.md` §3):
+//!
+//! ```text
+//! app_dir/plugins/<id>/plugin.json      manifest (required)
+//! app_dir/plugins/<id>/README.md        docs for humans and AI
+//! app_dir/plugins/<id>/templates/*.md   recipe templates (optional)
+//! app_dir/plugins.json                 {enabled: [ids], bindings: {id: value}}
+//! app_dir/plugin-data/<id>/config.json  per-plugin user config (overrides defaults)
+//! ```
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+/// Protocol major version understood by this host.
+pub const PLUGIN_API: u32 = 1;
+/// Timeout used when the manifest does not set `timeout_secs`.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+/// Upper bound for `timeout_secs` (an hour is plenty for a note action).
+pub const MAX_TIMEOUT_SECS: u64 = 3600;
+
+const ALLOWED_TYPES: [&str; 3] = ["recipe", "publish", "command"];
+const ALLOWED_PERMISSIONS: [&str; 4] = ["vault.read", "vault.write", "net", "process"];
+
+/// One entry of the manifest `config` list. `default` is only a default: the
+/// value a plugin actually receives comes from `plugin-data/<id>/config.json`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ConfigField {
+    #[serde(default)]
+    pub key: String,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub default: Option<serde_json::Value>,
+}
+
+/// `plugins/<id>/plugin.json`. Unknown fields are ignored (forward compatibility).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct PluginManifest {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub api: u32,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub types: Vec<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub config: Vec<ConfigField>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Persisted state in `app_dir/plugins.json`. Missing file = everything off.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct PluginsState {
+    #[serde(default)]
+    pub enabled: Vec<String>,
+    #[serde(default)]
+    pub bindings: BTreeMap<String, serde_json::Value>,
+}
+
+/// A scanned plugin directory: a valid manifest, or the errors that stopped it.
+#[derive(Clone, Debug)]
+pub struct PluginEntry {
+    pub dir: PathBuf,
+    pub manifest: Option<PluginManifest>,
+    pub errors: Vec<String>,
+}
+
+impl PluginEntry {
+    /// Manifest id, falling back to the directory name so an invalid plugin is
+    /// still identifiable in `plugins list`.
+    pub fn id(&self) -> String {
+        self.manifest
+            .as_ref()
+            .map(|m| m.id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| {
+                self.dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            })
+    }
+}
+
+pub fn plugins_dir(app_dir: &Path) -> PathBuf {
+    app_dir.join("plugins")
+}
+
+pub fn plugins_state_path(app_dir: &Path) -> PathBuf {
+    app_dir.join("plugins.json")
+}
+
+pub fn plugin_data_dir(app_dir: &Path, id: &str) -> PathBuf {
+    app_dir.join("plugin-data").join(id)
+}
+
+/// An id is used as a directory name, so keep it to one safe path segment.
+fn valid_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.starts_with('.')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Structural checks shared by [`validate_plugin_dir`]. Returns every problem,
+/// so one run shows the whole list instead of failing one at a time.
+pub fn validate_manifest(manifest: &PluginManifest) -> Vec<String> {
+    let mut errors: Vec<String> = Vec::new();
+    let id = manifest.id.trim();
+    if id.is_empty() {
+        errors.push("id 不能为空".to_string());
+    } else if !valid_plugin_id(id) {
+        errors.push(format!(
+            "id 不安全: {id:?}（只允许字母、数字、.、_、-，且不能以 . 开头）"
+        ));
+    }
+    if manifest.api != PLUGIN_API {
+        errors.push(format!(
+            "不支持的 api 版本: {}（当前只支持 {PLUGIN_API}）",
+            manifest.api
+        ));
+    }
+    let types: Vec<&str> = manifest
+        .types
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if types.is_empty() {
+        errors.push("types 不能为空（recipe/publish/command）".to_string());
+    }
+    for kind in &types {
+        if !ALLOWED_TYPES.contains(kind) {
+            errors.push(format!(
+                "未知插件类型: {kind}（允许 recipe/publish/command）"
+            ));
+        }
+    }
+    let needs_command = types.iter().any(|kind| *kind != "recipe");
+    if needs_command
+        && (manifest.command.is_empty() || manifest.command[0].trim().is_empty())
+    {
+        errors.push("publish/command 插件必须声明非空 command".to_string());
+    }
+    for permission in &manifest.permissions {
+        if !ALLOWED_PERMISSIONS.contains(&permission.as_str()) {
+            errors.push(format!(
+                "未知权限: {permission}（允许 vault.read/vault.write/net/process）"
+            ));
+        }
+    }
+    if let Some(secs) = manifest.timeout_secs {
+        if secs == 0 || secs > MAX_TIMEOUT_SECS {
+            errors.push(format!(
+                "timeout_secs 必须在 1..={MAX_TIMEOUT_SECS} 之间，当前 {secs}"
+            ));
+        }
+    }
+    errors
+}
+
+/// Read and validate `dir/plugin.json`.
+pub fn validate_plugin_dir(dir: &Path) -> Result<PluginManifest, Vec<String>> {
+    let path = dir.join("plugin.json");
+    if !path.is_file() {
+        return Err(vec![format!("缺少 plugin.json: {}", path.display())]);
+    }
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) => return Err(vec![format!("无法读取 plugin.json: {e}")]),
+    };
+    let manifest: PluginManifest = match serde_json::from_str(&text) {
+        Ok(manifest) => manifest,
+        Err(e) => return Err(vec![format!("plugin.json 不是有效 JSON 清单: {e}")]),
+    };
+    let errors = validate_manifest(&manifest);
+    if errors.is_empty() {
+        Ok(manifest)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Scan `app_dir/plugins/*/plugin.json`, sorted by id (directory order breaks
+/// ties). Directories without a manifest are not plugins and are skipped.
+pub fn scan_plugins(app_dir: &Path) -> Vec<PluginEntry> {
+    let root = plugins_dir(app_dir);
+    let Ok(read) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = read
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    let mut entries: Vec<PluginEntry> = Vec::new();
+    for dir in dirs {
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.starts_with('.') || !dir.join("plugin.json").is_file() {
+            continue;
+        }
+        match validate_plugin_dir(&dir) {
+            Ok(manifest) => entries.push(PluginEntry {
+                dir,
+                manifest: Some(manifest),
+                errors: Vec::new(),
+            }),
+            Err(errors) => entries.push(PluginEntry {
+                dir,
+                manifest: None,
+                errors,
+            }),
+        }
+    }
+    entries.sort_by(|a, b| a.id().cmp(&b.id()).then_with(|| a.dir.cmp(&b.dir)));
+    entries
+}
+
+pub fn load_plugins_state(app_dir: &Path) -> PluginsState {
+    fs::read_to_string(plugins_state_path(app_dir))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_plugins_state(app_dir: &Path, state: &PluginsState) -> Result<(), String> {
+    fs::create_dir_all(app_dir).map_err(|e| e.to_string())?;
+    let body = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    // Atomic write (tmp + rename), readable JSON, 0600 like the other app files.
+    crate::state::write_private_file(&plugins_state_path(app_dir), body.as_bytes())
+        .map_err(|e| e.to_string())
+}
+
+pub fn plugin_enabled(state: &PluginsState, id: &str) -> bool {
+    state.enabled.iter().any(|enabled| enabled == id)
+}
+
+/// Turn a plugin on or off and persist the sorted `enabled` list.
+pub fn set_enabled(app_dir: &Path, id: &str, enabled: bool) -> Result<(), String> {
+    let mut state = load_plugins_state(app_dir);
+    state.enabled.retain(|existing| existing != id);
+    if enabled {
+        state.enabled.push(id.to_string());
+        state.enabled.sort();
+        state.enabled.dedup();
+    }
+    save_plugins_state(app_dir, &state)
+}
+
+/// Find a valid plugin by manifest id or directory name.
+pub fn resolve_plugin(app_dir: &Path, id: &str) -> Result<(PathBuf, PluginManifest), String> {
+    for entry in scan_plugins(app_dir) {
+        let dir_name = entry
+            .dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if entry.id() != id && dir_name != id {
+            continue;
+        }
+        if !entry.errors.is_empty() {
+            return Err(format!("插件 {id} 清单无效: {}", entry.errors.join("; ")));
+        }
+        if let Some(manifest) = entry.manifest {
+            return Ok((entry.dir, manifest));
+        }
+    }
+    Err(format!(
+        "找不到插件: {id}（目录 {}）",
+        plugins_dir(app_dir).join(id).display()
+    ))
+}
+
+/// Manifest config defaults overlaid with `plugin-data/<id>/config.json`.
+fn plugin_config(data_dir: &Path, manifest: &PluginManifest) -> Result<serde_json::Value, String> {
+    let mut values = serde_json::Map::new();
+    for field in &manifest.config {
+        if field.key.trim().is_empty() {
+            continue;
+        }
+        if let Some(default) = &field.default {
+            values.insert(field.key.clone(), default.clone());
+        }
+    }
+    let path = data_dir.join("config.json");
+    if path.is_file() {
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
+        let overrides: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("{} 不是有效 JSON: {e}", path.display()))?;
+        match overrides {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    values.insert(key, value);
+                }
+            }
+            _ => {
+                return Err(format!("{} 必须是 JSON 对象", path.display()));
+            }
+        }
+    }
+    Ok(serde_json::Value::Object(values))
+}
+
+/// Spawn `manifest.command` (never through a shell, cwd = plugin dir), write
+/// `input` as JSON on stdin, and return the last non-empty stdout line parsed as
+/// JSON. `config` is filled from the manifest defaults + per-plugin config file.
+pub fn run_plugin(
+    app_dir: &Path,
+    vault: &Path,
+    plugin_dir: &Path,
+    manifest: &PluginManifest,
+    input: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    if manifest.command.is_empty() || manifest.command[0].trim().is_empty() {
+        return Err(format!("插件 {} 没有可执行的 command", manifest.id));
+    }
+    let data_dir = plugin_data_dir(app_dir, &manifest.id);
+    fs::create_dir_all(&data_dir)
+        .map_err(|e| format!("无法创建插件数据目录 {}: {e}", data_dir.display()))?;
+    let config = plugin_config(&data_dir, manifest)?;
+    let mut payload = input.clone();
+    match payload.as_object_mut() {
+        Some(object) => {
+            object.insert("config".to_string(), config);
+        }
+        None => return Err("插件输入必须是 JSON 对象".to_string()),
+    }
+
+    let mut command = Command::new(&manifest.command[0]);
+    command
+        .args(&manifest.command[1..])
+        .current_dir(plugin_dir)
+        .env("RUNENOTE_APP_DIR", app_dir)
+        .env("RUNENOTE_VAULT", vault)
+        .env("RUNENOTE_PLUGIN_ID", &manifest.id)
+        .env("RUNENOTE_PLUGIN_DATA_DIR", &data_dir)
+        .env("RUNENOTE_PLUGIN_API", PLUGIN_API.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("无法启动插件命令 {:?}: {e}", manifest.command[0]))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取插件 stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "无法读取插件 stderr".to_string())?;
+    let stdout_reader = thread::spawn(move || read_all(stdout));
+    let stderr_reader = thread::spawn(move || read_all(stderr));
+
+    let payload_text = serde_json::to_string(&payload)
+        .map_err(|e| format!("无法序列化插件输入: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A plugin may exit before reading everything; that is reported via its
+        // exit status / output, not as a broken-pipe panic here.
+        let _ = stdin.write_all(payload_text.as_bytes());
+        let _ = stdin.flush();
+    }
+
+    let timeout = Duration::from_secs(
+        manifest
+            .timeout_secs
+            .unwrap_or(DEFAULT_TIMEOUT_SECS)
+            .max(1),
+    );
+    let started = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待插件进程失败: {e}"));
+            }
+        }
+        if started.elapsed() >= timeout {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait().ok();
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    let stdout = String::from_utf8_lossy(&stdout_reader.join().unwrap_or_default()).to_string();
+    let stderr = String::from_utf8_lossy(&stderr_reader.join().unwrap_or_default()).to_string();
+    let stderr_suffix = {
+        let summary = summarize_stderr(&stderr);
+        if summary.is_empty() {
+            String::new()
+        } else {
+            format!("：{summary}")
+        }
+    };
+    if timed_out {
+        return Err(format!(
+            "插件执行超时（{} 秒）{stderr_suffix}",
+            timeout.as_secs()
+        ));
+    }
+    let Some(status) = status else {
+        return Err("插件进程状态未知".to_string());
+    };
+
+    let last_line = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if last_line.is_empty() {
+        return Err(format!(
+            "插件没有在 stdout 输出 JSON 结果（{}）{stderr_suffix}",
+            exit_label(&status)
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_str(last_line).map_err(|e| {
+        format!(
+            "插件输出的最后一行不是有效 JSON: {e}{stderr_suffix}"
+        )
+    })?;
+    if value.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+        let message = value
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("插件返回 ok:false");
+        return Err(message.to_string());
+    }
+    if !status.success() {
+        return Err(format!(
+            "插件执行失败（{}）{stderr_suffix}",
+            exit_label(&status)
+        ));
+    }
+    Ok(value)
+}
+
+fn read_all(mut reader: impl Read) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    let _ = reader.read_to_end(&mut buffer);
+    buffer
+}
+
+fn exit_label(status: &std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("退出码 {code}"),
+        None => "被信号终止".to_string(),
+    }
+}
+
+/// Keep only the tail of stderr (last lines, bounded length) for error messages.
+fn summarize_stderr(stderr: &str) -> String {
+    let text = stderr.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let tail = &lines[lines.len().saturating_sub(8)..];
+    let joined = tail.join("\n");
+    let mut summary: String = joined.chars().take(800).collect();
+    if joined.chars().count() > 800 {
+        summary.push('…');
+    }
+    redact_secrets(&summary)
+}
+
+/// Best-effort redaction so a plugin that logs a token does not leak it through
+/// an error message. We never print the environment we pass to plugins.
+fn redact_secrets(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            let sensitive = [
+                "token",
+                "secret",
+                "password",
+                "api_key",
+                "apikey",
+                "authorization",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker));
+            if !sensitive {
+                return line.to_string();
+            }
+            match line.find(|c: char| c == '=' || c == ':') {
+                Some(pos) => format!("{}[redacted]", &line[..=pos]),
+                None => "[redacted]".to_string(),
+            }
+        })
+        .collect::<Vec<String>>()
+        .join("\n")
+}
+
+fn note_full_path(vault: &Path, note_path: &str) -> Result<PathBuf, String> {
+    let raw = Path::new(note_path);
+    if raw.is_absolute() {
+        return Ok(raw.to_path_buf());
+    }
+    let rel = note_path.trim_start_matches("./");
+    crate::vault::note_path(vault, rel).ok_or_else(|| format!("非法笔记路径: {note_path}"))
+}
+
+fn note_display_path(vault: &Path, path: &Path, original: &str) -> String {
+    match path.strip_prefix(vault) {
+        Ok(rel) => rel
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy().to_string())
+            .collect::<Vec<String>>()
+            .join("/"),
+        Err(_) => original.to_string(),
+    }
+}
+
+fn frontmatter_object(content: &str) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (key, value) in crate::vault::parse_frontmatter_fields(content) {
+        map.insert(key, serde_json::Value::String(value));
+    }
+    serde_json::Value::Object(map)
+}
+
+fn note_title(content: &str, path: &Path) -> String {
+    let fields = crate::vault::parse_frontmatter_fields(content);
+    if let Some((_, title)) = fields.iter().find(|(key, _)| key == "title") {
+        if !title.trim().is_empty() {
+            return title.trim().to_string();
+        }
+    }
+    let (_, body) = crate::vault::split_frontmatter(content);
+    for line in body.lines() {
+        let line = line.trim();
+        if let Some(heading) = line.strip_prefix("# ") {
+            if !heading.trim().is_empty() {
+                return heading.trim().to_string();
+            }
+        }
+    }
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "note".to_string())
+}
+
+/// Publish one vault note through an enabled `publish` plugin. Returns the
+/// plugin's output JSON (`ok`, `message`, `url`, `detail`, …).
+pub fn publish_note(
+    app_dir: &Path,
+    vault: &Path,
+    id: &str,
+    note_path: &str,
+    dry_run: bool,
+) -> Result<serde_json::Value, String> {
+    let (dir, manifest) = resolve_plugin(app_dir, id)?;
+    if !manifest.types.iter().any(|kind| kind == "publish") {
+        return Err(format!("插件 {id} 不支持 publish 类型"));
+    }
+    let state = load_plugins_state(app_dir);
+    if !plugin_enabled(&state, &manifest.id) {
+        return Err(format!(
+            "插件未启用: {}（先 runenote plugins enable {}）",
+            manifest.id, manifest.id
+        ));
+    }
+    let path = note_full_path(vault, note_path)?;
+    let content = fs::read_to_string(&path)
+        .map_err(|e| format!("无法读取笔记 {}: {e}", path.display()))?;
+    let input = serde_json::json!({
+        "action": "publish",
+        "note": {
+            "path": note_display_path(vault, &path, note_path),
+            "title": note_title(&content, &path),
+            "content": content,
+            "frontmatter": frontmatter_object(&content),
+        },
+        "dry_run": dry_run,
+    });
+    run_plugin(app_dir, vault, &dir, &manifest, &input)
+}
+
+/// Exercise a plugin without requiring it to be enabled:
+/// recipe checks the directory, publish/command run the protocol with fixtures.
+pub fn test_plugin(
+    app_dir: &Path,
+    vault: &Path,
+    id: &str,
+    dry_run: bool,
+) -> Result<serde_json::Value, String> {
+    let (dir, manifest) = resolve_plugin(app_dir, id)?;
+    let has = |kind: &str| manifest.types.iter().any(|t| t == kind);
+    if has("publish") {
+        let input = serde_json::json!({
+            "action": "publish",
+            "note": {
+                "path": "plugin-test/fixture.md",
+                "title": "Plugin test",
+                "content": "---\nkind: note\ntags: [test]\n---\n\n# Plugin test\n\nFixture body.\n",
+                "frontmatter": {"kind": "note", "tags": "[test]"},
+            },
+            "dry_run": dry_run,
+        });
+        return run_plugin(app_dir, vault, &dir, &manifest, &input);
+    }
+    if has("command") {
+        let input = serde_json::json!({"action": "run", "args": [], "note": null});
+        return run_plugin(app_dir, vault, &dir, &manifest, &input);
+    }
+    if has("recipe") {
+        return test_recipe(&dir, &manifest);
+    }
+    Err(format!("插件 {id} 没有可测试的类型"))
+}
+
+fn test_recipe(dir: &Path, manifest: &PluginManifest) -> Result<serde_json::Value, String> {
+    let readme = dir.join("README.md");
+    if !readme.is_file() {
+        return Err(format!("recipe 插件缺少 README.md: {}", readme.display()));
+    }
+    let mut templates: Vec<String> = Vec::new();
+    if let Ok(read) = fs::read_dir(dir.join("templates")) {
+        for entry in read.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
+                if let Some(name) = path.file_name() {
+                    templates.push(name.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    templates.sort();
+    Ok(serde_json::json!({
+        "ok": true,
+        "id": manifest.id,
+        "types": manifest.types,
+        "templates": templates,
+        "message": if templates.is_empty() { "recipe 插件目录有效（无 templates）" } else { "recipe 插件目录有效" },
+    }))
+}
+
+fn plugins_help() -> String {
+    format!(
+        "RuneNote 插件命令\n\n\
+USAGE:\n  runenote plugins list [--json]\n  runenote plugins validate <dir|id> [--json]\n  runenote plugins test <id> [--dry-run] [--json]\n  runenote plugins enable <id>\n  runenote plugins disable <id>\n  runenote plugins run <id> [--json] [-- <插件参数...>]\n  runenote publish <id> <note-path> [--dry-run] [--json]\n\n\
+OPTIONS:\n  --vault <path>   指定 vault（也可用 RUNENOTE_VAULT，默认 {}）\n  --json           输出 JSON\n  --dry-run        只预览，不真正发布\n",
+        crate::state::default_vault_path().display()
+    )
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|arg| arg == flag)
+}
+
+fn positionals(args: &[String]) -> Vec<&str> {
+    args.iter()
+        .filter(|arg| !arg.starts_with('-'))
+        .map(String::as_str)
+        .collect()
+}
+
+fn print_json(value: &serde_json::Value) {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => println!("{text}"),
+        Err(e) => eprintln!("无法序列化 JSON: {e}"),
+    }
+}
+
+fn error_exit(json: bool, message: &str) -> i32 {
+    if json {
+        print_json(&serde_json::json!({"ok": false, "error": message}));
+    } else {
+        eprintln!("错误: {message}");
+    }
+    1
+}
+
+fn usage_error(message: &str) -> i32 {
+    eprintln!("错误: {message}");
+    2
+}
+
+fn split_global(args: &[String]) -> (Vec<String>, Option<PathBuf>) {
+    let mut rest: Vec<String> = Vec::new();
+    let mut vault: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--vault" {
+            if let Some(value) = args.get(i + 1) {
+                vault = Some(PathBuf::from(value));
+                i += 2;
+                continue;
+            }
+        } else if let Some(value) = arg.strip_prefix("--vault=") {
+            vault = Some(PathBuf::from(value));
+            i += 1;
+            continue;
+        }
+        rest.push(arg.clone());
+        i += 1;
+    }
+    (rest, vault)
+}
+
+fn resolve_vault(vault: Option<PathBuf>) -> PathBuf {
+    vault
+        .or_else(|| {
+            std::env::var("RUNENOTE_VAULT")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(crate::state::default_vault_path)
+}
+
+fn plugin_target_dir(app_dir: &Path, target: &str) -> PathBuf {
+    let by_id = plugins_dir(app_dir).join(target);
+    if by_id.is_dir() {
+        by_id
+    } else {
+        PathBuf::from(target)
+    }
+}
+
+/// CLI entry for `runenote plugins …` and `runenote publish …`. `args` starts
+/// with the subcommand (`plugins` / `publish`); returns the process exit code.
+pub fn cli(args: &[String], app_dir: &Path) -> i32 {
+    let (rest, vault) = split_global(args);
+    let vault = resolve_vault(vault);
+    let Some(first) = rest.first().map(String::as_str) else {
+        eprint!("{}", plugins_help());
+        return 2;
+    };
+    match first {
+        "publish" => cmd_publish(&rest[1..], app_dir, &vault),
+        "plugins" => cmd_plugins(&rest[1..], app_dir, &vault),
+        "help" | "-h" | "--help" => {
+            print!("{}", plugins_help());
+            0
+        }
+        other => {
+            eprintln!("未知子命令: {other}\n");
+            eprint!("{}", plugins_help());
+            2
+        }
+    }
+}
+
+fn cmd_plugins(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprint!("{}", plugins_help());
+        return 2;
+    };
+    let rest = &args[1..];
+    match sub {
+        "list" => cmd_list(rest, app_dir),
+        "validate" => cmd_validate(rest, app_dir),
+        "test" => cmd_test(rest, app_dir, vault),
+        "enable" => cmd_toggle(rest, app_dir, true),
+        "disable" => cmd_toggle(rest, app_dir, false),
+        "run" => cmd_run(rest, app_dir, vault),
+        "help" | "-h" | "--help" => {
+            print!("{}", plugins_help());
+            0
+        }
+        other => {
+            eprintln!("未知 plugins 子命令: {other}\n");
+            eprint!("{}", plugins_help());
+            2
+        }
+    }
+}
+
+fn cmd_list(args: &[String], app_dir: &Path) -> i32 {
+    let json = has_flag(args, "--json");
+    let entries = scan_plugins(app_dir);
+    let state = load_plugins_state(app_dir);
+    if json {
+        let items: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|entry| {
+                let id = entry.id();
+                let enabled = plugin_enabled(&state, &id);
+                match &entry.manifest {
+                    Some(manifest) => serde_json::json!({
+                        "id": &manifest.id,
+                        "name": &manifest.name,
+                        "version": &manifest.version,
+                        "api": manifest.api,
+                        "description": &manifest.description,
+                        "types": &manifest.types,
+                        "permissions": &manifest.permissions,
+                        "enabled": enabled,
+                        "bound": state.bindings.contains_key(&manifest.id),
+                        "valid": true,
+                        "dry_run": manifest.dry_run,
+                        "dir": entry.dir.to_string_lossy(),
+                        "config": manifest.config.iter().map(|field| serde_json::json!({
+                            "key": &field.key,
+                            "type": &field.kind,
+                            "label": &field.label,
+                        })).collect::<Vec<serde_json::Value>>(),
+                    }),
+                    None => serde_json::json!({
+                        "id": id,
+                        "enabled": enabled,
+                        "valid": false,
+                        "errors": &entry.errors,
+                        "dir": entry.dir.to_string_lossy(),
+                    }),
+                }
+            })
+            .collect();
+        print_json(&serde_json::Value::Array(items));
+        return 0;
+    }
+    if entries.is_empty() {
+        println!("没有插件（{}）", plugins_dir(app_dir).display());
+        return 0;
+    }
+    for entry in &entries {
+        let enabled = plugin_enabled(&state, &entry.id());
+        let mark = if enabled { "●" } else { "○" };
+        match &entry.manifest {
+            Some(manifest) => println!(
+                "{mark} {} v{} [{}] {}",
+                manifest.id,
+                manifest.version,
+                manifest.types.join(","),
+                manifest.name
+            ),
+            None => println!("! {} 无效: {}", entry.id(), entry.errors.join("; ")),
+        }
+    }
+    0
+}
+
+fn cmd_validate(args: &[String], app_dir: &Path) -> i32 {
+    let json = has_flag(args, "--json");
+    let Some(target) = positionals(args).first().copied() else {
+        return usage_error("用法: runenote plugins validate <dir|id> [--json]");
+    };
+    let dir = plugin_target_dir(app_dir, target);
+    match validate_plugin_dir(&dir) {
+        Ok(manifest) => {
+            if json {
+                print_json(&serde_json::json!({
+                    "ok": true,
+                    "id": &manifest.id,
+                    "name": &manifest.name,
+                    "version": &manifest.version,
+                    "api": manifest.api,
+                    "types": &manifest.types,
+                    "permissions": &manifest.permissions,
+                }));
+            } else {
+                println!(
+                    "✓ {} v{} api={} types={}",
+                    manifest.id,
+                    manifest.version,
+                    manifest.api,
+                    manifest.types.join(",")
+                );
+            }
+            0
+        }
+        Err(errors) => {
+            if json {
+                print_json(&serde_json::json!({
+                    "ok": false,
+                    "dir": dir.to_string_lossy(),
+                    "errors": errors,
+                }));
+            } else {
+                eprintln!("✗ {} 无效:", dir.display());
+                for error in errors {
+                    eprintln!("  - {error}");
+                }
+            }
+            1
+        }
+    }
+}
+
+fn cmd_test(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
+    let json = has_flag(args, "--json");
+    let dry_run = has_flag(args, "--dry-run");
+    let Some(id) = positionals(args).first().copied() else {
+        return usage_error("用法: runenote plugins test <id> [--dry-run] [--json]");
+    };
+    match test_plugin(app_dir, vault, id, dry_run) {
+        Ok(value) => {
+            if json {
+                print_json(&value);
+            } else {
+                let message = value
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("插件测试通过");
+                println!("✓ {id}: {message}");
+            }
+            0
+        }
+        Err(error) => error_exit(json, &error),
+    }
+}
+
+fn cmd_toggle(args: &[String], app_dir: &Path, enabled: bool) -> i32 {
+    let Some(id) = positionals(args).first().copied() else {
+        return usage_error("用法: runenote plugins enable|disable <id>");
+    };
+    match resolve_plugin(app_dir, id) {
+        Ok((_, manifest)) => match set_enabled(app_dir, &manifest.id, enabled) {
+            Ok(()) => {
+                println!(
+                    "{} {}",
+                    if enabled { "已启用" } else { "已禁用" },
+                    manifest.id
+                );
+                0
+            }
+            Err(error) => error_exit(false, &error),
+        },
+        Err(error) => error_exit(false, &error),
+    }
+}
+
+fn cmd_publish(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
+    let json = has_flag(args, "--json");
+    let dry_run = has_flag(args, "--dry-run");
+    let positional = positionals(args);
+    let (Some(id), Some(note)) = (positional.first().copied(), positional.get(1).copied()) else {
+        return usage_error("用法: runenote publish <id> <note-path> [--dry-run] [--json]");
+    };
+    match publish_note(app_dir, vault, id, note, dry_run) {
+        Ok(value) => {
+            if json {
+                print_json(&value);
+            } else {
+                let message = value
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("发布完成");
+                println!("✓ {message}");
+                if let Some(url) = value.get("url").and_then(serde_json::Value::as_str) {
+                    if !url.is_empty() {
+                        println!("{url}");
+                    }
+                }
+            }
+            0
+        }
+        Err(error) => error_exit(json, &error),
+    }
+}
+
+fn cmd_run(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
+    let json = has_flag(args, "--json");
+    let separator = args.iter().position(|arg| arg == "--");
+    let head = separator.map(|i| &args[..i]).unwrap_or(args);
+    let plugin_args: Vec<String> = separator
+        .map(|i| args[i + 1..].to_vec())
+        .unwrap_or_default();
+    let Some(id) = positionals(head).first().copied() else {
+        return usage_error("用法: runenote plugins run <id> [--json] [-- <插件参数...>]");
+    };
+    let (dir, manifest) = match resolve_plugin(app_dir, id) {
+        Ok(found) => found,
+        Err(error) => return error_exit(json, &error),
+    };
+    if !manifest.types.iter().any(|kind| kind == "command") {
+        return error_exit(json, &format!("插件 {id} 不支持 command 类型"));
+    }
+    let state = load_plugins_state(app_dir);
+    if !plugin_enabled(&state, &manifest.id) {
+        return error_exit(
+            json,
+            &format!("插件未启用: {}（先 runenote plugins enable {}）", manifest.id, manifest.id),
+        );
+    }
+    let input = serde_json::json!({"action": "run", "args": plugin_args, "note": null});
+    match run_plugin(app_dir, vault, &dir, &manifest, &input) {
+        Ok(value) => {
+            if json {
+                print_json(&value);
+            } else {
+                let message = value
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("命令完成");
+                println!("✓ {message}");
+            }
+            0
+        }
+        Err(error) => error_exit(json, &error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn tmp(name: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "runenote-plugins-{name}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(path: &Path, text: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, text).unwrap();
+    }
+
+    fn plugin_dir(app: &Path, id: &str) -> PathBuf {
+        let dir = plugins_dir(app).join(id);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn has_python3() -> bool {
+        Command::new("python3")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    fn mock_plugin(
+        app: &Path,
+        id: &str,
+        script: &str,
+        extra_manifest: &str,
+    ) -> PathBuf {
+        let dir = plugin_dir(app, id);
+        write(
+            &dir.join("plugin.json"),
+            &format!(
+                r#"{{"id":"{id}","name":"{id}","version":"0.1.0","api":1,"types":["publish"],"command":["python3","main.py"]{extra_manifest}}}"#
+            ),
+        );
+        write(&dir.join("main.py"), script);
+        dir
+    }
+
+    const ECHO_SCRIPT: &str = r#"
+import json, sys
+data = json.load(sys.stdin)
+print("noise before the result")
+print(json.dumps({"ok": True, "detail": data}))
+"#;
+
+    #[test]
+    fn manifest_parses_known_fields_and_ignores_unknown() {
+        let app = tmp("manifest-ok");
+        let dir = plugin_dir(&app, "demo");
+        write(
+            &dir.join("plugin.json"),
+            r#"{
+              "id": "demo",
+              "name": "Demo",
+              "version": "1.2.3",
+              "api": 1,
+              "description": "demo plugin",
+              "types": ["publish", "command"],
+              "command": ["python3", "main.py"],
+              "permissions": ["vault.read", "net"],
+              "config": [{"key": "notebook", "type": "string", "label": "Notebook", "default": "03"}],
+              "dry_run": true,
+              "timeout_secs": 12,
+              "future_field": {"ignored": true}
+            }"#,
+        );
+        let manifest = validate_plugin_dir(&dir).unwrap();
+        assert_eq!(manifest.id, "demo");
+        assert_eq!(manifest.version, "1.2.3");
+        assert_eq!(manifest.api, 1);
+        assert_eq!(manifest.types, vec!["publish", "command"]);
+        assert_eq!(manifest.permissions, vec!["vault.read", "net"]);
+        assert_eq!(manifest.config[0].key, "notebook");
+        assert_eq!(manifest.config[0].kind, "string");
+        assert_eq!(
+            manifest.config[0].default,
+            Some(serde_json::Value::String("03".into()))
+        );
+        assert!(manifest.dry_run);
+        assert_eq!(manifest.timeout_secs, Some(12));
+    }
+
+    #[test]
+    fn validate_rejects_bad_id_api_types_command_permissions_timeout() {
+        let app = tmp("manifest-bad");
+        let dir = plugin_dir(&app, "bad");
+        write(
+            &dir.join("plugin.json"),
+            r#"{
+              "id": "../evil",
+              "api": 2,
+              "types": ["recipe", "weird"],
+              "command": [],
+              "permissions": ["vault.delete"],
+              "timeout_secs": 0
+            }"#,
+        );
+        let errors = validate_plugin_dir(&dir).unwrap_err().join("\n");
+        assert!(errors.contains("id 不安全"), "{errors}");
+        assert!(errors.contains("api 版本"), "{errors}");
+        assert!(errors.contains("未知插件类型"), "{errors}");
+        assert!(errors.contains("command"), "{errors}");
+        assert!(errors.contains("未知权限"), "{errors}");
+        assert!(errors.contains("timeout_secs"), "{errors}");
+
+        let empty = PluginManifest {
+            id: String::new(),
+            api: 1,
+            types: vec!["recipe".into()],
+            ..PluginManifest::default()
+        };
+        assert!(validate_manifest(&empty).iter().any(|e| e.contains("id 不能为空")));
+        let recipe_without_command = PluginManifest {
+            id: "recipe-only".into(),
+            api: 1,
+            types: vec!["recipe".into()],
+            ..PluginManifest::default()
+        };
+        assert!(validate_manifest(&recipe_without_command).is_empty());
+    }
+
+    #[test]
+    fn validate_reports_missing_manifest_and_bad_json() {
+        let app = tmp("manifest-files");
+        let missing = plugin_dir(&app, "missing");
+        assert!(validate_plugin_dir(&missing)
+            .unwrap_err()
+            .join(" ")
+            .contains("缺少 plugin.json"));
+
+        let broken = plugin_dir(&app, "broken");
+        write(&broken.join("plugin.json"), "{ not json");
+        assert!(validate_plugin_dir(&broken)
+            .unwrap_err()
+            .join(" ")
+            .contains("不是有效 JSON"));
+    }
+
+    #[test]
+    fn scan_plugins_sorts_by_id_and_keeps_invalid_entries() {
+        let app = tmp("scan-sort");
+        for id in ["b-plugin", "a-plugin", "c-plugin"] {
+            let dir = plugin_dir(&app, id);
+            write(
+                &dir.join("plugin.json"),
+                &format!(r#"{{"id":"{id}","api":1,"types":["recipe"]}}"#),
+            );
+        }
+        let invalid = plugin_dir(&app, "d-invalid");
+        write(
+            &invalid.join("plugin.json"),
+            r#"{"id":"d-invalid","api":9,"types":["recipe"]}"#,
+        );
+        // No manifest: not a plugin, never listed.
+        plugin_dir(&app, "not-a-plugin");
+        // Hidden directories are skipped even with a manifest.
+        let hidden = plugin_dir(&app, ".hidden");
+        write(
+            &hidden.join("plugin.json"),
+            r#"{"id":"hidden","api":1,"types":["recipe"]}"#,
+        );
+
+        let ids: Vec<String> = scan_plugins(&app).into_iter().map(|entry| entry.id()).collect();
+        assert_eq!(ids, vec!["a-plugin", "b-plugin", "c-plugin", "d-invalid"]);
+        assert!(scan_plugins(&app).last().unwrap().manifest.is_none());
+    }
+
+    #[test]
+    fn enable_disable_persists_to_plugins_json() {
+        let app = tmp("state");
+        assert!(load_plugins_state(&app).enabled.is_empty());
+        assert!(load_plugins_state(&app).bindings.is_empty());
+
+        set_enabled(&app, "beta", true).unwrap();
+        set_enabled(&app, "alpha", true).unwrap();
+        let state = load_plugins_state(&app);
+        assert_eq!(state.enabled, vec!["alpha", "beta"]);
+        assert!(plugin_enabled(&state, "alpha"));
+
+        let raw = fs::read_to_string(plugins_state_path(&app)).unwrap();
+        assert!(raw.contains("\"enabled\""));
+        assert!(raw.contains("\"bindings\""));
+
+        set_enabled(&app, "alpha", false).unwrap();
+        let state = load_plugins_state(&app);
+        assert_eq!(state.enabled, vec!["beta"]);
+        assert!(!plugin_enabled(&state, "alpha"));
+    }
+
+    #[test]
+    fn recipe_test_requires_readme_and_lists_templates() {
+        let app = tmp("recipe");
+        let dir = plugin_dir(&app, "recipe-demo");
+        write(
+            &dir.join("plugin.json"),
+            r#"{"id":"recipe-demo","name":"Recipe","version":"0.1.0","api":1,"types":["recipe"]}"#,
+        );
+        write(&dir.join("README.md"), "# Recipe\n");
+        write(&dir.join("templates/b.md"), "# B\n");
+        write(&dir.join("templates/a.md"), "# A\n");
+        write(&dir.join("templates/ignored.txt"), "no\n");
+
+        let result = test_plugin(&app, &app, "recipe-demo", false).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["templates"], serde_json::json!(["a.md", "b.md"]));
+
+        fs::remove_file(dir.join("README.md")).unwrap();
+        let error = test_plugin(&app, &app, "recipe-demo", false).unwrap_err();
+        assert!(error.contains("README.md"), "{error}");
+    }
+
+    #[test]
+    fn publish_sends_note_payload_and_dry_run() {
+        if !has_python3() {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let app = tmp("publish-payload");
+        mock_plugin(
+            &app,
+            "echo-publish",
+            ECHO_SCRIPT,
+            r#","config":[{"key":"notebook","type":"string","label":"Notebook","default":"03"}]"#,
+        );
+        set_enabled(&app, "echo-publish", true).unwrap();
+
+        let vault = tmp("publish-vault");
+        write(
+            &vault.join("reports/competitor.md"),
+            "---\nkind: report\ntitle: 竞品分析\ntags: [competitor, ai]\n---\n\n# Heading\n\nBody text.\n",
+        );
+
+        let output = publish_note(
+            &app,
+            &vault,
+            "echo-publish",
+            "reports/competitor.md",
+            true,
+        )
+        .unwrap();
+        assert_eq!(output["ok"], true);
+        let detail = &output["detail"];
+        assert_eq!(detail["action"], "publish");
+        assert_eq!(detail["note"]["path"], "reports/competitor.md");
+        assert_eq!(detail["note"]["title"], "竞品分析");
+        assert!(detail["note"]["content"].as_str().unwrap().contains("Body text."));
+        assert_eq!(detail["note"]["frontmatter"]["kind"], "report");
+        assert_eq!(detail["note"]["frontmatter"]["tags"], "[competitor, ai]");
+        assert_eq!(detail["config"]["notebook"], "03");
+        assert_eq!(detail["dry_run"], true);
+    }
+
+    #[test]
+    fn publish_requires_enabled_plugin_and_publish_type() {
+        if !has_python3() {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let app = tmp("publish-gates");
+        mock_plugin(&app, "echo-publish", ECHO_SCRIPT, "");
+        let vault = tmp("publish-gates-vault");
+        write(&vault.join("note.md"), "# Note\n");
+
+        let error = publish_note(&app, &vault, "echo-publish", "note.md", true).unwrap_err();
+        assert!(error.contains("未启用"), "{error}");
+
+        set_enabled(&app, "echo-publish", true).unwrap();
+        let dir = plugin_dir(&app, "recipe-only");
+        write(
+            &dir.join("plugin.json"),
+            r#"{"id":"recipe-only","api":1,"types":["recipe"]}"#,
+        );
+        write(&dir.join("README.md"), "# recipe\n");
+        set_enabled(&app, "recipe-only", true).unwrap();
+        let error = publish_note(&app, &vault, "recipe-only", "note.md", true).unwrap_err();
+        assert!(error.contains("不支持 publish"), "{error}");
+    }
+
+    #[test]
+    fn plugin_config_file_overrides_manifest_defaults() {
+        if !has_python3() {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let app = tmp("config-override");
+        mock_plugin(
+            &app,
+            "echo-config",
+            ECHO_SCRIPT,
+            r#","config":[{"key":"notebook","type":"string","default":"03"},{"key":"region","type":"string","default":"cn"}]"#,
+        );
+        set_enabled(&app, "echo-config", true).unwrap();
+        write(
+            &plugin_data_dir(&app, "echo-config").join("config.json"),
+            r#"{"notebook":"99","extra":true}"#,
+        );
+        let vault = tmp("config-override-vault");
+        write(&vault.join("note.md"), "# Note\n");
+
+        let output = publish_note(&app, &vault, "echo-config", "note.md", false).unwrap();
+        let config = &output["detail"]["config"];
+        assert_eq!(config["notebook"], "99");
+        assert_eq!(config["region"], "cn");
+        assert_eq!(config["extra"], true);
+        assert_eq!(output["detail"]["dry_run"], false);
+    }
+
+    #[test]
+    fn plugin_failure_returns_error_with_stderr_summary() {
+        if !has_python3() {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let app = tmp("failure");
+        mock_plugin(
+            &app,
+            "fails-json",
+            r#"
+import json, sys
+json.load(sys.stdin)
+print(json.dumps({"ok": False, "error": "mock boom"}))
+"#,
+            "",
+        );
+        let dir = plugin_dir(&app, "fails-json");
+        let manifest = validate_plugin_dir(&dir).unwrap();
+        let error = run_plugin(
+            &app,
+            &app,
+            &dir,
+            &manifest,
+            &serde_json::json!({"action": "run"}),
+        )
+        .unwrap_err();
+        assert!(error.contains("mock boom"), "{error}");
+
+        mock_plugin(
+            &app,
+            "crashes",
+            r#"
+import sys
+sys.stderr.write("stderr-marker line\n")
+sys.exit(3)
+"#,
+            "",
+        );
+        let dir = plugin_dir(&app, "crashes");
+        let manifest = validate_plugin_dir(&dir).unwrap();
+        let error = run_plugin(
+            &app,
+            &app,
+            &dir,
+            &manifest,
+            &serde_json::json!({"action": "run"}),
+        )
+        .unwrap_err();
+        assert!(error.contains("退出码 3"), "{error}");
+        assert!(error.contains("stderr-marker"), "{error}");
+    }
+
+    #[test]
+    fn plugin_timeout_kills_process() {
+        if !has_python3() {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let app = tmp("timeout");
+        mock_plugin(
+            &app,
+            "sleepy",
+            r#"
+import time
+time.sleep(30)
+"#,
+            r#","timeout_secs":1"#,
+        );
+        let dir = plugin_dir(&app, "sleepy");
+        let manifest = validate_plugin_dir(&dir).unwrap();
+        let started = Instant::now();
+        let error = run_plugin(
+            &app,
+            &app,
+            &dir,
+            &manifest,
+            &serde_json::json!({"action": "run"}),
+        )
+        .unwrap_err();
+        assert!(error.contains("超时"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn last_non_empty_stdout_line_is_parsed() {
+        if !has_python3() {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let app = tmp("last-line");
+        mock_plugin(
+            &app,
+            "noisy",
+            r#"
+import json, sys
+json.load(sys.stdin)
+print("not json")
+print("")
+print(json.dumps({"ok": True, "message": "from the last line"}))
+"#,
+            "",
+        );
+        let dir = plugin_dir(&app, "noisy");
+        let manifest = validate_plugin_dir(&dir).unwrap();
+        let output = run_plugin(
+            &app,
+            &app,
+            &dir,
+            &manifest,
+            &serde_json::json!({"action": "run"}),
+        )
+        .unwrap();
+        assert_eq!(output["message"], "from the last line");
+    }
+}

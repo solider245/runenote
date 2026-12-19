@@ -6,6 +6,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(any(all(unix, not(target_os = "linux")), windows))]
 use std::process::Command;
 
 pub fn lock_path(dir: &Path) -> PathBuf {
