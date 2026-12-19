@@ -11,6 +11,7 @@
   - [ ] `cargo test --bin runenote`（当前基线 330 passed / 3 ignored）
   - [ ] `./scripts/run-acceptance.sh`（15 场景截图 + 密钥扫描）
   - [ ] `./scripts/gen_third_party_licenses.sh --check`
+  - [ ] GUI 测试：`docs/GUI-TESTING.md`（L8 lane 产出，主线合并后确认该文档存在）的 T3/T4 检查项；mac/P16 不可用时标 blocked/skipped，不得以 headless 截图冒充 GUI 结论；证据存档 `out/gui/` 或 `docs/gui-smoke-*.md`。
 - [ ] 想清楚本次版本号与用户可见变更摘要
 
 ## 1. 版本 bump（一个 commit 做完）
