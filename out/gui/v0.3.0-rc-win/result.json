@@ -1,0 +1,22 @@
+﻿{
+    "screenshots":  [
+                        "C:\\Users\\xiebing\\Downloads\\rn-rc\\out3\\01-window.png",
+                        "C:\\Users\\xiebing\\Downloads\\rn-rc\\out3\\02-settings.png"
+                    ],
+    "pid":  21608,
+    "capture":  {
+                    "left":  224,
+                    "width":  1618,
+                    "top":  224,
+                    "height":  1047
+                },
+    "note":  "DPI-aware window screenshot; Ctrl+, sent with SendKeys (best effort)",
+    "window":  {
+                   "left":  224,
+                   "width":  1618,
+                   "top":  224,
+                   "height":  1047
+               },
+    "status":  "PASS",
+    "hwnd":  39718444
+}

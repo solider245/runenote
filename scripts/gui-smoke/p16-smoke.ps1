@@ -47,6 +47,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$ExePath,
     [string]$VaultPath = '',
+    [string]$AppDir = '',
     [string]$OutDir = (Join-Path $env:TEMP 'runenote-gui-smoke'),
     [string]$TaskName = 'RuneNoteGuiSmoke',
     [int]$TimeoutSec = 60,
@@ -108,6 +109,7 @@ $helper = @'
 param(
     [Parameter(Mandatory = $true)][string]$ExePath,
     [string]$VaultPath = '',
+    [string]$AppDir = '',
     [string]$OutDir = '',
     [int]$WaitSec = 45
 )
@@ -131,6 +133,7 @@ public static class RnNative {
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 }
 "@
     Add-Type -TypeDefinition $signature
@@ -139,6 +142,10 @@ public static class RnNative {
     try { [void][RnNative]::SetProcessDpiAwarenessContext([IntPtr]::new(-4)) }
     catch { [void][RnNative]::SetProcessDPIAware() }
 
+    if (-not [string]::IsNullOrWhiteSpace($AppDir)) {
+        New-Item -ItemType Directory -Path $AppDir -Force | Out-Null
+        $env:RUNENOTE_APP_DIR = $AppDir
+    }
     $appArgLine = ''
     if (-not [string]::IsNullOrWhiteSpace($VaultPath)) { $appArgLine = "--vault `"$VaultPath`"" }
     if ($appArgLine) { $proc = Start-Process -FilePath $ExePath -ArgumentList $appArgLine -PassThru }
@@ -180,7 +187,12 @@ public static class RnNative {
     # Best effort: focus the window and press Ctrl+, (Settings shortcut).
     [void][RnNative]::SetForegroundWindow($hwnd)
     Start-Sleep -Milliseconds 400
-    [System.Windows.Forms.SendKeys]::SendWait('^,')
+    # Send Ctrl+, with keybd_event; SendKeys can block indefinitely in a
+    # non-interactive helper hosted by Task Scheduler.
+    [RnNative]::keybd_event(0x11, 0, 0, [UIntPtr]::Zero)
+    [RnNative]::keybd_event(0xBC, 0, 0, [UIntPtr]::Zero)
+    [RnNative]::keybd_event(0xBC, 0, 2, [UIntPtr]::Zero)
+    [RnNative]::keybd_event(0x11, 0, 2, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 900
 
     $shot2 = Join-Path $OutDir '02-settings.png'
@@ -197,7 +209,7 @@ public static class RnNative {
         window      = @{ left = $rect.Left; top = $rect.Top; width = $winWidth; height = $winHeight }
         capture     = @{ left = $capLeft; top = $capTop; width = $capWidth; height = $capHeight }
         screenshots = @($shot1, $shot2)
-        note        = 'DPI-aware window screenshot; Ctrl+, sent with SendKeys (best effort)'
+        note        = 'DPI-aware window screenshot; Ctrl+, sent with keybd_event (best effort)'
     }
 }
 catch {
@@ -214,7 +226,7 @@ Set-Content -LiteralPath $helperPath -Value $helper -Encoding UTF8
 
 $taskArg = "-NoProfile -ExecutionPolicy Bypass -File `"$helperPath`" " +
            "-ExePath `"$ExePath`" -OutDir `"$OutDir`" -WaitSec $TimeoutSec " +
-           "-VaultPath `"$VaultPath`""
+           "-VaultPath `"$VaultPath`" -AppDir `"$AppDir`""
 
 $registered = $false
 $exitCode = $EXIT_BLOCKED
