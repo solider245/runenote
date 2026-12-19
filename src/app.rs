@@ -727,6 +727,18 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         } else if s.find.open {
             s.close_find();
             hit = true;
+        } else if s.git.history_open {
+            s.close_git_history();
+            hit = true;
+        } else if s.mcp_import_open {
+            s.mcp_import_open = false;
+            hit = true;
+        } else if s.skill_preview_open {
+            s.skill_preview_open = false;
+            hit = true;
+        } else if s.skills_import_open {
+            s.skills_import_open = false;
+            hit = true;
         }
         return hit;
     }

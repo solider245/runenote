@@ -83,6 +83,7 @@ fn tab_bar(s: &AppState, k: &Kit) -> El {
         for (i, tab) in s.tabs.iter().enumerate() {
             let active = s.active_tab == Some(i);
             let title = if tab.dirty { format!("● {}", tab.title) } else { tab.title.clone() };
+            let label = crate::state::truncate_title(&title, 26);
             let tab_el = row()
                 .key(format!("tab-{i}"))
                 .h(28.0)
@@ -97,10 +98,12 @@ fn tab_bar(s: &AppState, k: &Kit) -> El {
                     let id = tab.id;
                     move |s: &mut AppState, _p, _tx| s.open_tab_menu(id)
                 })
+                .help(label.clone())
                 .child(
-                    text(title)
+                    text(label)
                         .font(if active { k.ty.ui_medium } else { k.ty.ui })
-                        .color(if active { c.text_base } else { c.text_muted }),
+                        .color(if active { c.text_base } else { c.text_muted })
+                        .truncate(),
                 )
                 .child(
                     row()
@@ -678,6 +681,113 @@ mod tests {
         rt.frame(0.0);
         assert!(!rt.state.find.open, "切换笔记后查找状态被清空");
         assert!(rt.find("find-bar").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #77: empty vault 首屏显示「新建第一篇笔记」CTA，点它能新建笔记。
+    #[test]
+    fn empty_vault_shows_new_first_note_cta() {
+        let root = std::env::temp_dir().join(format!("runenote-view-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        crate::state::save_config(&app_dir, &Config::default()).unwrap();
+        let state = AppState::setup(app_dir, Some(vault));
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.on_key = Some(crate::app::on_key);
+        rt.frame(0.0);
+        assert!(rt.find("empty-no-note").is_some(), "empty vault shows the CTA heading");
+        assert!(rt.find("empty-cta").is_some(), "empty vault shows the CTA line");
+        assert!(rt.find("empty-new-note").is_some(), "empty vault shows the new-note button");
+
+        // Clicking the CTA creates the first note and the empty state goes away.
+        rt.click("empty-new-note");
+        rt.frame(0.0);
+        assert!(rt.find("empty-new-note").is_none(), "empty state replaced after new note");
+        assert_eq!(rt.state.tabs.len(), 1, "a note was created");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #74: Esc 统一关闭所有弹窗/菜单（不误关输入）。
+    #[test]
+    fn esc_closes_all_overlays_and_not_the_editor_input() {
+        let (root, mut rt) = runtime("esc-all");
+        rt.update(|s, _| {
+            s.git.history_open = true;
+            s.mcp_import_open = true;
+            s.skill_preview_open = true;
+            s.skills_import_open = true;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("git-history").is_some());
+        assert!(rt.find("mcp-import").is_some());
+        assert!(rt.find("skill-preview").is_some());
+        assert!(rt.find("skills-import").is_some());
+
+        let esc = || rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::NONE };
+        rt.key(esc());
+        rt.frame(0.0);
+        assert!(!rt.state.git.history_open);
+        assert!(!rt.state.mcp_import_open);
+        assert!(!rt.state.skill_preview_open);
+        assert!(!rt.state.skills_import_open);
+        assert!(rt.find("git-history").is_none());
+        assert!(rt.find("mcp-import").is_none());
+        assert!(rt.find("skill-preview").is_none());
+        assert!(rt.find("skills-import").is_none());
+
+        // The editor input itself is not closed by Esc while nothing is open.
+        assert!(rt.find("editor").is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #78: 长标签标题省略，hover（help）显示完整名。
+    #[test]
+    fn long_tab_title_is_truncated_with_full_name_in_help() {
+        let long = "这是一个非常非常长的笔记标题，肯定超过二十六个字符.md";
+        let (root, mut rt) = runtime("tab-truncate");
+        rt.update(|s, _| {
+            s.tabs[0].title = long.to_string();
+            s.tabs[0].note_path = long.to_string();
+        });
+        rt.frame(0.0);
+        let expected = long.to_string();
+        let help = rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("tab-0"))
+            .and_then(|e| e.help.clone())
+            .unwrap_or_default();
+        assert_eq!(help, expected, "tab carries full-name help tooltip");
+        let visible = rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("tab-0"))
+            .and_then(|e| e.text.clone())
+            .unwrap_or_default();
+        assert!(visible.ends_with('…'), "visible title is truncated: {visible}");
+        assert_ne!(visible, expected);
+    }
+
+    // #78: 标签标题本身不超过上限时不加省略号，help 为空。
+    #[test]
+    fn short_tab_title_keeps_whole_and_no_help() {
+        let (root, mut rt) = runtime("tab-short");
+        rt.update(|s, _| s.tabs[0].title = "笔记.md".to_string());
+        rt.frame(0.0);
+        let visible = rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("tab-0"))
+            .and_then(|e| e.text.clone())
+            .unwrap_or_default();
+        assert_eq!(visible, "笔记.md");
+        let help = rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("tab-0"))
+            .and_then(|e| e.help.clone())
+            .unwrap_or_default();
+        assert!(help.is_empty(), "short title has no tooltip: {help:?}");
         let _ = fs::remove_dir_all(&root);
     }
 }
