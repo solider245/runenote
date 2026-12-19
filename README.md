@@ -145,6 +145,7 @@ Claude Code / Codex / opencode 会自动读取 `AGENTS.md`；也可以直接粘�
 - 首次启动会在 `~/Documents/RuneVault` 建 vault 和 `欢迎.md` / `使用说明.md`。也可以 `--vault <目录>` 指定现有 Obsidian vault。
 - 便携版：把 exe 和 [scripts/portable/](scripts/portable/) 的启动脚本放同一目录，设置 `RUNENOTE_APP_DIR` 让配置跟着文件夹走；「重启更新」会写 `bin/current` 供启动器下次选择版本。
 - 应用数据目录（`config.json` / `mcp.json` / `skills/` / `plugins/` / `plugin-data/` / `plugins.json` / `bin/` / `runenote.log`）：Linux `~/.config/runenote/` · macOS `~/Library/Application Support/RuneNote/` · Windows `%APPDATA%\RuneNote\`；可用 `RUNENOTE_APP_DIR` 覆盖。运行日志在 `runenote.log`（1MB 滚动，`api_key` / token 会打码）。
+- 三端快捷入口与自启：`scripts/install/macos.sh`（`.app` + LaunchAgent）、`scripts/install/windows.ps1`（快捷方式 + 启动器 cmd + AtLogOn 任务）、`scripts/install/linux.sh`（`.desktop` + systemd user timer），默认 dry-run，不写 token、不改 OpenSSH；详见 `docs/INSTALL.md`。
 - 同一个可执行文件还有 CLI 形态：`runenote --version` / `--help` / `--vault <目录>` / `runenote init [--vault <目录>] [--json]`，以及可选的 `runenote serve` 同步中心（无窗口 HTTP 服务，见 §9）。
 
 ## 6. 五分钟上手
