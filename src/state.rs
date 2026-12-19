@@ -634,16 +634,18 @@ pub enum SettingsSection {
     Sync,
     Notify,
     Git,
+    Plugins,
     About,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 6] = [
+    pub const ALL: [SettingsSection; 7] = [
         SettingsSection::General,
         SettingsSection::Ai,
         SettingsSection::Sync,
         SettingsSection::Notify,
         SettingsSection::Git,
+        SettingsSection::Plugins,
         SettingsSection::About,
     ];
     pub fn label(self) -> &'static str {
@@ -653,6 +655,7 @@ impl SettingsSection {
             SettingsSection::Sync => "同步",
             SettingsSection::Notify => "通知 (Telegram)",
             SettingsSection::Git => "Git",
+            SettingsSection::Plugins => "插件",
             SettingsSection::About => "关于",
         }
     }
@@ -929,6 +932,8 @@ pub struct AppState {
     pub skills_import_dir: TextEdit,
     pub skill_preview_open: bool,
     pub skill_preview_text: String,
+    /// Plugin directories scanned from `app_dir/plugins`; refreshed on focus/settings open.
+    pub plugins: Vec<crate::plugins::PluginEntry>,
     pub theme: ThemePref,
     pub sync: SyncState,
     pub manifest: SyncManifest,
@@ -991,6 +996,8 @@ impl AppState {
         let edits = SettingsEdits::from_config(&config);
         let left_width = config.left_width.max(120.0);
         let right_width = config.right_width.max(160.0);
+        // scan once at startup; focus/settings refresh through `reload_plugins`.
+        let plugins = crate::plugins::scan_plugins(&app_dir);
         let mut s = AppState {
             app_dir,
             theme: config.theme,
@@ -1035,6 +1042,7 @@ impl AppState {
             skills_import_dir: TextEdit::new(""),
             skill_preview_open: false,
             skill_preview_text: String::new(),
+            plugins,
             sync: SyncState::default(),
             manifest: SyncManifest::default(),
             notify_result: None,
@@ -1834,6 +1842,27 @@ impl AppState {
         });
     }
 
+    /// Rescan `app_dir/plugins` (startup, window focus, opening settings, manual refresh).
+    /// Deliberately never called per frame.
+    pub fn reload_plugins(&mut self) {
+        self.plugins = crate::plugins::scan_plugins(&self.app_dir);
+    }
+
+    /// Persist one plugin's enabled flag, refresh the list and report the result.
+    pub fn set_plugin_enabled(&mut self, id: &str, enabled: bool) {
+        match crate::plugins::set_enabled(&self.app_dir, id, enabled) {
+            Ok(()) => {
+                self.reload_plugins();
+                self.set_toast(format!(
+                    "{} {}",
+                    if enabled { "已启用插件" } else { "已停用插件" },
+                    id
+                ));
+            }
+            Err(e) => self.set_toast(format!("插件状态保存失败: {e}")),
+        }
+    }
+
     pub fn open_skills_import(&mut self) {
         self.skills_import_dir = TextEdit::new("");
         self.skills_import_open = true;
@@ -2603,7 +2632,10 @@ impl AppState {
                 self.config.theme = self.theme;
                 self.persist_config();
             }
-            "open-settings" => self.settings_open = true,
+            "open-settings" => {
+                self.settings_open = true;
+                self.reload_plugins();
+            }
             "ai-panel" => {
                 self.view = View::Notes;
                 self.right_tab = RightTab::Ai;
@@ -3025,6 +3057,48 @@ mod ui_robust_tests {
         fs::write(vault_dir.join("外部2.md"), "# 外部2\n").unwrap();
         assert!(!s.check_external_changes(), "dirty tabs must not be refreshed");
         assert!(s.vault.as_ref().unwrap().notes.iter().all(|n| n.rel != "外部2.md"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // --- plugins host ---------------------------------------------------------
+
+    #[test]
+    fn settings_sections_include_plugins() {
+        assert_eq!(SettingsSection::ALL.len(), 7);
+        assert!(SettingsSection::ALL.contains(&SettingsSection::Plugins));
+        assert_eq!(SettingsSection::Plugins.label(), "插件");
+    }
+
+    #[test]
+    fn reload_plugins_scans_and_toggle_persists_enabled_state() {
+        let (root, mut s) = state_with_vault("plugins-reload");
+        assert!(s.plugins.is_empty());
+
+        let dir = crate::plugins::plugins_dir(&s.app_dir).join("demo");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("plugin.json"),
+            r#"{"id":"demo","name":"Demo","version":"0.1.0","api":1,"types":["recipe"]}"#,
+        )
+        .unwrap();
+        s.reload_plugins();
+        assert_eq!(s.plugins.len(), 1);
+        assert_eq!(s.plugins[0].id(), "demo");
+        assert!(s.plugins[0].errors.is_empty());
+
+        s.set_plugin_enabled("demo", true);
+        assert!(crate::plugins::load_plugins_state(&s.app_dir)
+            .enabled
+            .contains(&"demo".to_string()));
+        s.set_plugin_enabled("demo", false);
+        assert!(crate::plugins::load_plugins_state(&s.app_dir).enabled.is_empty());
+        assert!(s.toast.as_deref().unwrap_or("").contains("停用"));
+
+        // A broken manifest still shows up (with its errors) instead of vanishing.
+        fs::write(dir.join("plugin.json"), "{ not json").unwrap();
+        s.reload_plugins();
+        assert_eq!(s.plugins.len(), 1);
+        assert!(!s.plugins[0].errors.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 

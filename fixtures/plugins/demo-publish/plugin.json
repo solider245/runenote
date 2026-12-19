@@ -1,0 +1,18 @@
+{
+  "id": "demo-publish",
+  "name": "Demo Publish",
+  "version": "0.1.0",
+  "api": 1,
+  "description": "演示 publish 插件：读取笔记后返回固定的成功 JSON，不访问网络。",
+  "types": ["publish"],
+  "command": ["python3", "main.py"],
+  "permissions": ["vault.read"],
+  "config": [
+    {
+      "key": "notebook",
+      "type": "string",
+      "label": "目标笔记本",
+      "default": "03"
+    }
+  ]
+}

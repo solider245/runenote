@@ -1,0 +1,10 @@
+{
+  "id": "demo-command",
+  "name": "Demo Command",
+  "version": "0.1.0",
+  "api": 1,
+  "description": "演示 command 插件：声明读写 vault 权限，但示例只返回固定 JSON。",
+  "types": ["command"],
+  "command": ["python3", "main.py"],
+  "permissions": ["vault.read", "vault.write"]
+}

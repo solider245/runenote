@@ -1,0 +1,8 @@
+{
+  "id": "demo-recipe",
+  "name": "Demo Recipe",
+  "version": "0.1.0",
+  "api": 1,
+  "description": "演示 recipe 插件：只提供模板和说明，没有运行入口。",
+  "types": ["recipe"]
+}

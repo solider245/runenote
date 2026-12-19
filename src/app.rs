@@ -27,6 +27,7 @@ pub const SCENES: &[(&str, fn(&mut AppState))] = &[
     ("keys-help", scene_keys_help),
     ("focus-mode", scene_focus_mode),
     ("search-empty", scene_search_empty),
+    ("plugins", scene_plugins),
 ];
 
 pub fn spec() -> AppSpec<AppState> {
@@ -260,6 +261,13 @@ fn scene_search_empty(s: &mut AppState) {
     s.search.mode = SearchMode::Body;
     s.search.query = TextEdit::new("zzz-没有这个词");
     s.refresh_search();
+}
+
+fn scene_plugins(s: &mut AppState) {
+    scene_home(s);
+    s.settings_open = true;
+    s.settings_section = SettingsSection::Plugins;
+    s.reload_plugins();
 }
 
 pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
@@ -582,6 +590,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
     if ev.is_command(',') {
         s.settings_open = true;
+        s.reload_plugins();
         return true;
     }
     // #82: ⌘\ toggles focus mode (hides the sidebar and right panel).

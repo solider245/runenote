@@ -120,6 +120,8 @@ fn main() {
         .on_focus(|s: &mut state::AppState, focused: bool, _tx: &mut rune::Tx| {
             if focused {
                 s.request_focus_check();
+                // Plugin dirs edited outside the app show up as soon as we are back.
+                s.reload_plugins();
             }
         })
         .on_close_request(|s: &mut state::AppState, _| {
@@ -139,10 +141,11 @@ mod tests {
         for expected in [
             "home", "preview", "light", "palette", "settings", "ai", "mcp", "skills",
             "sync-settings", "search", "daily", "keys-help", "focus-mode", "search-empty",
+            "plugins",
         ] {
             assert!(names.contains(&expected), "missing scene {expected}");
         }
-        assert_eq!(names.len(), 14);
+        assert_eq!(names.len(), 15);
     }
 
     #[test]

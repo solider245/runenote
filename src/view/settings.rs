@@ -1,6 +1,6 @@
-//! Settings dialog: General, AI, Sync, Notify, Git and About sections.
+//! Settings dialog: General, AI, Sync, Notify, Git, Plugins and About sections.
 
-use rune::{El, col, el, row, text};
+use rune::{El, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, SegmentedControl, Switch, TextInput};
 
 use crate::state::{AppState, SettingsSection, ThemePref, APP_VERSION, RUNE_PINNED_REV};
@@ -40,6 +40,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         SettingsSection::Sync => sync_section(s, k),
         SettingsSection::Notify => notify_section(s, k),
         SettingsSection::Git => git_section(s, k),
+        SettingsSection::Plugins => plugins_section(s, k),
         SettingsSection::About => about_section(s, k),
     };
     let body = row()
@@ -555,6 +556,231 @@ fn git_history_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .child(body)
         .footer(footer)
         .build(k, layer);
+}
+
+/// Plugin manager: each plugin is a card with id/version/types/permissions and an
+/// enable switch; invalid manifests show every validation error instead.
+fn plugins_section(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let dir = crate::plugins::plugins_dir(&s.app_dir);
+    let plugin_state = crate::plugins::load_plugins_state(&s.app_dir);
+    let mut page = col()
+        .w_full()
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(heading(k, "插件"))
+                .child(spacer())
+                .child(
+                    Button::new("刷新")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| {
+                            s.reload_plugins();
+                            s.set_toast("插件列表已刷新");
+                        })
+                        .build(k)
+                        .key("plugins-refresh"),
+                ),
+        )
+        .child(hint(
+            k,
+            &format!(
+                "{} · 安装 = 把插件目录复制到 plugins/；启用状态保存在 plugins.json",
+                dir.display()
+            ),
+        ));
+    if s.plugins.is_empty() {
+        return page.child(
+            col()
+                .key("plugins-empty")
+                .w_full()
+                .padding(16.0)
+                .gap(6.0)
+                .radius(8.0)
+                .fill(c.layer_01)
+                .child(text("还没有安装插件").font(k.ty.ui_medium).color(c.text_base))
+                .child(
+                    text(format!(
+                        "把插件目录复制到 {}（每个插件一个子目录，内含 plugin.json），然后点右上角「刷新」。",
+                        dir.display()
+                    ))
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .wrap()
+                    .wrap_anywhere(),
+                )
+                .child(
+                    text("支持三种类型：recipe（模板）/ publish（发布）/ command（命令）；仓库 fixtures/plugins 下有 3 个示例。")
+                        .font(k.ty.small)
+                        .color(c.text_faint)
+                        .wrap()
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+    for entry in &s.plugins {
+        let id = entry.id();
+        let dir_name = entry
+            .dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| id.clone());
+        let enabled = crate::plugins::plugin_enabled(&plugin_state, &id);
+        let mut card = col()
+            .key(format!("plugin-card-{dir_name}"))
+            .w_full()
+            .padding(10.0)
+            .gap(4.0)
+            .radius(6.0)
+            .fill(c.layer_01);
+        match &entry.manifest {
+            Some(manifest) => {
+                let name = if manifest.name.trim().is_empty() {
+                    id.clone()
+                } else {
+                    manifest.name.clone()
+                };
+                let version = if manifest.version.trim().is_empty() {
+                    "?".to_string()
+                } else {
+                    manifest.version.clone()
+                };
+                let types = if manifest.types.is_empty() {
+                    "未声明".to_string()
+                } else {
+                    manifest.types.join(", ")
+                };
+                let toggle_id = id.clone();
+                card = card
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .gap(8.0)
+                            .child(
+                                text(if enabled { "●" } else { "○" })
+                                    .font(k.ty.small)
+                                    .color(if enabled { c.text_accent } else { c.text_faint }),
+                            )
+                            .child(text(name).font(k.ty.ui_medium).color(c.text_base).truncate())
+                            .child(text(format!("v{version}")).font(k.ty.small).color(c.text_faint))
+                            .child(spacer())
+                            .child(
+                                Button::new(if enabled { "停用" } else { "启用" })
+                                    .variant(if enabled {
+                                        ButtonVariant::Ghost
+                                    } else {
+                                        ButtonVariant::Contrast
+                                    })
+                                    .control_size(ControlSize::Small)
+                                    .on_press(move |s: &mut AppState| {
+                                        s.set_plugin_enabled(&toggle_id, !enabled)
+                                    })
+                                    .build(k)
+                                    .key(format!("plugin-toggle-{dir_name}")),
+                            ),
+                    )
+                    .child(
+                        text(format!("id: {id} · 类型: {types}"))
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .wrap()
+                            .wrap_anywhere(),
+                    );
+                if !manifest.description.trim().is_empty() {
+                    card = card.child(
+                        text(manifest.description.clone())
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .wrap()
+                            .wrap_anywhere(),
+                    );
+                }
+                let permissions = if manifest.permissions.is_empty() {
+                    "无（只能读写自己的目录）".to_string()
+                } else {
+                    manifest.permissions.join(", ")
+                };
+                let risky = manifest.permissions.iter().any(|p| p != "vault.read");
+                card = card.child(
+                    text(format!("权限: {permissions}"))
+                        .font(k.ty.small)
+                        .color(if risky { c.text_accent } else { c.text_faint })
+                        .wrap()
+                        .wrap_anywhere(),
+                );
+                if !manifest.config.is_empty() {
+                    let fields = manifest
+                        .config
+                        .iter()
+                        .map(|field| {
+                            let label = if field.label.trim().is_empty() {
+                                &field.key
+                            } else {
+                                &field.label
+                            };
+                            let kind = if field.kind.trim().is_empty() {
+                                "string"
+                            } else {
+                                &field.kind
+                            };
+                            match &field.default {
+                                Some(default) => format!("{label} ({kind}) = {default}"),
+                                None => format!("{label} ({kind})"),
+                            }
+                        })
+                        .collect::<Vec<String>>()
+                        .join(" · ");
+                    card = card.child(
+                        text(format!("配置（只读）: {fields}"))
+                            .font(k.ty.small)
+                            .color(c.text_faint)
+                            .wrap()
+                            .wrap_anywhere(),
+                    );
+                }
+            }
+            None => {
+                card = card
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .gap(8.0)
+                            .child(text("!").font(k.ty.ui_medium).color(c.text_accent))
+                            .child(
+                                text(format!("{dir_name} 清单无效"))
+                                    .font(k.ty.ui_medium)
+                                    .color(c.text_base)
+                                    .truncate(),
+                            )
+                            .child(spacer())
+                            .child(text("无法启用").font(k.ty.small).color(c.text_faint)),
+                    )
+                    .child(
+                        text(format!("id: {id}"))
+                            .font(k.ty.small)
+                            .color(c.text_muted),
+                    );
+            }
+        }
+        for (i, error) in entry.errors.iter().enumerate() {
+            card = card.child(
+                text(format!("✗ {error}"))
+                    .font(k.ty.small)
+                    .color(c.text_accent)
+                    .wrap()
+                    .wrap_anywhere()
+                    .key(format!("plugin-error-{dir_name}-{i}")),
+            );
+        }
+        page = page.child(card);
+    }
+    page
 }
 
 fn about_section(s: &AppState, k: &Kit) -> El {
