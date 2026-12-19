@@ -71,3 +71,11 @@
 - mac 本机 release 构建实测：单次粘贴只生成 1 个 `assets/pasted-20261220-035813.png`，笔记为完整 `![pasted image](assets/...)`。
 - 同时修了更新 E2E 工具两个实测 bug：macos-update-e2e.sh 阈值 >50MiB→>20MiB；p16-update-e2e.ps1 helper 的 `$error`→`$helperError`（PowerShell 只读自动变量冲突）。
 - v0.3.3 验证：cargo check 0 warnings；cargo test 592 passed / 3 ignored；acceptance 全绿。
+
+
+## 最终发布与三端状态（2026-12-20 04:1x）
+
+- v0.3.2 发布（run `50529193195`，R2 `latest.json` sha `eb1e7ad7…`）后，真实剪贴板测试在 mac 发现重复粘贴 bug；追加修复后发布 **v0.3.3**（tag `81fdfac`，run `50533462580`，R2 `latest.json` sha `fbb2e846…`，`check_release_assets.sh 0.3.3` 全过）。
+- 生产 Hub 升到 0.3.3（备份 `bin/runenote.bak-20261220-032747` / `041040`），omarchy/mac/P16 均在 0.3.3（current，previous=0.3.2）；mac/P16 更新 E2E PASS；三端同步收敛 seq=24、0 conflicts。
+- 真实附件 `assets/sync-check-20261220.png` 三端 sha `64c296a2…`；mac 官方 0.3.3 真实剪贴板 PNG 粘贴单文件/单链接（`out/gui/v0.3.3-paste-mac/`）。
+- Hub 恢复演练（54 文件 sha 一致）+ R2 异地备份（`notes-backup/runenote-hub/runenote-hub-20261220-041319.tar.gz` sha `e9195dfa…`）完成。

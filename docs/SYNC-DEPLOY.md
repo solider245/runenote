@@ -285,3 +285,14 @@ runenote sync --json
 - 回滚生产 Hub：`systemctl --user disable --now runenote-hub.service`；旧二进制备份 `bin/runenote.bak-*` 目前尚无（首次安装），可重新装入旧发布版到 `bin/runenote`；不删 `/vol2/1000/runenote-hub/hub` 数据。
 - 保留测试 Hub 与 `/vol2/1000/runenote-sync-test`；不混用 8790/8787 token。
 - 临时安装/测试目录与脚本已清理（mac `/tmp/rn-install-mac` 等、P16 `Downloads\rn-install-win` / `rn-upd031*`、本地 `/tmp` 下载与 helper）；mac 发起的测试 fixture 清理使用了远程命令的后置步骤，若 `/tmp` 尚有 `rn-*` 残留可按需删除。
+
+
+### 8.5 2026-12-20 04:1x 最终状态（v0.3.3 收口）
+
+- **生产 Hub**：`runenote-hub.service` 现运行官方 **v0.3.3**（`/health` → `{"notes":15,"ok":true,"seq":24,"service":"runenote-hub","version":"0.3.3"}`）；升级备份：`bin/runenote.bak-20261220-032747`（0.3.1）、`bin/runenote.bak-20261220-041040`（0.3.2）；token 复用 0600 未变；测试 Hub 8790 仍未动。
+- **三端**：omarchy/mac/P16 均升级到 **0.3.3**（`bin/current=0.3.3`，`previous` 分别为 0.3.2）；mac/P16 用新 E2E 脚本验证 `0.3.2→0.3.3` 更新 PASS；安装器已更新为动态读 `bin/current`（mac/Linux 启动器 + Linux sync service，均由 `scripts/install/*` 重新 apply）。
+- **同步收敛**：三端 `runenote sync --json` 均 `ok=true / 0 upload / 0 download / 0 conflicts / seq=24`；附件 `assets/sync-check-20261220.png` 三端 sha256 `64c296a2b54ec5e3b5a8349f56247e9b63029625dbe5d487d6c3d8906ed72d16`，Hub 变更列表含该路径。
+- **恢复演练**：从最新备份（当时 `runenote-hub-20261220-031021.tar.gz`，54 个文件）恢复到临时目录，逐文件 sha256 与线上一致，临时端口 8799 `/health` = `notes:14,seq:19`（当时值），未动线上 8787。
+- **异地备份**：最新含图片附件备份 `runenote-hub-20261220-041319.tar.gz` 已上传 `notes-backup/runenote-hub/`，回读 sha256 `e9195dfa7a7cafb8accdd2085901e4857f1f41a81d14531d6e25f33e9e16fcc6` 一致；此前 `031021`（sha `d31d1df2…`）、`014039` 也在该前缀下。
+- **真实剪贴板验证**：mac 隔离实例（官方 0.3.3）系统剪贴板 PNG 粘贴后只生成 1 个 `assets/pasted-20261220-041147.png`，笔记为完整 `![pasted image](assets/pasted-20261220-041147.png)`；预览截图 `out/gui/v0.3.3-paste-mac/01-preview.png`。早期 0.3.2 曾发现重复投递双文件 bug，已在 v0.3.3 修复（root 跳过编辑态 + 同图 6s 幂等）。
+- **遗留**：P16 本地仍保留 4 个历史 `.conflict-*` 副本（Hub 无 conflict 文件）；未删除（遵循不擅自删用户数据）。

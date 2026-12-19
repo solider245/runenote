@@ -1,0 +1,8 @@
+-- files --
+/tmp/rn-paste-vault/未命名.md
+/tmp/rn-paste-vault/assets/pasted-20261220-041147.png
+-- note --
+# 未命名
+
+![pasted image](assets/pasted-20261220-041147.png)-- asset count --
+       1

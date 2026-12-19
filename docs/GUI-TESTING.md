@@ -239,3 +239,11 @@ scripts/gui-smoke/macos-update-e2e.sh --old-version 0.3.0 --new-version 0.3.1 --
 - TailRemote 只在内网使用，别把链接发到公网。
 - P16 计划任务只注册 / 注销自己的任务名，不修改系统 OpenSSH 配置。
 - 本 lane 环境是 Linux，**没有** mac / P16 的可执行权限：`macos.sh` 在非 Darwin 上直接 SKIPPED；`p16-smoke.ps1` 只做了静态审查，未在 P16 实跑。任何「已在 mac/P16 通过」的结论都必须附真实截图与命令输出。
+
+
+### 3.6 v0.3.2 / v0.3.3 发布与更新验证（2026-12-20）
+
+- **v0.3.2**：tag `v0.3.2`（`68c4473`）；Release run `50529193195` success；`check_release_assets.sh 0.3.2` 全过；R2 latest.json sha `eb1e7ad7…`。mac `0.3.1→0.3.2` E2E PASS（用 `macos-update-e2e.sh`，首次暴露 >50MiB 阈值对 43MiB mac 资产误判，已改 >20MiB）；P16 隔离 `0.3.1→0.3.2` E2E PASS（`p16-update-e2e.ps1`，首次暴露 helper `$error` 与 PowerShell 只读自动变量冲突，改名 `$helperError`）；实际 P16 用官方 exe 切换并验证 VBS 任务启动。
+- **v0.3.3**：tag `v0.3.3`（`81fdfac`）；Release run `50533462580` success；`check_release_assets.sh 0.3.3` 全过；R2 latest.json sha `fbb2e846…`。mac `0.3.2→0.3.3` E2E PASS（current=0.3.3, previous=0.3.2, pid 71183，`out/gui/v0.3.3-update-mac/`）；P16 隔离 `0.3.2→0.3.3` E2E PASS（click 978,1118，old 13812 → new 28888，`out/gui/v0.3.3-update-p16/`），正式 bin 已换装 0.3.3。
+- **真实剪贴板**：0.3.2 在 mac 隔离实例发现一次粘贴生成 2 个 `assets/pasted-*.png` 且 Markdown 链接嵌套；0.3.3 修复后用官方 0.3.3 隔离实例复测：只生成 1 个 `pasted-20261220-041147.png`，Markdown 完整（`out/gui/v0.3.3-paste-mac/01-preview.png`、`paste-result.txt`）。Linux GUI 点击更新 E2E 未重跑（手工换二进制 + current，timer/service 已核实成功）。
+- 三端同步最终收敛：omarchy/mac/P16 均 0.3.3，`seq=24`，`0 uploaded / 0 downloaded / 0 conflicts`。

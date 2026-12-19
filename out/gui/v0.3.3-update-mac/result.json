@@ -1,0 +1,20 @@
+{
+  "status": "PASS",
+  "platform": "macos",
+  "old_version": "0.3.2",
+  "new_version": "0.3.3",
+  "current": "0.3.3",
+  "previous": "0.3.2",
+  "click": {
+    "x": 1017,
+    "y": 859,
+    "rel_x": 0.545,
+    "rel_y": 0.984,
+    "window": { "x": 320, "y": 72, "width": 1280, "height": 800 }
+  },
+  "pid": { "old": 69575, "new": 71183 },
+  "screenshots": [ "/tmp/rn-upd033/01-before-click.png", "/tmp/rn-upd033/02-after-click.png" ],
+  "error": "",
+  "app_dir": "/Users/xiebing/Library/Application Support/RuneNote",
+  "timestamp": "2026-12-19T20:11:25Z"
+}

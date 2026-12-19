@@ -9,7 +9,9 @@
 - 新增单测 `duplicate_image_paste_is_deduped_within_window`；mac 隔离实例真实系统剪贴板 PNG 粘贴实测：只生成 1 个 `assets/pasted-YYYYMMDD-HHMMSS.png`，Markdown 链接完整（`![pasted image](assets/...)`）；
 - `scripts/gui-smoke/macos-update-e2e.sh` 下载阈值从写死 >50MiB 改为 >20MiB（mac 资产约 43MiB，旧阈值会误判超时）；`scripts/gui-smoke/p16-update-e2e.ps1` helper 的 `$error` 变量改名 `$helperError`（避免 PowerShell 只读自动变量冲突）。
 
-基线：`cargo test` **592 passed / 3 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（15 场景 + 插件 CLI 冒烟 + secret scan）。
+基线：`cargo test` **592 passed / 3 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（15 场景 + 插件 CLI 冒烟 + secret scan，275 秒）。
+
+- 发布与落机：tag `v0.3.3`；Release run `50533462580` 成功；`check_release_assets.sh 0.3.3` 全过；R2 `runenote-release` 同步（latest.json sha `fbb2e846…`）；生产 Hub 与 omarchy/mac/P16 全部升级到 0.3.3；mac/P16 更新 E2E（0.3.2→0.3.3）PASS；三端同步收敛 `seq=24`（0 upload/0 download/0 conflicts）；真实附件 `assets/sync-check-20261220.png` 三端 sha `64c296a2…`；mac 真实剪贴板 PNG 粘贴只生成 1 个 `assets/pasted-20261220-041147.png` 与 1 条完整 Markdown。
 
 ## v0.3.2 — 2026-12-20
 
