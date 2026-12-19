@@ -1,8 +1,8 @@
 # Changelog
 
-## 未发布 — v0.3.1 日用化（2026-12-19）
+## v0.3.1 — 2026-12-19
 
-基线：`cargo test` 524 passed / 3 ignored；`scripts/run-acceptance.sh` 全绿（15 场景，213 秒）。
+基线：`cargo test` 524 passed / 3 ignored；`scripts/run-acceptance.sh` 全绿（15 场景，261 秒）。
 
 ### 日用化迭代
 
