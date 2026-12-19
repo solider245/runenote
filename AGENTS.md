@@ -7,10 +7,10 @@ This file is for any coding agent taking over the repo.
 
 - Read `README.md` (Chinese; `README.en.md` for English) and `CHANGELOG.md`.
   `BRIEF.md` and `REPORT.md` are v0.1 historical snapshots — `CHANGELOG.md` is current.
-- Run `RUSTUP_TOOLCHAIN=1.99.1 cargo test --bin runenote` (expect **255 passed**, 3 ignored).
+- Run `RUSTUP_TOOLCHAIN=1.99.1 cargo test --bin runenote` (expect **285 passed**, 3 ignored).
 - `cargo check --bin runenote` must stay at **0 warnings**.
 - `cargo clippy --bin runenote` is recorded, not enforced (0.2.x baseline: 47 warnings); don't add new ones.
-- Version is `0.2.0` (see `CHANGELOG.md`); `THIRD_PARTY_LICENSES.md` must match `Cargo.lock`
+- Version is `0.2.1` (see `CHANGELOG.md`; plugin framework is unreleased); `THIRD_PARTY_LICENSES.md` must match `Cargo.lock`
   (`./scripts/gen_third_party_licenses.sh --check`).
 
 ## Ground rules
@@ -24,7 +24,8 @@ This file is for any coding agent taking over the repo.
   `cargo run -- --vault fixtures/vault --scene home --snap out/01-home.png`
   (v0.1 scenes: `home`, `preview`, `light`, `palette`, `settings`, `ai`, `mcp`, `skills`,
   `sync-settings`, `search`, `daily`; v0.2 scenes: `keys-help`, `focus-mode`,
-  `search-empty` — optional in `scripts/run-acceptance.sh` until they exist).
+  `search-empty`; plugin framework scene: `plugins` — all 15 are rendered by
+  `scripts/run-acceptance.sh`).
 - Formatting config lives in `rustfmt.toml` / `.editorconfig`; `cargo fmt --check` is not a
   CI gate, and lanes must not reformat shared files (`src/state.rs`, `src/view/settings.rs`).
 - CI (`.github/workflows/ci.yml`): `test` (check + test + license freshness), `clippy`
@@ -47,8 +48,11 @@ This file is for any coding agent taking over the repo.
 - `src/mcp.rs` — `mcp.json` IO (unknown fields preserved) + stdio JSON-RPC connection test.
 - `src/skills.rs` — `skills/*.md` and `skills/<slug>/SKILL.md` scanning/saving.
 - `src/sync.rs` — self-implemented S3 SigV4 two-way sync, conflict copies, manifest.
+- `src/plugins.rs` — plugin host (manifest v1, `plugins list|validate|test|enable|disable|run`, `publish`, subprocess JSON stdio, output cap/timeout, `plugin-data` config).
+- `src/templates.rs` — AI-first frontmatter `kind`, 9 built-in templates, template discovery/rendering, `runenote template list|show|new`.
 - `src/update.rs` — portable self-update: manifest, sha256 download, `bin/current|previous|ignored` pointers.
-- `src/main.rs` — CLI (`--version`, `--help`, `--vault`), window setup.
+- `src/main.rs` — CLI (`--version`, `--help`, `--vault`, `serve`, `template`, `plugins`, `publish`), window setup.
+- Plugin framework plan/recipes/reference plugins: `docs/PLUGIN-FRAMEWORK-PLAN-2026-12-19.md`, `docs/recipes/`, `examples/plugins/`, fixtures in `fixtures/plugins/`.
 
 ## Good next steps (pick something small and verifiable)
 

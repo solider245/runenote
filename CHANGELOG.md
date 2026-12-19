@@ -2,7 +2,7 @@
 
 ## 未发布 — 插件框架 P1/P2（2026-12-19）
 
-插件框架 P1/P2 合并（未发布，版本号待定）。基线：`cargo test` 282 passed / 3 ignored；
+插件框架 P1/P2 合并（未发布，版本号待定）。基线：`cargo test` 285 passed / 3 ignored；
 `scripts/run-acceptance.sh` 全绿（15 场景）。
 
 ### AI-first 文本协议与模板
@@ -35,7 +35,7 @@
 
 ### 验证
 
-- `cargo test`：282 passed / 3 ignored。
+- `cargo test`：285 passed / 3 ignored。
 - `scripts/run-acceptance.sh`：全绿（15 场景）。
 
 ## v0.2.1 — 2026-12-19
