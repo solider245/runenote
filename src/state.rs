@@ -1485,6 +1485,9 @@ pub struct AppState {
     /// Pending per-plugin config edits keyed by `"{id}:{key}"`. Seeded from
     /// `effective_plugin_config` values and flushed by `save_plugin_config_for`.
     pub plugin_config_edits: BTreeMap<String, TextEdit>,
+    /// Plugin id whose enable action waits for the user to confirm its
+    /// permissions (inline block in settings → plugins). None = no pending ask.
+    pub plugin_enable_confirm: Option<String>,
     pub theme: ThemePref,
     pub sync: SyncState,
     pub manifest: SyncManifest,
@@ -1616,6 +1619,7 @@ impl AppState {
             skill_preview_text: String::new(),
             plugins,
             plugin_config_edits: BTreeMap::new(),
+            plugin_enable_confirm: None,
             sync: SyncState::default(),
             manifest: SyncManifest::default(),
             notify_result: None,
@@ -2740,6 +2744,13 @@ impl AppState {
     pub fn reload_plugins(&mut self) {
         self.plugins = crate::plugins::scan_plugins(&self.app_dir);
         self.ensure_plugin_config_edits();
+        // A pending confirmation for a plugin that disappeared (uninstalled
+        // outside the app) must not linger and enable something later.
+        if let Some(id) = &self.plugin_enable_confirm {
+            if !self.plugins.iter().any(|entry| entry.id() == *id) {
+                self.plugin_enable_confirm = None;
+            }
+        }
     }
 
     /// Seed `plugin_config_edits` from effective config values for every plugin
@@ -2889,6 +2900,40 @@ impl AppState {
             }
             Err(e) => self.set_toast(format!("插件状态保存失败: {e}")),
         }
+    }
+
+    /// Toggle from the settings UI. Enabling a plugin that declares anything
+    /// beyond `vault.read` opens an inline confirmation instead of persisting
+    /// immediately; disabling (and safe plugins) apply right away.
+    pub fn request_plugin_toggle(&mut self, id: &str, enabled: bool) {
+        if !enabled {
+            self.plugin_enable_confirm = None;
+            self.set_plugin_enabled(id, false);
+            return;
+        }
+        let permissions = self
+            .plugins
+            .iter()
+            .find(|entry| entry.id() == id)
+            .and_then(|entry| entry.manifest.as_ref())
+            .map(|manifest| manifest.permissions.clone())
+            .unwrap_or_default();
+        if crate::plugins::requires_permission_confirmation(&permissions) {
+            self.plugin_enable_confirm = Some(id.to_string());
+        } else {
+            self.plugin_enable_confirm = None;
+            self.set_plugin_enabled(id, true);
+        }
+    }
+
+    pub fn confirm_plugin_enable(&mut self) {
+        if let Some(id) = self.plugin_enable_confirm.take() {
+            self.set_plugin_enabled(&id, true);
+        }
+    }
+
+    pub fn cancel_plugin_enable(&mut self) {
+        self.plugin_enable_confirm = None;
     }
 
     pub fn open_skills_import(&mut self) {
@@ -5064,6 +5109,90 @@ mod ui_robust_tests {
             .as_deref()
             .unwrap_or("")
             .contains("保存插件配置失败"));
+    }
+
+    fn plugin_manifest_with_permissions(
+        id: &str,
+        permissions: &[&str],
+    ) -> crate::plugins::PluginManifest {
+        crate::plugins::PluginManifest {
+            id: id.into(),
+            name: id.into(),
+            version: "0.1.0".into(),
+            api: 1,
+            types: vec!["recipe".into()],
+            permissions: permissions.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn enabling_sensitive_plugin_waits_for_confirmation() {
+        let (_root, mut s) = state_with_vault("plugin-perm-confirm");
+        let app = s.app_dir.clone();
+        write_plugin_manifest(
+            &app,
+            "net-demo",
+            &plugin_manifest_with_permissions("net-demo", &["vault.read", "net"]),
+        );
+        s.reload_plugins();
+
+        s.request_plugin_toggle("net-demo", true);
+        assert_eq!(s.plugin_enable_confirm.as_deref(), Some("net-demo"));
+        assert!(
+            !crate::plugins::plugin_enabled(
+                &crate::plugins::load_plugins_state(&app).unwrap(),
+                "net-demo"
+            ),
+            "must not enable before the user confirms"
+        );
+
+        s.confirm_plugin_enable();
+        assert!(s.plugin_enable_confirm.is_none());
+        assert!(crate::plugins::plugin_enabled(
+            &crate::plugins::load_plugins_state(&app).unwrap(),
+            "net-demo"
+        ));
+    }
+
+    #[test]
+    fn cancelling_permission_confirmation_keeps_plugin_disabled() {
+        let (_root, mut s) = state_with_vault("plugin-perm-cancel");
+        let app = s.app_dir.clone();
+        write_plugin_manifest(
+            &app,
+            "proc-demo",
+            &plugin_manifest_with_permissions("proc-demo", &["process"]),
+        );
+        s.reload_plugins();
+
+        s.request_plugin_toggle("proc-demo", true);
+        assert!(s.plugin_enable_confirm.is_some());
+        s.cancel_plugin_enable();
+        assert!(s.plugin_enable_confirm.is_none());
+        assert!(!crate::plugins::plugin_enabled(
+            &crate::plugins::load_plugins_state(&app).unwrap(),
+            "proc-demo"
+        ));
+    }
+
+    #[test]
+    fn safe_plugin_enables_without_confirmation() {
+        let (_root, mut s) = state_with_vault("plugin-perm-safe");
+        let app = s.app_dir.clone();
+        write_plugin_manifest(
+            &app,
+            "read-demo",
+            &plugin_manifest_with_permissions("read-demo", &["vault.read"]),
+        );
+        s.reload_plugins();
+
+        s.request_plugin_toggle("read-demo", true);
+        assert!(s.plugin_enable_confirm.is_none());
+        assert!(crate::plugins::plugin_enabled(
+            &crate::plugins::load_plugins_state(&app).unwrap(),
+            "read-demo"
+        ));
     }
 
     // --- #44 快速切换：最近打开笔记 ---------------------------------------------

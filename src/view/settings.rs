@@ -829,7 +829,7 @@ fn plugins_section(s: &AppState, k: &Kit) -> El {
                                     })
                                     .control_size(ControlSize::Small)
                                     .on_press(move |s: &mut AppState| {
-                                        s.set_plugin_enabled(&toggle_id, !enabled)
+                                        s.request_plugin_toggle(&toggle_id, !enabled)
                                     })
                                     .build(k)
                                     .key(format!("plugin-toggle-{dir_name}")),
@@ -856,7 +856,9 @@ fn plugins_section(s: &AppState, k: &Kit) -> El {
                 } else {
                     manifest.permissions.join(", ")
                 };
-                let risky = manifest.permissions.iter().any(|p| p != "vault.read");
+                let risky = crate::plugins::requires_permission_confirmation(
+                    &manifest.permissions,
+                );
                 card = card.child(
                     text(format!("权限: {permissions}"))
                         .font(k.ty.small)
@@ -864,6 +866,60 @@ fn plugins_section(s: &AppState, k: &Kit) -> El {
                         .wrap()
                         .wrap_anywhere(),
                 );
+                if s.plugin_enable_confirm.as_deref() == Some(id.as_str()) {
+                    card = card.child(
+                        col()
+                            .key(format!("plugin-enable-confirm-{dir_name}"))
+                            .w_full()
+                            .padding(8.0)
+                            .gap(6.0)
+                            .radius(6.0)
+                            .fill(c.layer_02)
+                            .child(
+                                text(format!("启用 {id} 前请确认权限"))
+                                    .font(k.ty.ui_medium)
+                                    .color(c.text_base),
+                            )
+                            .child(
+                                text(format!(
+                                    "该插件声明了敏感权限: {permissions}。确认后它才能在运行时使用这些能力；取消则保持停用。"
+                                ))
+                                .font(k.ty.small)
+                                .color(c.text_muted)
+                                .wrap()
+                                .wrap_anywhere(),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .gap(8.0)
+                                    .child(
+                                        Button::new("确认启用")
+                                            .variant(ButtonVariant::Contrast)
+                                            .control_size(ControlSize::Small)
+                                            .on_press(|s: &mut AppState| {
+                                                s.confirm_plugin_enable()
+                                            })
+                                            .build(k)
+                                            .key(format!(
+                                                "plugin-enable-confirm-ok-{dir_name}"
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("取消")
+                                            .variant(ButtonVariant::Ghost)
+                                            .control_size(ControlSize::Small)
+                                            .on_press(|s: &mut AppState| {
+                                                s.cancel_plugin_enable()
+                                            })
+                                            .build(k)
+                                            .key(format!(
+                                                "plugin-enable-confirm-cancel-{dir_name}"
+                                            )),
+                                    ),
+                            ),
+                    );
+                }
                 if !manifest.config.is_empty() {
                     for field in &manifest.config {
                         let label = if field.label.trim().is_empty() {
