@@ -895,6 +895,40 @@ mod tests {
         assert_ne!(visible, expected);
     }
 
+    // #50: hovering a preview link records an external URL in AppState; internal wikilinks
+    // and leaving the window clear it. Click behaviour stays on `on_link`.
+    #[test]
+    fn preview_link_hover_records_external_url_only() {
+        let (root, mut rt) = runtime("link-hover");
+        rt.update(|s, _| {
+            let idx = s.active_tab.expect("a note is open after the first scan");
+            s.tabs[idx].mode = EditorMode::Preview;
+            s.tabs[idx].draft = "[外链](https://example.com/docs) 与 [[b]]\n".into();
+        });
+        rt.frame(0.0);
+
+        let (x, y) = rt.find("https://example.com/docs").expect("external link rendered");
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.link_hover.as_deref(), Some("https://example.com/docs"));
+
+        // Moving to the internal wikilink clears the external hover.
+        let (x, y) = rt.find("runenote://wikilink/b").expect("wikilink rendered");
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.link_hover, None, "internal links get no hover target");
+
+        // ...and so does leaving the window.
+        let (x, y) = rt.find("https://example.com/docs").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.link_hover.is_some());
+        rt.pointer_leave();
+        rt.frame(0.0);
+        assert_eq!(rt.state.link_hover, None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // #78: 标签标题本身不超过上限时不加省略号，help 为空。
     #[test]
     fn short_tab_title_keeps_whole_and_no_help() {

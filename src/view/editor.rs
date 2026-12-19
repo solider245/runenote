@@ -210,6 +210,10 @@ pub fn build(s: &AppState, k: &Kit, window_width: f32, dark: bool) -> El {
                             let md = wikilinks_to_markdown(source);
                             let el = Markdown::new(md)
                                 .on_link(|s: &mut AppState, url| s.handle_link(url))
+                                // #50: remember the hovered external link (click unchanged).
+                                .on_link_hover(|s: &mut AppState, url, _rect, _tx| {
+                                    s.set_link_hover(url)
+                                })
                                 .build(k)
                                 .key("preview");
                             s.preview_cache.borrow_mut().insert(key, source.to_string(), el.clone());
