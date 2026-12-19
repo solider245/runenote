@@ -530,6 +530,8 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
                     s.ai.messages.push(AiMessage::error(err.clone()));
                     s.notify_event(NotifyEvent::AiError, err);
                 }
+                // Completed (or failed) reply: persist this note's conversation.
+                s.flush_ai_chat();
                 changed = true;
             }
         }

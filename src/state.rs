@@ -570,6 +570,19 @@ pub fn sync_state_path(dir: &Path) -> PathBuf {
     dir.join("sync-state.json")
 }
 
+/// Per-note AI conversations (`{ "<note-rel>": [AiMessage, …] }`).
+pub fn ai_chats_path(dir: &Path) -> PathBuf {
+    dir.join("ai-chats.json")
+}
+
+/// Messages kept per note; the oldest are dropped so one long chat cannot grow the file
+/// without bound.
+pub const AI_CHAT_MAX_MESSAGES: usize = 200;
+
+/// Conversation key used while no note is open. The empty string is never a valid note rel,
+/// so this cannot collide with a real note and the chat is not lost when all tabs close.
+pub const AI_CHAT_UNBOUND_KEY: &str = "";
+
 /// Reveal `target` in the OS file manager (`open` / `explorer` / `xdg-open`). The spawn is
 /// fire-and-forget; only a failure to launch the launcher itself is reported.
 pub fn open_in_file_manager(target: &Path) -> Result<(), String> {
@@ -682,6 +695,49 @@ pub fn save_config(dir: &Path, cfg: &Config) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     write_private_file(&config_path(dir), text.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Drop empty placeholder bubbles and keep only the newest [`AI_CHAT_MAX_MESSAGES`].
+fn sanitize_ai_messages(messages: &mut Vec<AiMessage>) {
+    messages.retain(|m| !m.content.is_empty() || !m.reasoning.is_empty() || m.error);
+    if messages.len() > AI_CHAT_MAX_MESSAGES {
+        messages.drain(..messages.len() - AI_CHAT_MAX_MESSAGES);
+    }
+}
+
+/// Read `app_dir/ai-chats.json`. A missing file, invalid JSON or one broken conversation is
+/// silently ignored, so a damaged file never blocks startup or loses the other notes' chats.
+pub fn load_ai_chats(dir: &Path) -> BTreeMap<String, Vec<AiMessage>> {
+    let path = ai_chats_path(dir);
+    tighten_private_permissions(&path, dir);
+    let Ok(text) = fs::read_to_string(&path) else { return BTreeMap::new() };
+    let Ok(serde_json::Value::Object(entries)) = serde_json::from_str(&text) else {
+        return BTreeMap::new();
+    };
+    let mut chats = BTreeMap::new();
+    for (key, value) in entries {
+        let Ok(mut messages) = serde_json::from_value::<Vec<AiMessage>>(value) else { continue };
+        sanitize_ai_messages(&mut messages);
+        if !messages.is_empty() {
+            chats.insert(key, messages);
+        }
+    }
+    chats
+}
+
+/// Atomically write `ai-chats.json` with owner-only permissions (0600 on Unix).
+pub fn save_ai_chats(dir: &Path, chats: &BTreeMap<String, Vec<AiMessage>>) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let cleaned: BTreeMap<String, Vec<AiMessage>> = chats
+        .iter()
+        .filter_map(|(key, messages)| {
+            let mut messages = messages.clone();
+            sanitize_ai_messages(&mut messages);
+            (!messages.is_empty()).then(|| (key.clone(), messages))
+        })
+        .collect();
+    let text = serde_json::to_string_pretty(&cleaned).map_err(|e| e.to_string())?;
+    write_private_file(&ai_chats_path(dir), text.as_bytes()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1855,6 +1911,10 @@ pub struct AppState {
     pub edits: SettingsEdits,
     pub view: View,
     pub ai: AiState,
+    /// Per-note AI conversations, persisted to `app_dir/ai-chats.json`.
+    pub ai_chats: BTreeMap<String, Vec<AiMessage>>,
+    /// Note rel currently bound to `ai.messages`; [`AI_CHAT_UNBOUND_KEY`] while no note is open.
+    pub ai_chat_key: Option<String>,
     pub ai_test_slot: Option<Arc<Mutex<Option<Result<Vec<String>, String>>>>>,
     pub ai_test_result: Option<String>,
     /// Elapsed milliseconds of the last connection test (`AI_TEST_MS_NONE` until it finishes).
@@ -2019,6 +2079,8 @@ impl AppState {
             edits,
             view: View::Notes,
             ai: AiState::default(),
+            ai_chats: BTreeMap::new(),
+            ai_chat_key: None,
             ai_test_slot: None,
             ai_test_result: None,
             ai_test_ms: Arc::new(AtomicU64::new(crate::ai::AI_TEST_MS_NONE)),
@@ -2090,6 +2152,10 @@ impl AppState {
         s.mcp = mcp::load_mcp(&mcp_path(&s.app_dir));
         // A missing or corrupt cache is silently ignored; only test summaries are restored.
         s.mcp_test_cache = mcp::load_mcp_state(&mcp_state_path(&s.app_dir));
+        // Per-note AI conversations; a missing/corrupt file just starts empty. Bind the
+        // no-note conversation now so it is restored even when the vault is empty.
+        s.ai_chats = load_ai_chats(&s.app_dir);
+        s.sync_ai_chat_to_active();
         mcp::apply_test_summaries(&mut s.mcp, &s.mcp_test_cache);
         s.skills = skills::scan_skills(&skills_dir(&s.app_dir));
         s.mcp_skills_sig = Some(mcp_skills_signature(&s.app_dir));
@@ -2307,7 +2373,53 @@ impl AppState {
         }
     }
 
+    /// Rel of the note bound to the AI conversation, if a tab is active.
+    fn active_note_rel(&self) -> Option<String> {
+        self.active_tab().map(|t| t.note_path.clone())
+    }
+
+    /// Write the in-memory conversation into the per-note map (and `ai-chats.json`) when it
+    /// changed. An empty conversation writes nothing: only an explicit 清空 deletes an entry.
+    pub fn flush_ai_chat(&mut self) {
+        let key = self.ai_chat_key.clone().unwrap_or_else(|| AI_CHAT_UNBOUND_KEY.to_string());
+        let mut messages = self.ai.messages.clone();
+        sanitize_ai_messages(&mut messages);
+        if messages.is_empty() || self.ai_chats.get(&key) == Some(&messages) {
+            return;
+        }
+        self.ai_chats.insert(key, messages);
+        let _ = save_ai_chats(&self.app_dir, &self.ai_chats);
+    }
+
+    /// Bind `ai.messages` to the active note: flush the old conversation first, then load the
+    /// new note's one. Called from [`Self::load_editor_for_active`], so every tab/note switch
+    /// and startup restore goes through it.
+    pub fn sync_ai_chat_to_active(&mut self) {
+        let next = self.active_note_rel().unwrap_or_else(|| AI_CHAT_UNBOUND_KEY.to_string());
+        if self.ai_chat_key.as_deref() == Some(next.as_str()) {
+            return;
+        }
+        // A reply still streaming belongs to the conversation we are leaving: keep the part
+        // that already arrived (flushed below) and stop it so it cannot spill into the new one.
+        if self.ai.streaming {
+            self.stop_ai();
+        }
+        self.flush_ai_chat();
+        self.ai_chat_key = Some(next.clone());
+        self.ai.messages = self.ai_chats.get(&next).cloned().unwrap_or_default();
+        // Transient per-conversation UI state does not carry over.
+        self.ai.reasoning_open.clear();
+        self.ai.last_error = None;
+        self.ai.last_prompt = None;
+        self.ai.notice = None;
+        self.ai.usage = None;
+        self.ai.duration_ms = None;
+        self.ai.streaming = false;
+        self.ai.task = None;
+    }
+
     pub fn load_editor_for_active(&mut self) {
+        self.sync_ai_chat_to_active();
         // The find bar belongs to one note: switching tabs/notes or closing one clears it.
         let find_was_open = self.find.open;
         self.find.reset();
@@ -2544,6 +2656,14 @@ impl AppState {
                         t.title = Path::new(&new_rel).file_stem().and_then(|s| s.to_str()).unwrap_or(&new_rel).to_string();
                     }
                 }
+                // Keep the AI conversation attached to the note under its new rel.
+                if let Some(chat) = self.ai_chats.remove(rel) {
+                    self.ai_chats.insert(new_rel.clone(), chat);
+                    let _ = save_ai_chats(&self.app_dir, &self.ai_chats);
+                }
+                if self.ai_chat_key.as_deref() == Some(rel) {
+                    self.ai_chat_key = Some(new_rel.clone());
+                }
                 self.refresh_vault();
                 self.set_toast(format!("已重命名为 {new_rel}"));
                 Some(new_rel)
@@ -2654,12 +2774,13 @@ impl AppState {
         self.set_toast(format!("已复制 commit {sha}"));
     }
 
-    /// Save every dirty tab (used on window close).
+    /// Save every dirty tab (used on window close) plus the in-progress AI conversation.
     pub fn save_all_tabs(&mut self) {
         self.flush_editor_to_tab();
         for idx in 0..self.tabs.len() {
             self.save_tab_if_dirty(idx);
         }
+        self.flush_ai_chat();
     }
 
     pub fn save_active(&mut self) -> bool {
@@ -3114,6 +3235,7 @@ impl AppState {
         }
     }
 
+    /// 清空当前笔记的对话（只删这一条，其他笔记的对话保留）。
     pub fn clear_ai(&mut self) {
         self.stop_ai();
         self.ai.messages.clear();
@@ -3126,6 +3248,10 @@ impl AppState {
         self.ai.duration_ms = None;
         self.ai.models_open = false;
         self.ai.reasoning_open.clear();
+        let key = self.ai_chat_key.clone().unwrap_or_else(|| AI_CHAT_UNBOUND_KEY.to_string());
+        if self.ai_chats.remove(&key).is_some() {
+            let _ = save_ai_chats(&self.app_dir, &self.ai_chats);
+        }
     }
 
     /// Open/close the model dropdown; fetch `/models` the first time it is opened.
@@ -4332,6 +4458,7 @@ impl AppState {
             self.ai.last_error = Some(err.clone());
             self.ai.messages.push(AiMessage::error(err.clone()));
             self.notify_event(crate::notify::NotifyEvent::AiError, err);
+            self.flush_ai_chat();
             return;
         }
         self.ai.messages.push(AiMessage::assistant(""));
@@ -4341,6 +4468,7 @@ impl AppState {
         self.ai.notice = None;
         self.ai.usage = None;
         self.ai.duration_ms = None;
+        self.flush_ai_chat();
     }
 
     pub fn stop_ai(&mut self) {
@@ -5629,6 +5757,210 @@ mod ui_robust_tests {
         assert!(s.ai.reasoning_expanded(0));
         s.clear_ai();
         assert!(!s.ai.reasoning_expanded(0), "clear_ai drops the expansion state");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // AI 对话持久化：JSON roundtrip 保留 role/content/reasoning/error；error=false 时省略字段。
+    #[test]
+    fn ai_chats_file_roundtrip_keeps_messages() {
+        let dir = tmp("ai-chat-roundtrip");
+        let mut chats = BTreeMap::new();
+        chats.insert(
+            "文件夹/笔记.md".to_string(),
+            vec![
+                AiMessage::user("问题"),
+                AiMessage::assistant("回答").with_reasoning("推理原文"),
+                AiMessage::error("请求失败"),
+            ],
+        );
+        save_ai_chats(&dir, &chats).unwrap();
+        assert_eq!(load_ai_chats(&dir), chats);
+        let text = fs::read_to_string(ai_chats_path(&dir)).unwrap();
+        assert!(text.contains("\"role\": \"user\""), "{text}");
+        assert!(text.contains("\"reasoning\": \"推理原文\""), "{text}");
+        assert!(text.contains("\"error\": true"), "{text}");
+        let user_json = serde_json::to_string(&AiMessage::user("x")).unwrap();
+        assert!(!user_json.contains("error"), "error? is omitted when false: {user_json}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 重启后 last_note 的对话从 ai-chats.json 恢复。
+    #[test]
+    fn ai_chat_is_restored_after_restart() {
+        let root = tmp("ai-chat-restart");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        {
+            let mut s = AppState::setup(app_dir.clone(), Some(vault_dir.clone()));
+            s.open_note("a.md");
+            s.ai.messages = vec![AiMessage::user("问"), AiMessage::assistant("答").with_reasoning("想")];
+            s.flush_ai_chat();
+        }
+        let mut s = AppState::setup(app_dir, Some(vault_dir));
+        s.open_note("a.md");
+        assert_eq!(
+            s.ai.messages,
+            vec![AiMessage::user("问"), AiMessage::assistant("答").with_reasoning("想")]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 切到别的笔记再切回来，各自的对话都还在。
+    #[test]
+    fn ai_chat_follows_each_note_across_switches() {
+        let (root, mut s) = state_with_vault("ai-chat-switch");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "# B\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.ai.messages = vec![AiMessage::user("a 的问题")];
+        s.open_note("b.md");
+        assert!(s.ai.messages.is_empty(), "b starts with a fresh chat");
+        s.ai.messages = vec![AiMessage::assistant("b 的回答")];
+        s.open_note("a.md");
+        assert_eq!(s.ai.messages, vec![AiMessage::user("a 的问题")]);
+        s.open_note("b.md");
+        assert_eq!(s.ai.messages, vec![AiMessage::assistant("b 的回答")]);
+        assert_eq!(load_ai_chats(&s.app_dir).len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 笔记改名后对话跟着新 rel 走，不留在旧路径下。
+    #[test]
+    fn renaming_a_note_moves_its_chat() {
+        let (root, mut s) = state_with_vault("ai-chat-rename");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.ai.messages = vec![AiMessage::user("跟着改名走")];
+        s.flush_ai_chat();
+        assert_eq!(s.rename_note("a.md", "b"), Some("b.md".to_string()));
+        let saved = load_ai_chats(&s.app_dir);
+        assert!(!saved.contains_key("a.md"), "{saved:?}");
+        assert_eq!(saved.get("b.md"), Some(&vec![AiMessage::user("跟着改名走")]));
+        assert_eq!(s.ai.messages, vec![AiMessage::user("跟着改名走")]);
+        s.ai.messages.push(AiMessage::assistant("继续"));
+        s.flush_ai_chat();
+        assert_eq!(load_ai_chats(&s.app_dir)["b.md"].len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 清空只删当前笔记，其他笔记的对话不受影响。
+    #[test]
+    fn clear_ai_deletes_only_the_current_note_chat() {
+        let (root, mut s) = state_with_vault("ai-chat-clear");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "# B\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.ai.messages = vec![AiMessage::user("a")];
+        s.open_note("b.md");
+        s.ai.messages = vec![AiMessage::user("b")];
+        s.open_note("a.md");
+        s.clear_ai();
+        assert!(s.ai.messages.is_empty());
+        let saved = load_ai_chats(&s.app_dir);
+        assert!(!saved.contains_key("a.md"), "{saved:?}");
+        assert_eq!(saved.get("b.md"), Some(&vec![AiMessage::user("b")]));
+        s.open_note("b.md");
+        assert_eq!(s.ai.messages, vec![AiMessage::user("b")]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 损坏的 JSON（或单个坏条目）被安全忽略，不影响继续聊天。
+    #[test]
+    fn corrupt_ai_chats_file_is_ignored() {
+        let (root, mut s) = state_with_vault("ai-chat-corrupt");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        s.refresh_vault();
+        fs::write(ai_chats_path(&s.app_dir), "{ not json").unwrap();
+        assert!(load_ai_chats(&s.app_dir).is_empty());
+        s.open_note("a.md");
+        s.ai.messages = vec![AiMessage::user("还能聊")];
+        s.flush_ai_chat();
+        assert_eq!(load_ai_chats(&s.app_dir).get("a.md"), Some(&vec![AiMessage::user("还能聊")]));
+        fs::write(
+            ai_chats_path(&s.app_dir),
+            r#"{"a.md":[{"role":"user","content":"ok"}],"b.md":"broken"}"#,
+        )
+        .unwrap();
+        let saved = load_ai_chats(&s.app_dir);
+        assert_eq!(saved.len(), 1, "one broken entry must not drop the rest: {saved:?}");
+        assert_eq!(saved["a.md"][0].content, "ok");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 文件 0600、原子写无 tmp 残留、每篇笔记最多 AI_CHAT_MAX_MESSAGES 条。
+    #[cfg(unix)]
+    #[test]
+    fn ai_chats_file_is_private_and_capped_per_note() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("ai-chat-private");
+        let messages: Vec<AiMessage> = (0..AI_CHAT_MAX_MESSAGES + 5)
+            .map(|i| AiMessage::user(format!("m{i:03}")))
+            .collect();
+        let mut chats = BTreeMap::new();
+        chats.insert("a.md".to_string(), messages);
+        save_ai_chats(&dir, &chats).unwrap();
+        let mode = fs::metadata(ai_chats_path(&dir)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let saved = load_ai_chats(&dir);
+        let got = &saved["a.md"];
+        assert_eq!(got.len(), AI_CHAT_MAX_MESSAGES);
+        assert_eq!(got.first().unwrap().content, "m005", "oldest are dropped");
+        assert_eq!(got.last().unwrap().content, format!("m{:03}", AI_CHAT_MAX_MESSAGES + 4));
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "atomic write left temp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 正在进行的对话 flush 时同样执行上限，只保留最新的消息。
+    #[test]
+    fn flushing_a_long_chat_keeps_the_newest_messages() {
+        let (root, mut s) = state_with_vault("ai-chat-cap");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.ai.messages =
+            (0..AI_CHAT_MAX_MESSAGES + 3).map(|i| AiMessage::user(format!("m{i:03}"))).collect();
+        s.flush_ai_chat();
+        let saved = load_ai_chats(&s.app_dir);
+        let got = &saved["a.md"];
+        assert_eq!(got.len(), AI_CHAT_MAX_MESSAGES);
+        assert_eq!(got.last().unwrap().content, format!("m{:03}", AI_CHAT_MAX_MESSAGES + 2));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 没有活跃笔记时对话存到安全的空 key，重启后（仍无笔记）也能恢复。
+    #[test]
+    fn ai_chat_without_a_note_uses_the_unbound_key() {
+        let (root, mut s) = state_with_vault("ai-chat-unbound");
+        s.sync_ai_chat_to_active();
+        s.ai.messages = vec![AiMessage::user("没有笔记也不丢")];
+        s.flush_ai_chat();
+        assert_eq!(
+            load_ai_chats(&s.app_dir).get(AI_CHAT_UNBOUND_KEY),
+            Some(&vec![AiMessage::user("没有笔记也不丢")])
+        );
+        let app_dir = s.app_dir.clone();
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        drop(s);
+        let mut s = AppState::setup(app_dir, Some(vault_dir));
+        s.sync_ai_chat_to_active();
+        assert_eq!(s.ai.messages, vec![AiMessage::user("没有笔记也不丢")]);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::skills::{skills_system_suffix, Skill};
 
 pub const BASE_SYSTEM_PROMPT: &str =
@@ -28,13 +30,21 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(90);
 /// Writing the request body (long notes) gets its own bound.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AiMessage {
     pub role: String,
     pub content: String,
     /// Reasoning trace (`reasoning_content`) kept apart from the answer text.
+    #[serde(default)]
     pub reasoning: String,
+    /// Whether this bubble is an error. Omitted from the saved JSON when false.
+    #[serde(default, skip_serializing_if = "is_false")]
     pub error: bool,
+}
+
+/// `skip_serializing_if` helper: keep the optional `error` field out of the saved JSON.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl AiMessage {
