@@ -314,6 +314,10 @@ pub fn config_path(dir: &Path) -> PathBuf {
 pub fn mcp_path(dir: &Path) -> PathBuf {
     dir.join("mcp.json")
 }
+/// Persisted last-test summary per MCP server (#31); separate from the user-owned `mcp.json`.
+pub fn mcp_state_path(dir: &Path) -> PathBuf {
+    dir.join("mcp-state.json")
+}
 pub fn skills_dir(dir: &Path) -> PathBuf {
     dir.join("skills")
 }
@@ -915,6 +919,8 @@ pub struct AppState {
     pub ai_test_slot: Option<Arc<Mutex<Option<Result<Vec<String>, String>>>>>,
     pub ai_test_result: Option<String>,
     pub mcp: Vec<McpServer>,
+    /// Last-test summaries loaded from `mcp-state.json`; pruned to the configured servers on save.
+    pub mcp_test_cache: BTreeMap<String, mcp::McpTestSummary>,
     pub mcp_form: McpForm,
     /// In-flight connection tests (one per server, so 「全部测试」 can run them in parallel).
     pub mcp_tasks: Vec<McpTask>,
@@ -1036,6 +1042,7 @@ impl AppState {
             ai_test_slot: None,
             ai_test_result: None,
             mcp: Vec::new(),
+            mcp_test_cache: BTreeMap::new(),
             mcp_form: McpForm::default(),
             mcp_tasks: Vec::new(),
             mcp_import_open: false,
@@ -1088,6 +1095,9 @@ impl AppState {
             mcp_skills_sig: None,
         };
         s.mcp = mcp::load_mcp(&mcp_path(&s.app_dir));
+        // A missing or corrupt cache is silently ignored; only test summaries are restored.
+        s.mcp_test_cache = mcp::load_mcp_state(&mcp_state_path(&s.app_dir));
+        mcp::apply_test_summaries(&mut s.mcp, &s.mcp_test_cache);
         s.skills = skills::scan_skills(&skills_dir(&s.app_dir));
         s.mcp_skills_sig = Some(mcp_skills_signature(&s.app_dir));
         if let Some(first) = s.skills.first() {
@@ -2081,6 +2091,7 @@ impl AppState {
             return false;
         }
         self.mcp = mcp::load_mcp(&mcp_path(&self.app_dir));
+        mcp::apply_test_summaries(&mut self.mcp, &self.mcp_test_cache);
         self.skills = skills::scan_skills(&skills_dir(&self.app_dir));
         skills::sort_skills(&mut self.skills);
         self.mcp_skills_sig = Some(sig);
@@ -2405,6 +2416,7 @@ impl AppState {
 
     pub fn reload_mcp_from_disk(&mut self) {
         self.mcp = mcp::load_mcp(&mcp_path(&self.app_dir));
+        mcp::apply_test_summaries(&mut self.mcp, &self.mcp_test_cache);
         self.mcp_skills_sig = Some(mcp_skills_signature(&self.app_dir));
     }
 
@@ -2412,8 +2424,30 @@ impl AppState {
         if let Err(e) = mcp::save_mcp(&mcp_path(&self.app_dir), &self.mcp) {
             self.set_toast(format!("保存 mcp.json 失败: {e}"));
         }
+        self.persist_mcp_test_cache();
         // Our own write must not look like an external change on the next focus.
         self.mcp_skills_sig = Some(mcp_skills_signature(&self.app_dir));
+    }
+
+    /// Write the test-result cache, pruning entries whose server was deleted. Cache IO failures
+    /// never surface as a toast: the cache is an optimization and a broken/absent file must not
+    /// affect the app.
+    fn persist_mcp_test_cache(&mut self) {
+        self.mcp_test_cache.retain(|name, _| self.mcp.iter().any(|s| &s.name == name));
+        let _ = mcp::save_mcp_state(&mcp_state_path(&self.app_dir), &self.mcp_test_cache);
+    }
+
+    /// Forget cached results for servers whose status was reset by a config edit or import.
+    fn drop_reset_mcp_cache(&mut self) {
+        let reset: Vec<String> = self
+            .mcp
+            .iter()
+            .filter(|s| s.status == McpStatus::Untested)
+            .map(|s| s.name.clone())
+            .collect();
+        for name in reset {
+            self.mcp_test_cache.remove(&name);
+        }
     }
 
     /// Save the edit dialog. Creating never overwrites an existing entry: a taken name gets a
@@ -2459,6 +2493,7 @@ impl AppState {
             }
         };
         self.mcp.sort_by(|a, b| a.name.cmp(&b.name));
+        self.drop_reset_mcp_cache();
         self.persist_mcp();
         self.mcp_form.open = false;
         self.mcp_form.editing = None;
@@ -2482,6 +2517,7 @@ impl AppState {
         match mcp::parse_import_json(&text) {
             Ok(incoming) => {
                 let (added, updated) = mcp::merge_servers(&mut self.mcp, incoming);
+                self.drop_reset_mcp_cache();
                 self.persist_mcp();
                 self.mcp_import_open = false;
                 self.set_toast(format!("已导入 MCP server：新增 {added} 个，更新 {updated} 个"));
@@ -2548,12 +2584,17 @@ impl AppState {
             let taken = slot.lock().ok().and_then(|mut g| g.take());
             match taken {
                 Some(outcome) => {
-                    if let Some(srv) = self.mcp.iter_mut().find(|x| x.name == outcome.name) {
-                        srv.status = match outcome.result {
-                            Ok(tools) => McpStatus::Connected(tools),
-                            Err(e) => McpStatus::Error(e),
-                        };
-                        srv.last_ms = Some(outcome.elapsed_ms);
+                    let name = outcome.name;
+                    let elapsed_ms = outcome.elapsed_ms;
+                    let status = match outcome.result {
+                        Ok(tools) => McpStatus::Connected(tools),
+                        Err(e) => McpStatus::Error(e),
+                    };
+                    if let Some(srv) = self.mcp.iter_mut().find(|x| x.name == name) {
+                        srv.status = status;
+                        srv.last_ms = Some(elapsed_ms);
+                        let summary = mcp::summary_from_status(&srv.status, elapsed_ms);
+                        self.mcp_test_cache.insert(name, summary);
                         changed = true;
                     }
                 }
@@ -2561,6 +2602,9 @@ impl AppState {
             }
         }
         self.mcp_tasks = pending;
+        if changed {
+            self.persist_mcp_test_cache();
+        }
         changed
     }
 
@@ -3486,6 +3530,97 @@ mod ui_robust_tests {
         assert!(s.skill_body.text.is_empty());
         assert!(!s.skill_enabled);
         assert!(!s.reload_mcp_skills_if_changed());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #31 cached MCP test results are restored on startup without touching the config.
+    #[test]
+    fn mcp_test_cache_restores_status_on_setup() {
+        let root = tmp("mcp-cache-restore");
+        let app_dir = root.join("app");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(
+            mcp_path(&app_dir),
+            r#"{"mcpServers":{"cached":{"command":"python3","args":["cached.py"],"env":{"TOKEN":"hidden"}},"fresh":{"command":"node"}}}"#,
+        )
+        .unwrap();
+        let summaries = BTreeMap::from([(
+            "cached".to_string(),
+            mcp::McpTestSummary { ok: true, tools: vec!["read_file".into()], elapsed_ms: 42, tested_at: 99 },
+        )]);
+        mcp::save_mcp_state(&mcp_state_path(&app_dir), &summaries).unwrap();
+
+        let s = AppState::setup(app_dir, Some(vault_dir));
+        let cached = s.mcp.iter().find(|x| x.name == "cached").unwrap();
+        assert_eq!(cached.command, "python3");
+        assert_eq!(cached.args, vec!["cached.py"]);
+        assert_eq!(cached.env.get("TOKEN").map(String::as_str), Some("hidden"));
+        assert_eq!(cached.status, McpStatus::Connected(vec!["read_file".into()]));
+        assert_eq!(cached.last_ms, Some(42));
+        let fresh = s.mcp.iter().find(|x| x.name == "fresh").unwrap();
+        assert_eq!(fresh.status, McpStatus::Untested);
+        assert_eq!(fresh.last_ms, None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #31 a finished test is written back; a corrupt cache is ignored and later rebuilt; deleted
+    // servers are pruned on the next save.
+    #[test]
+    fn mcp_test_cache_persists_and_is_pruned() {
+        let root = tmp("mcp-cache-persist");
+        let app_dir = root.join("app");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(mcp_state_path(&app_dir), "{broken").unwrap();
+
+        let mut s = AppState::setup(app_dir, Some(vault_dir));
+        assert!(s.mcp.is_empty(), "corrupt cache must not affect startup");
+
+        s.mcp.push(McpServer::new("mock", "python3", vec!["mock.py".into()], Default::default()));
+        s.mcp_tasks.push(Arc::new(Mutex::new(Some(mcp::McpTestOutcome {
+            name: "mock".into(),
+            result: Ok(vec!["read_file".into()]),
+            elapsed_ms: 9,
+        }))));
+        assert!(s.drain_mcp_tasks());
+        let saved = mcp::load_mcp_state(&mcp_state_path(&s.app_dir));
+        assert!(saved["mock"].ok);
+        assert_eq!(saved["mock"].tools, vec!["read_file"]);
+        assert_eq!(saved["mock"].elapsed_ms, 9);
+        // The corrupt file was rebuilt as valid JSON.
+        let text = fs::read_to_string(mcp_state_path(&s.app_dir)).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&text).is_ok());
+
+        // Deleting the server prunes its cached entry on the next save.
+        s.mcp.clear();
+        s.persist_mcp();
+        assert!(mcp::load_mcp_state(&mcp_state_path(&s.app_dir)).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #31 the cache stores summaries only: no env values, tokens, commands or error text.
+    #[test]
+    fn mcp_test_cache_never_stores_secrets() {
+        let (root, mut s) = state_with_vault("mcp-cache-secret");
+        let mut server = McpServer::new("mock", "python3", vec!["mock.py".into()], Default::default());
+        server.env.insert("TOKEN".into(), "super-secret-token".into());
+        s.mcp = vec![server];
+        s.mcp_tasks.push(Arc::new(Mutex::new(Some(mcp::McpTestOutcome {
+            name: "mock".into(),
+            result: Err("Authorization: Bearer super-secret-token\nstderr: boom".into()),
+            elapsed_ms: 3,
+        }))));
+        assert!(s.drain_mcp_tasks());
+        let text = fs::read_to_string(mcp_state_path(&s.app_dir)).unwrap();
+        for needle in ["super-secret-token", "Authorization", "stderr", "mock.py", "python3"] {
+            assert!(!text.contains(needle), "cache leaked {needle:?}: {text}");
+        }
+        let saved = mcp::load_mcp_state(&mcp_state_path(&s.app_dir));
+        assert!(!saved["mock"].ok);
+        assert!(saved["mock"].tools.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 
