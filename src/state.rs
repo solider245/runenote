@@ -59,16 +59,163 @@ impl Default for AiConfig {
     }
 }
 
+/// Default content size of the main window (what a fresh config opens at).
+pub const WINDOW_DEFAULT_SIZE: (f32, f32) = (1280.0, 800.0);
+/// Smallest content size the window may be restored to (`AppSpec::min_size`).
+pub const WINDOW_MIN_SIZE: (f32, f32) = (960.0, 600.0);
+/// Upper bound for a restored size when no display information is available: keeps a
+/// corrupt config from asking for an absurd surface.
+pub const WINDOW_MAX_SIZE: (f32, f32) = (16384.0, 16384.0);
+
+/// Saved main-window geometry. `x`/`y` are the outer top-left in logical desktop points and
+/// stay `None` until the window has actually been placed once, so an old config (or a first
+/// launch) opens wherever the platform puts a new window instead of at `(0, 0)`.
+/// `w`/`h` are the content size in logical points.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct WindowConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
     pub w: f32,
     pub h: f32,
 }
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { w: 1280.0, h: 800.0 }
+        Self { x: None, y: None, w: WINDOW_DEFAULT_SIZE.0, h: WINDOW_DEFAULT_SIZE.1 }
+    }
+}
+
+/// A finite, strictly positive length, or `None`.
+fn positive(v: f32) -> Option<f32> {
+    (v.is_finite() && v > 0.0).then_some(v)
+}
+
+/// `size` with each non-finite / non-positive axis replaced from `fallback`.
+pub fn sanitize_window_size(size: (f32, f32), fallback: (f32, f32)) -> (f32, f32) {
+    (
+        positive(size.0).unwrap_or(fallback.0),
+        positive(size.1).unwrap_or(fallback.1),
+    )
+}
+
+fn overlap(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let w = (a[0] + a[2]).min(b[0] + b[2]) - a[0].max(b[0]);
+    let h = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
+    if w > 0.0 && h > 0.0 { w * h } else { 0.0 }
+}
+
+fn point_in(p: (f32, f32), area: [f32; 4]) -> bool {
+    p.0 >= area[0] && p.0 <= area[0] + area[2] && p.1 >= area[1] && p.1 <= area[1] + area[3]
+}
+
+/// The display work area that should own `rect` (`[x, y, w, h]`): the one containing its
+/// top-left, else the one it overlaps most, else the nearest by centre distance.
+fn best_work_area(rect: [f32; 4], areas: &[[f32; 4]]) -> Option<[f32; 4]> {
+    let valid: Vec<[f32; 4]> = areas
+        .iter()
+        .copied()
+        .filter(|a| a.iter().all(|v| v.is_finite()) && a[2] > 0.0 && a[3] > 0.0)
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    if let Some(area) = valid.iter().find(|a| point_in((rect[0], rect[1]), **a)) {
+        return Some(*area);
+    }
+    let (mut best, mut best_overlap) = (valid[0], overlap(rect, valid[0]));
+    for area in &valid[1..] {
+        let ov = overlap(rect, *area);
+        if ov > best_overlap {
+            best = *area;
+            best_overlap = ov;
+        }
+    }
+    if best_overlap > 0.0 {
+        return Some(best);
+    }
+    let center_dist = |a: &[f32; 4]| {
+        let (cx, cy) = (a[0] + a[2] / 2.0, a[1] + a[3] / 2.0);
+        (rect[0] - cx).powi(2) + (rect[1] - cy).powi(2)
+    };
+    valid.into_iter().min_by(|a, b| {
+        center_dist(a).partial_cmp(&center_dist(b)).unwrap_or(std::cmp::Ordering::Equal)
+    })
+}
+
+/// Clamps a saved window frame `[x, y, w, h]` (logical points) to a usable size and to the
+/// work area of the display it belongs to. Negative origins are valid (secondary displays
+/// left of / above the primary). With no work areas the size is still sanitized and clamped
+/// to [`WINDOW_MIN_SIZE`], but the origin is kept.
+pub fn clamp_window_frame(frame: [f32; 4], min: (f32, f32), work_areas: &[[f32; 4]]) -> [f32; 4] {
+    let min = sanitize_window_size(min, WINDOW_MIN_SIZE);
+    let (mut w, mut h) = sanitize_window_size((frame[2], frame[3]), WINDOW_DEFAULT_SIZE);
+    w = w.max(min.0);
+    h = h.max(min.1);
+    let x = if frame[0].is_finite() { frame[0] } else { 0.0 };
+    let y = if frame[1].is_finite() { frame[1] } else { 0.0 };
+    let Some(area) = best_work_area([x, y, w, h], work_areas) else {
+        return [x, y, w, h];
+    };
+    // Never shrink below the app minimum, even on a display smaller than it.
+    w = w.min(area[2].max(min.0));
+    h = h.min(area[3].max(min.1));
+    let clamp_axis = |v: f32, lo: f32, hi: f32| if hi <= lo { lo } else { v.clamp(lo, hi) };
+    let x = clamp_axis(x, area[0], area[0] + area[2] - w);
+    let y = clamp_axis(y, area[1], area[1] + area[3] - h);
+    [x, y, w, h]
+}
+
+impl WindowConfig {
+    /// Saved outer origin in logical points, when both axes are usable.
+    pub fn position(&self) -> Option<(f32, f32)> {
+        match (self.x, self.y) {
+            (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y)),
+            _ => None,
+        }
+    }
+
+    /// Content size, sanitized and clamped to `min` / `max` (max is raised to `min` when it
+    /// would be smaller). Used for the initial `AppSpec` size and for restores.
+    pub fn size_or(&self, min: (f32, f32), max: Option<(f32, f32)>) -> (f32, f32) {
+        let min = sanitize_window_size(min, WINDOW_MIN_SIZE);
+        let (mut w, mut h) = sanitize_window_size((self.w, self.h), WINDOW_DEFAULT_SIZE);
+        w = w.max(min.0);
+        h = h.max(min.1);
+        if let Some(max) = max {
+            let max = sanitize_window_size(max, WINDOW_MAX_SIZE);
+            w = w.min(max.0.max(min.0));
+            h = h.min(max.1.max(min.1));
+        }
+        (w, h)
+    }
+
+    /// The saved frame clamped into the display work areas, or `None` when no position was
+    /// saved yet (old config / first launch).
+    pub fn clamped_frame(&self, min: (f32, f32), work_areas: &[[f32; 4]]) -> Option<[f32; 4]> {
+        let (x, y) = self.position()?;
+        Some(clamp_window_frame([x, y, self.w, self.h], min, work_areas))
+    }
+
+    /// Records a frame reported by the window system. Non-finite or non-positive frames are
+    /// ignored; returns whether anything changed.
+    pub fn record_frame(&mut self, frame: [f32; 4]) -> bool {
+        if !frame.iter().all(|v| v.is_finite()) || frame[2] <= 0.0 || frame[3] <= 0.0 {
+            return false;
+        }
+        let next = WindowConfig {
+            x: Some(frame[0]),
+            y: Some(frame[1]),
+            w: frame[2],
+            h: frame[3],
+        };
+        if *self == next {
+            return false;
+        }
+        *self = next;
+        true
     }
 }
 
@@ -665,6 +812,86 @@ mod tests {
         assert!(cfg.notify.on_ai_error);
         assert!(cfg.notify.on_sync);
         assert!(cfg.autosave);
+    }
+
+    #[test]
+    fn window_config_default_has_no_position() {
+        let win = WindowConfig::default();
+        assert_eq!(win.position(), None);
+        assert_eq!(win.size_or(WINDOW_MIN_SIZE, None), WINDOW_DEFAULT_SIZE);
+        // No position saved: nothing to restore, so the platform keeps placing the window.
+        assert_eq!(win.clamped_frame(WINDOW_MIN_SIZE, &[[0.0, 0.0, 1920.0, 1080.0]]), None);
+    }
+
+    #[test]
+    fn legacy_window_json_deserializes_with_default_position() {
+        // v0.2 configs only had w/h (or no window block at all).
+        let cfg: Config = serde_json::from_str(r#"{"window":{"w":1024.0,"h":768.0}}"#).unwrap();
+        assert_eq!(cfg.window.x, None);
+        assert_eq!(cfg.window.y, None);
+        assert_eq!((cfg.window.w, cfg.window.h), (1024.0, 768.0));
+
+        let cfg: Config = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(cfg.window, WindowConfig::default());
+
+        // Untouched configs keep serializing without the optional keys.
+        let text = serde_json::to_string(&Config::default()).unwrap();
+        assert!(!text.contains(r#""x":"#), "{text}");
+        assert!(!text.contains(r#""y":"#), "{text}");
+    }
+
+    #[test]
+    fn window_size_is_sanitized_and_clamped() {
+        let mut win = WindowConfig::default();
+        win.w = f32::NAN;
+        win.h = -5.0;
+        assert_eq!(win.size_or(WINDOW_MIN_SIZE, None), WINDOW_DEFAULT_SIZE);
+        win.w = 100.0;
+        win.h = 100.0;
+        assert_eq!(win.size_or(WINDOW_MIN_SIZE, None), WINDOW_MIN_SIZE);
+        win.w = 9000.0;
+        win.h = 9000.0;
+        assert_eq!(win.size_or(WINDOW_MIN_SIZE, Some((1920.0, 1080.0))), (1920.0, 1080.0));
+        // A max below the minimum never shrinks the window under the app minimum.
+        assert_eq!(win.size_or(WINDOW_MIN_SIZE, Some((100.0, 100.0))), WINDOW_MIN_SIZE);
+    }
+
+    #[test]
+    fn window_frame_clamps_into_its_display() {
+        let primary = [0.0, 0.0, 1920.0, 1080.0];
+        // Slightly off the right/bottom edge: pulled back fully on screen.
+        let clamped = clamp_window_frame([1800.0, 900.0, 1280.0, 800.0], WINDOW_MIN_SIZE, &[primary]);
+        assert_eq!(clamped, [640.0, 280.0, 1280.0, 800.0]);
+        // Bigger than the display: size shrinks to the work area.
+        let clamped = clamp_window_frame([10.0, 10.0, 3000.0, 2000.0], WINDOW_MIN_SIZE, &[primary]);
+        assert_eq!(clamped, [0.0, 0.0, 1920.0, 1080.0]);
+    }
+
+    #[test]
+    fn window_frame_stays_on_secondary_display() {
+        // Secondary display left of the primary: negative x is a valid origin.
+        let primary = [0.0, 0.0, 1920.0, 1080.0];
+        let secondary = [-2560.0, 0.0, 2560.0, 1440.0];
+        let clamped = clamp_window_frame([-2000.0, 100.0, 1280.0, 800.0], WINDOW_MIN_SIZE, &[primary, secondary]);
+        assert_eq!(clamped, [-2000.0, 100.0, 1280.0, 800.0]);
+        // A frame on the unplugged secondary display lands on the remaining one.
+        let clamped = clamp_window_frame([-5000.0, -5000.0, 1280.0, 800.0], WINDOW_MIN_SIZE, &[primary]);
+        assert_eq!(clamped, [0.0, 0.0, 1280.0, 800.0]);
+    }
+
+    #[test]
+    fn window_frame_roundtrips_through_json() {
+        let mut win = WindowConfig::default();
+        assert!(win.record_frame([-120.0, 48.0, 1440.0, 900.0]));
+        // Same frame again: no change, no rewrite.
+        assert!(!win.record_frame([-120.0, 48.0, 1440.0, 900.0]));
+        assert_eq!(win.position(), Some((-120.0, 48.0)));
+        let text = serde_json::to_string(&win).unwrap();
+        let back: WindowConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, win);
+        // Garbage from a broken platform report never replaces a good frame.
+        assert!(!win.record_frame([f32::NAN, 0.0, 0.0, -1.0]));
+        assert_eq!(win.position(), Some((-120.0, 48.0)));
     }
 
     #[test]
@@ -1538,6 +1765,9 @@ pub struct AppState {
     pub tab_menu_target: Option<u64>,
     /// Debounce marker for the external-change check after the window regains focus (#76).
     pub focus_check_at: Option<f64>,
+    /// #42: debounce marker for persisting the window frame after a move/resize.
+    /// `Some(f64::NEG_INFINITY)` arms it; `poll` stamps `t` and saves once it settles.
+    pub window_save_at: Option<f64>,
     /// Fingerprint of the last vault scan, used to detect external modifications (#76).
     pub vault_sig: Option<u64>,
     /// Fingerprint of `mcp.json` + the skill files, refreshed on focus so external edits
@@ -1653,6 +1883,7 @@ impl AppState {
             tab_menu_open: false,
             tab_menu_target: None,
             focus_check_at: None,
+            window_save_at: None,
             vault_sig: None,
             mcp_skills_sig: None,
             settings_reset_section: None,
