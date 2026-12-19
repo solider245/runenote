@@ -2,7 +2,7 @@
 
 ## 未发布 — 插件框架 P1/P2 + P3 体验（2026-12-19）
 
-未发布，版本号待定。基线：`cargo test` 330 passed / 3 ignored；
+未发布，版本号待定。基线：`cargo test` 371 passed / 3 ignored；
 `scripts/run-acceptance.sh` 全绿（15 场景）。
 
 ### 应用图标
@@ -48,6 +48,17 @@
 - **⌘O 空查询列最近笔记**：`AppState` 新增最近打开笔记列表（最多 5 条，最新在前，只保留 vault 中仍存在的 rel，在 `open_note` 与 tab 切换后更新）；快速切换空查询时优先展示最近 5 篇，非空查询保持全库模糊搜索；渲染与键盘导航共用 `quick_open_matches`，避免选中索引错位。
 - **搜索历史**：`SearchState` 新增最近 5 条搜索查询历史（session 级，提交时记录，trim 去重、最新在前、空串忽略）；搜索框为空时在下方展示可点击的最近搜索 chips，点击填入并立即执行搜索，无历史时不显示。
 
+### 8-lane 优化批次（2026-12-19）
+
+- **发布 / CI**：Linux release 构建加 GLIBC ≤ 2.35 守卫（忽略 definition 段与 GLIBC_PRIVATE，非数字 GLIBC_ABI_* 视为过新失败）；`[profile.release] strip = "symbols"`；CI 校验 `Cargo.toml` 版本出现在 CHANGELOG；新增 `docs/RELEASE-CHECKLIST.md` 与 `scripts/check_release_assets.sh`（匿名校验 checksums/latest.json/三端资产，支持 HEAD 回退 Range 206）。
+- **Hub (`runenote serve`)**：`/health` 补 `notes`（保留 version/seq）；PUT body 上限 8 MiB，超限 413 且不改 state（Content-Length 与 chunked 都限制）；token 比较改 SHA-256 固定摘要常量时间；新增 `--token-file <path>`（与 `--token` 互斥，优先级与错误脱敏有测试）；鉴权日志不回显 token；SSE 开头写 `retry: 3000`。
+- **MCP**：`app_dir/mcp-state.json` 持久缓存上次测试摘要（ok/tools/elapsed_ms/tested_at，不含 env/token/stderr/command），启动/重载自动恢复、完成测试写回、删除 server 后 prune；卡片副标题显示 `command + args` 80 字符截断预览。
+- **同步 / Git**：同步设置页顶部显示上次失败摘要 + 「复制错误」；`sync-state.json` 原子写并保留 `.bak`；`git init` 缺 `.gitignore` 时自动写 `.runenote/` 与 `*.conflict-*`。
+- **安全 / 隐私**：`log::redact` 覆盖 `RUNENOTE_*` 值与 ≥32 位 hex token；Unix 私有文件写入后强制 0600（含已有 0644 文件）；加载 config/mcp 时发现权限过宽自动收紧并记录脱敏日志；vault 扫描跳过指向 vault 外/无法解析的 symlink（含循环链接防护）。
+- **更新**：manifest/资产下载对 5xx/超时/连接失败重试一次（4xx 不重试）；更新前清理 `bin/` 旧版本（保留 current/previous/最近 2 个/运行中版本）；下载前检查可用磁盘 ≥ 2× 资产大小（Unix 用 `df`）；About 显示本次会话上次检查时间。
+- **快速切换 / 搜索**：⌘O 空查询列最近 5 篇（session 内去重、缺失自动 prune）；搜索提交记录最近 5 条历史并在空查询时展示可点击 chips。
+- **文档 / 工程**：README 加 Release/CI/License 徽章、15 张 `out/` 截图总览与启动注意事项；AGENTS 补 hub/log/instance/plugins/templates/init 模块地图；新增 `justfile`（check/test/acceptance/scene/hub-local）。
+
 ### 参考插件与文档
 
 - **`edgeever-publish`**（publish）：通过 EdgeEver MCP 写入 notebook；dry-run 不联网不需要 token；按标题幂等（已存在则跳过）；token 只从 `EDGEEVER_TOKEN` 或 `~/.config/alma/secrets/edgeever.env` 读取，不打印。
@@ -57,7 +68,7 @@
 
 ### 验证
 
-- `cargo test`：330 passed / 3 ignored。
+- `cargo test`：371 passed / 3 ignored。
 - `scripts/run-acceptance.sh`：全绿（15 场景）。
 
 ## v0.2.1 — 2026-12-19

@@ -7,7 +7,7 @@
 check:
   cargo check --bin runenote
 
-# `cargo test`：330 passed（+3 个 #[ignore] 真网烟测）
+# `cargo test`：371 passed（+3 个 #[ignore] 真网烟测）
 test:
   cargo test --bin runenote
 
