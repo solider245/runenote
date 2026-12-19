@@ -342,10 +342,42 @@ pub fn open_in_file_manager(target: &Path) -> Result<(), String> {
 }
 
 pub fn load_config(dir: &Path) -> Config {
+    // #89: a config left group/world-readable (older versions, manual edits, sync tools)
+    // is tightened once on load. Best effort so a read-only file never blocks startup.
+    tighten_private_permissions(&config_path(dir), dir);
+    tighten_private_permissions(&mcp_path(dir), dir);
     fs::read_to_string(config_path(dir))
         .ok()
         .and_then(|s| serde_json::from_str::<Config>(&s).ok())
         .unwrap_or_default()
+}
+
+/// If `path` is group/world readable, chmod it back to 0600 and note it once in the log.
+/// Missing, non-Unix or unchangeable files are silently ignored.
+fn tighten_private_permissions(path: &Path, log_dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = fs::metadata(path) else { return };
+        if !meta.is_file() {
+            return;
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 == 0 {
+            return;
+        }
+        if fs::set_permissions(path, fs::Permissions::from_mode(0o600)).is_err() {
+            return;
+        }
+        crate::log::log_line(
+            log_dir,
+            &format!("已收紧文件权限 {} {mode:03o} -> 600", path.display()),
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, log_dir);
+    }
 }
 
 /// Write a file readable/writable only by the current user (0600 on Unix). Used for
@@ -385,12 +417,14 @@ fn write_private_file_direct(path: &Path, data: &[u8]) -> std::io::Result<()> {
         opts.mode(0o600);
     }
     let mut f = opts.open(path)?;
-    f.write_all(data)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        // `OpenOptionsExt::mode` only applies when the file is created, so tighten an
+        // existing file *before* the payload is written into it (#82).
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
+    f.write_all(data)?;
     f.flush()?;
     Ok(())
 }
@@ -418,6 +452,61 @@ mod tests {
             assert_eq!(mode, 0o600);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_over_an_existing_world_readable_file_tightens_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("runenote-perm-rewrite-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secret.json");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_private_file_direct(&path, b"new payload").unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "an existing file must be tightened, not just new ones");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new payload");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loading_config_tightens_loose_permissions_and_logs_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("runenote-perm-load-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.theme = ThemePref::Dark;
+        fs::write(config_path(&dir), serde_json::to_string(&cfg).unwrap()).unwrap();
+        fs::set_permissions(config_path(&dir), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(mcp_path(&dir), "{}").unwrap();
+        fs::set_permissions(mcp_path(&dir), fs::Permissions::from_mode(0o640)).unwrap();
+
+        assert_eq!(load_config(&dir), cfg);
+        for p in [config_path(&dir), mcp_path(&dir)] {
+            let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} should be tightened", p.display());
+        }
+        let log = fs::read_to_string(crate::log::log_path(&dir)).unwrap();
+        assert!(log.contains("config.json"), "{log}");
+        assert!(log.contains("mcp.json"), "{log}");
+
+        // A second load sees 0600 and must not append more lines.
+        let before = log.len();
+        let _ = load_config(&dir);
+        let after = fs::read_to_string(crate::log::log_path(&dir)).unwrap();
+        assert_eq!(after.len(), before, "no log spam: {after}");
+
+        // An unreadable/unwritable app dir must never make loading fail.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let _ = load_config(&dir);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

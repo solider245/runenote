@@ -52,7 +52,11 @@ pub fn is_ignored_component(comp: &str) -> bool {
 pub fn scan(root: &Path) -> (Vec<NoteMeta>, Vec<String>) {
     let mut notes = Vec::new();
     let mut dirs = Vec::new();
-    walk(root, root, &mut notes, &mut dirs);
+    // Canonical root: symlinks are only followed when they resolve inside it (#85).
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut visited = BTreeSet::new();
+    visited.insert(root_canon.clone());
+    walk(root, &root_canon, root, &mut visited, &mut notes, &mut dirs);
     notes.sort_by(|a, b| a.rel.cmp(&b.rel));
     dirs.sort();
     dirs.dedup();
@@ -67,7 +71,14 @@ fn mtime_nanos(meta: &fs::Metadata) -> u128 {
         .unwrap_or(0)
 }
 
-fn walk(root: &Path, dir: &Path, notes: &mut Vec<NoteMeta>, dirs: &mut Vec<String>) {
+fn walk(
+    root: &Path,
+    root_canon: &Path,
+    dir: &Path,
+    visited: &mut BTreeSet<PathBuf>,
+    notes: &mut Vec<NoteMeta>,
+    dirs: &mut Vec<String>,
+) {
     let Ok(read) = fs::read_dir(dir) else { return };
     for entry in read.flatten() {
         let path = entry.path();
@@ -75,20 +86,59 @@ fn walk(root: &Path, dir: &Path, notes: &mut Vec<NoteMeta>, dirs: &mut Vec<Strin
         if is_ignored_component(name) {
             continue;
         }
-        if path.is_dir() {
-            if let Ok(rel) = path.strip_prefix(root) {
-                let rel = rel.to_string_lossy().replace('\\', "/");
-                if !rel.is_empty() {
-                    dirs.push(rel);
-                }
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        let is_symlink = meta.file_type().is_symlink();
+        if is_symlink {
+            // Only follow links that resolve to something inside the vault; broken links
+            // and links escaping the root are skipped (#85).
+            let Ok(canon) = fs::canonicalize(&path) else { continue };
+            if !canon.starts_with(root_canon) {
+                continue;
             }
-            walk(root, &path, notes, dirs);
+            let Ok(target) = fs::metadata(&path) else { continue };
+            if target.is_dir() {
+                descend(root, root_canon, &path, canon, visited, notes, dirs);
+            } else if target.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+                push_note(root, &path, &target, notes);
+            }
+        } else if meta.is_dir() {
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            descend(root, root_canon, &path, canon, visited, notes, dirs);
         } else if path.extension().and_then(|s| s.to_str()) == Some("md") {
-            if let Ok(rel) = path.strip_prefix(root) {
-                let mtime = entry.metadata().map(|m| mtime_nanos(&m)).unwrap_or(0);
-                notes.push(NoteMeta::from_rel_mtime(&rel.to_string_lossy().replace('\\', "/"), mtime));
-            }
+            push_note(root, &path, &meta, notes);
         }
+    }
+}
+
+/// Enter a directory once: `canon` is the resolved path, so a symlink cycle or a second
+/// link to an already-walked directory is skipped instead of recursing forever.
+fn descend(
+    root: &Path,
+    root_canon: &Path,
+    path: &Path,
+    canon: PathBuf,
+    visited: &mut BTreeSet<PathBuf>,
+    notes: &mut Vec<NoteMeta>,
+    dirs: &mut Vec<String>,
+) {
+    if !visited.insert(canon) {
+        return;
+    }
+    if let Ok(rel) = path.strip_prefix(root) {
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if !rel.is_empty() {
+            dirs.push(rel);
+        }
+    }
+    walk(root, root_canon, path, visited, notes, dirs);
+}
+
+fn push_note(root: &Path, path: &Path, meta: &fs::Metadata, notes: &mut Vec<NoteMeta>) {
+    if let Ok(rel) = path.strip_prefix(root) {
+        notes.push(NoteMeta::from_rel_mtime(
+            &rel.to_string_lossy().replace('\\', "/"),
+            mtime_nanos(meta),
+        ));
     }
 }
 
@@ -739,6 +789,74 @@ mod tests {
         let (notes, dirs) = scan(&root);
         assert_eq!(notes.iter().map(|n| n.rel.as_str()).collect::<Vec<_>>(), vec!["real.md"]);
         assert!(dirs.is_empty(), "{dirs:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_skips_symlinks_pointing_outside_the_vault() {
+        use std::os::unix::fs::symlink;
+        let root = tmp("symlink-outside");
+        let outside = tmp("symlink-outside-target");
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(outside.join("secret.md"), "secret").unwrap();
+        fs::write(outside.join("sub/deep.md"), "deep").unwrap();
+        symlink(outside.join("secret.md"), root.join("外链.md")).unwrap();
+        symlink(outside.join("sub"), root.join("外目录")).unwrap();
+        symlink(root.join("missing.md"), root.join("坏链.md")).unwrap();
+        fs::write(root.join("inside.md"), "inside").unwrap();
+
+        let (notes, dirs) = scan(&root);
+        assert_eq!(notes.iter().map(|n| n.rel.as_str()).collect::<Vec<_>>(), vec!["inside.md"]);
+        assert!(dirs.is_empty(), "outside symlink dirs must not appear: {dirs:?}");
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_follows_symlinks_that_stay_inside_the_vault() {
+        use std::os::unix::fs::symlink;
+        let root = tmp("symlink-inside");
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::write(root.join("real/a.md"), "a").unwrap();
+        symlink(root.join("real/a.md"), root.join("link.md")).unwrap();
+
+        let (notes, _) = scan(&root);
+        let rels: Vec<&str> = notes.iter().map(|n| n.rel.as_str()).collect();
+        assert!(rels.contains(&"link.md"), "{rels:?}");
+        assert!(rels.contains(&"real/a.md"), "{rels:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_counts_notes_reached_through_a_symlinked_dir_once() {
+        use std::os::unix::fs::symlink;
+        let root = tmp("symlink-dir-once");
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::write(root.join("real/a.md"), "a").unwrap();
+        symlink(root.join("real"), root.join("alias")).unwrap();
+
+        let (notes, _) = scan(&root);
+        assert_eq!(notes.len(), 1, "a symlinked dir must not duplicate notes: {notes:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_does_not_loop_on_symlink_cycles() {
+        use std::os::unix::fs::symlink;
+        let root = tmp("symlink-cycle");
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("a/b/note.md"), "n").unwrap();
+        symlink(root.join("a"), root.join("a/b/loop")).unwrap();
+        symlink(&root, root.join("a/root-loop")).unwrap();
+
+        let (notes, dirs) = scan(&root);
+        assert_eq!(notes.iter().map(|n| n.rel.as_str()).collect::<Vec<_>>(), vec!["a/b/note.md"]);
+        assert!(dirs.iter().all(|d| !d.contains("loop")), "{dirs:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
