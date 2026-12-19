@@ -1,8 +1,8 @@
 # Changelog
 
-## 未发布 — 插件框架 P1/P2（2026-12-19）
+## 未发布 — 插件框架 P1/P2 + P3 体验（2026-12-19）
 
-插件框架 P1/P2 合并（未发布，版本号待定）。基线：`cargo test` 285 passed / 3 ignored；
+未发布，版本号待定。基线：`cargo test` 310 passed / 3 ignored；
 `scripts/run-acceptance.sh` 全绿（15 场景）。
 
 ### 应用图标
@@ -30,6 +30,16 @@
 - **设置页**：新增「插件」分区，列出 id / 版本 / 类型 / 权限 / 只读配置，可启停、刷新并显示清单错误。
 - **headless**：新增 `plugins` 场景；acceptance 现为 15 个场景。
 
+### P3 使用体验
+
+- **`runenote init [--vault <path>] [--json]`**：幂等创建 vault、`templates/`、欢迎/使用说明与默认 config（不覆盖已有内容，不写密钥）。
+- **全局 `--vault`**：`runenote --vault <V> init|template|plugins|publish …` 与子命令后置写法都可用，不再误入 GUI。
+- **CLI `--json` 统一**：模板 / 插件 / init 的参数错误在 `--json` 下输出 `{"ok":false,"error":"…"}` 并非 0 退出；`plugins enable/disable` 支持 `--json`。
+- **剪贴板新建 `⌘⇧V`**：命令面板 / 快捷键读取剪贴板纯文本，按 `# ` 标题或首行派生文件名（重名自动 `-2`/`-3` 不覆盖），写入 vault 根目录并打开。
+- **复制当前笔记**：命令面板新增「复制当前笔记 Markdown」，优先当前编辑器缓冲、否则读磁盘。
+- **关于页**：新增「打开应用数据目录」「打开 Vault 目录」按钮。
+- **Syncthing**：扫描自动忽略 `*.sync-conflict-*` 冲突文件（`.stfolder`/`.stversions`/`.trash` 等点目录原本已忽略）。
+
 ### 参考插件与文档
 
 - **`edgeever-publish`**（publish）：通过 EdgeEver MCP 写入 notebook；dry-run 不联网不需要 token；按标题幂等（已存在则跳过）；token 只从 `EDGEEVER_TOKEN` 或 `~/.config/alma/secrets/edgeever.env` 读取，不打印。
@@ -39,7 +49,7 @@
 
 ### 验证
 
-- `cargo test`：285 passed / 3 ignored。
+- `cargo test`：310 passed / 3 ignored。
 - `scripts/run-acceptance.sh`：全绿（15 场景）。
 
 ## v0.2.1 — 2026-12-19

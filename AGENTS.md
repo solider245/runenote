@@ -7,7 +7,7 @@ This file is for any coding agent taking over the repo.
 
 - Read `README.md` (Chinese; `README.en.md` for English) and `CHANGELOG.md`.
   `BRIEF.md` and `REPORT.md` are v0.1 historical snapshots — `CHANGELOG.md` is current.
-- Run `RUSTUP_TOOLCHAIN=1.99.1 cargo test --bin runenote` (expect **285 passed**, 3 ignored).
+- Run `RUSTUP_TOOLCHAIN=1.99.1 cargo test --bin runenote` (expect **310 passed**, 3 ignored).
 - `cargo check --bin runenote` must stay at **0 warnings**.
 - `cargo clippy --bin runenote` is recorded, not enforced (0.2.x baseline: 47 warnings); don't add new ones.
 - Version is `0.2.1` (see `CHANGELOG.md`; plugin framework is unreleased); `THIRD_PARTY_LICENSES.md` must match `Cargo.lock`
@@ -51,7 +51,8 @@ This file is for any coding agent taking over the repo.
 - `src/plugins.rs` — plugin host (manifest v1, `plugins list|validate|test|enable|disable|run`, `publish`, subprocess JSON stdio, output cap/timeout, `plugin-data` config).
 - `src/templates.rs` — AI-first frontmatter `kind`, 9 built-in templates, template discovery/rendering, `runenote template list|show|new`.
 - `src/update.rs` — portable self-update: manifest, sha256 download, `bin/current|previous|ignored` pointers.
-- `src/main.rs` — CLI (`--version`, `--help`, `--vault`, `serve`, `template`, `plugins`, `publish`), window setup.
+- `src/main.rs` — CLI (`--version`, `--help`, `--vault`, `serve`, `init`, `template`, `plugins`, `publish`), window setup.
+- `src/init.rs` — idempotent `runenote init` (vault/templates/default config); app icon is `assets/icon.png` (Kubai `book-sparkle`, MIT) set via `rune::set_app_icon`.
 - Plugin framework plan/recipes/reference plugins: `docs/PLUGIN-FRAMEWORK-PLAN-2026-12-19.md`, `docs/recipes/`, `examples/plugins/`, fixtures in `fixtures/plugins/`.
 
 ## Good next steps (pick something small and verifiable)
