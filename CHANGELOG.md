@@ -1,5 +1,43 @@
 # Changelog
 
+## 未发布 — 插件框架 P1/P2（2026-12-19）
+
+插件框架 P1/P2 合并（未发布，版本号待定）。基线：`cargo test` 282 passed / 3 ignored；
+`scripts/run-acceptance.sh` 全绿（15 场景）。
+
+### AI-first 文本协议与模板
+
+- **frontmatter `kind`**：9 个内置模板（`report` / `ledger` / `daily` / `decision` / `checklist` / `handoff` / `runbook` / `lesson` / `glossary`），未知或缺失按 `note` 处理；模板自带 `status: draft`、`date: {{date}}` 等骨架。
+- **模板发现顺序**：`vault/templates/<name>.md` > `app_dir/plugins/<id>/templates/<name>.md` > 内置模板。
+- **模板 CLI**：`runenote template list|show|new`；`new` 支持 `--title` / `--out` / `--vault` / `--json`。
+
+### 插件协议 v1
+
+- **目录即插件**：`app_dir/plugins/<id>/plugin.json` 必需，可选 `README.md` / `templates/` / `prompts/`；私有配置与状态在 `app_dir/plugin-data/<id>/config.json`，启停记录在 `app_dir/plugins.json`（`enabled` / `bindings`）。
+- **三种类型**：`recipe`（模板 + 提示词，无运行入口）、`publish`（发布一篇笔记）、`command`（CLI 动作）。
+- **子进程 JSON stdio**：`command` 是参数数组、不走 shell，cwd 为插件目录；stdin 输入 JSON，stdout 最后一行返回结果 JSON，stderr 作为日志；环境变量带 `RUNENOTE_APP_DIR` / `RUNENOTE_VAULT` / `RUNENOTE_PLUGIN_ID` / `RUNENOTE_PLUGIN_DATA_DIR` / `RUNENOTE_PLUGIN_API=1`。
+- **权限声明**：`vault.read` / `vault.write` / `net` / `process`，在设置页展示（只是声明与展示，不是 OS 沙箱）。
+- **timeout / dry-run**：默认 30s，`timeout_secs` 可覆盖（上限 3600）；`--dry-run` 只预览、不真正发布。
+- **config 覆盖**：manifest 的 `config` 默认值被 `plugin-data/<id>/config.json` 覆盖后，作为 stdin 的 `config` 传给插件。
+
+### CLI 与界面
+
+- **插件 CLI**：`runenote plugins list|validate|test|enable|disable|run` 与 `runenote publish <id> <note-path>`；`list` / `validate` / `test` / `run` / `publish` 支持 `--json`，`--vault` 可全局或子命令后给。
+- **设置页**：新增「插件」分区，列出 id / 版本 / 类型 / 权限 / 只读配置，可启停、刷新并显示清单错误。
+- **headless**：新增 `plugins` 场景；acceptance 现为 15 个场景。
+
+### 参考插件与文档
+
+- **`edgeever-publish`**（publish）：通过 EdgeEver MCP 写入 notebook；dry-run 不联网不需要 token；按标题幂等（已存在则跳过）；token 只从 `EDGEEVER_TOKEN` 或 `~/.config/alma/secrets/edgeever.env` 读取，不打印。
+- **`competitor-analysis`**（recipe）：`report` 模板 + 竞品分析提示词，无 `command`、无权限。
+- **`docs/recipes/*`**：竞品分析、变更台账、故障复盘三页配方 + `docs/recipes/README.md` 索引。
+- **`fixtures/plugins/demo-*`**：recipe / publish / command 三类测试插件。
+
+### 验证
+
+- `cargo test`：282 passed / 3 ignored。
+- `scripts/run-acceptance.sh`：全绿（15 场景）。
+
 ## v0.2.1 — 2026-12-19
 
 - Fix single-instance lock on macOS/Windows: a leftover `lock` file from a force-killed process no longer blocks startup for 12 hours; the PID is checked with `kill -0` (Unix) / `tasklist` (Windows).

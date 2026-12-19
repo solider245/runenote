@@ -2,6 +2,12 @@
 
 本目录放「recipe」页面：每个 recipe 一页，写清「这个流程做什么 / 需要哪个插件或模板 / 给 AI 的提示词示例 / 怎么改成自己的」。用户直接说「按 docs/recipes/竞品分析.md 帮我改」，AI 照文档改模板或插件即可，无需动核心代码。
 
+## 现有 recipe
+
+- [竞品分析（report）](competitor-analysis.md)
+- [变更台账（ledger）+ EdgeEver 发布](change-ledger.md)
+- [故障复盘（incident review）](incident-review.md)
+
 ## 什么是 recipe
 
 recipe 是 RuneNote 的「AI 操作配方」，由一组**模板 + 提示词 + 检查约定**组成，以插件形式存在（`types: ["recipe"]`），无运行入口，无网络，不改 vault：
