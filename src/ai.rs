@@ -1,7 +1,7 @@
 //! OpenAI-compatible chat completions with SSE streaming, plus prompt assembly.
 
 use std::io::{BufRead, BufReader};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,8 @@ pub const NOTE_CHAR_LIMIT: usize = 24_000;
 pub const DEFAULT_TEMPERATURE: f32 = 0.7;
 /// Highest temperature most OpenAI-compatible endpoints accept.
 pub const MAX_TEMPERATURE: f32 = 2.0;
+/// Quick-pick values offered next to the Temperature setting.
+pub const TEMPERATURE_PRESETS: [f32; 3] = [0.2, 0.7, 1.0];
 /// Chat history is trimmed to the most recent N messages …
 pub const HISTORY_MAX_MESSAGES: usize = 12;
 /// … and to at most this many characters in total.
@@ -155,6 +157,13 @@ pub fn build_system_prompt(skills: &[Skill], current_note: Option<&str>) -> Stri
         }
     }
     s
+}
+
+/// `(messages, characters)` the next request would replay after [`trim_history`] — the
+/// history budget shown next to the AI input.
+pub fn history_budget(history: &[AiMessage]) -> (usize, usize) {
+    let kept = trim_history(history);
+    (kept.len(), kept.iter().map(|m| m.content.chars().count()).sum())
 }
 
 /// Most recent live (non-error) history that fits [`HISTORY_MAX_MESSAGES`] and
@@ -307,6 +316,30 @@ pub fn format_duration(ms: u64) -> String {
     } else {
         format!("{:.1}s", ms as f64 / 1000.0)
     }
+}
+
+/// Settings label for a connection-test result: the existing `连接测试: …` prefix plus the
+/// measured duration when the background test has already published one.
+pub fn test_connection_line(result: &str, duration_ms: Option<u64>) -> String {
+    match duration_ms {
+        Some(ms) => format!("连接测试: {result}（耗时 {}）", format_duration(ms)),
+        None => format!("连接测试: {result}"),
+    }
+}
+
+/// Conversation as clipboard-ready Markdown: one `## User` / `## Assistant` block per
+/// non-empty message body. Reasoning traces are deliberately left out.
+pub fn conversation_markdown(messages: &[AiMessage]) -> String {
+    let mut blocks: Vec<String> = Vec::new();
+    for m in messages {
+        let body = m.content.trim();
+        if body.is_empty() {
+            continue;
+        }
+        let role = if m.role == "user" { "User" } else { "Assistant" };
+        blocks.push(format!("## {role}\n\n{body}"));
+    }
+    blocks.join("\n\n")
 }
 
 /// One-line stats under the reply: token usage plus wall-clock duration.
@@ -525,14 +558,23 @@ pub fn test_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String>
     Ok(models)
 }
 
+/// Sentinel stored in the shared duration slot until a connection test finishes.
+pub const AI_TEST_MS_NONE: u64 = u64::MAX;
+
+/// Run [`test_models`] on a background thread. `started` is captured by the caller when the
+/// test begins; the elapsed milliseconds are published into `duration_ms` *before* the result
+/// becomes visible in the returned slot, so a reader of the result always sees its duration.
 pub fn spawn_test_models(
     base_url: String,
     api_key: String,
+    started: Instant,
+    duration_ms: Arc<AtomicU64>,
 ) -> Arc<Mutex<Option<Result<Vec<String>, String>>>> {
     let slot: Arc<Mutex<Option<Result<Vec<String>, String>>>> = Arc::new(Mutex::new(None));
     let slot2 = Arc::clone(&slot);
     std::thread::spawn(move || {
         let res = test_models(&base_url, &api_key);
+        duration_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
         if let Ok(mut g) = slot2.lock() {
             *g = Some(res);
         }
@@ -697,6 +739,38 @@ mod tests {
         assert!(trim_history(&[AiMessage::error("boom")]).is_empty());
     }
 
+    // #23 the budget line reports the same messages/characters the request will replay.
+    #[test]
+    fn history_budget_matches_trim_history() {
+        assert_eq!(history_budget(&[]), (0, 0));
+        assert_eq!(history_budget(&[AiMessage::user("abc")]), (1, 3));
+        let hist: Vec<AiMessage> = (0..30).map(|i| AiMessage::user(format!("m{i}"))).collect();
+        let kept = trim_history(&hist);
+        let expected = (kept.len(), kept.iter().map(|m| m.content.chars().count()).sum());
+        assert_eq!(history_budget(&hist), expected);
+        assert_eq!(history_budget(&hist).0, HISTORY_MAX_MESSAGES);
+        // Errors are not replayed, so they never count toward the budget.
+        assert_eq!(history_budget(&[AiMessage::error("boom")]), (0, 0));
+    }
+
+    // #29 conversation export uses role headings, keeps bodies and skips reasoning/empty ones.
+    #[test]
+    fn conversation_markdown_formats_roles_and_skips_empty_reasoning() {
+        let msgs = vec![
+            AiMessage::user("你好"),
+            AiMessage::assistant("").with_reasoning("只有推理"),
+            AiMessage::assistant("回答").with_reasoning("推理原文"),
+            AiMessage::error("出错了"),
+        ];
+        assert_eq!(
+            conversation_markdown(&msgs),
+            "## User\n\n你好\n\n## Assistant\n\n回答\n\n## Assistant\n\n出错了"
+        );
+        assert!(!conversation_markdown(&msgs).contains("推理原文"));
+        assert!(!conversation_markdown(&msgs).contains("只有推理"));
+        assert_eq!(conversation_markdown(&[]), "");
+    }
+
     #[test]
     fn sse_parser_reads_three_deltas_and_done() {
         let lines = [
@@ -785,6 +859,20 @@ mod tests {
         assert_eq!(stats_line(None, None), "");
         assert_eq!(format_duration(0), "0ms");
         assert_eq!(format_duration(1_500), "1.5s");
+    }
+
+    // #25 the connection-test label carries the measured duration once it is known.
+    #[test]
+    fn test_connection_line_includes_formatted_duration() {
+        assert_eq!(
+            test_connection_line("连接正常，模型: mock-model", Some(820)),
+            "连接测试: 连接正常，模型: mock-model（耗时 820ms）"
+        );
+        assert_eq!(
+            test_connection_line("连接失败: boom", Some(3_400)),
+            "连接测试: 连接失败: boom（耗时 3.4s）"
+        );
+        assert_eq!(test_connection_line("测试中…", None), "连接测试: 测试中…");
     }
 
     // #22 HTTP failures keep the code/body and say what to do next.
@@ -907,6 +995,44 @@ mod tests {
         let err = t.error.as_deref().unwrap();
         assert!(err.contains("超时"), "timed-out request must say so: {err}");
         assert!(err.contains("Base URL"), "timeout hint must be actionable: {err}");
+    }
+
+    // #25 the background connection test publishes its elapsed time before the result.
+    #[test]
+    fn spawn_test_models_records_elapsed_ms() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"data":[{"id":"mock-model"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let duration = Arc::new(AtomicU64::new(AI_TEST_MS_NONE));
+        let slot = spawn_test_models(
+            format!("http://{addr}/v1"),
+            "sk-x".into(),
+            Instant::now(),
+            Arc::clone(&duration),
+        );
+        let mut result = None;
+        for _ in 0..300 {
+            if let Some(r) = slot.lock().unwrap().clone() {
+                result = Some(r);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(result.unwrap().unwrap(), vec!["mock-model".to_string()]);
+        assert_ne!(duration.load(Ordering::Relaxed), AI_TEST_MS_NONE);
     }
 
     // §19 production timeouts match the documented values.

@@ -575,6 +575,7 @@ mod tests {
 // ---------------------------------------------------------------------------
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune::TextEdit;
@@ -827,6 +828,8 @@ pub struct AiState {
     pub models_open: bool,
     /// Show the `reasoning_content` traces collected from reasoning models.
     pub show_reasoning: bool,
+    /// Message indices whose reasoning block is expanded (collapsed by default).
+    pub reasoning_open: BTreeSet<usize>,
 }
 
 impl Default for AiState {
@@ -845,6 +848,21 @@ impl Default for AiState {
             models: Vec::new(),
             models_open: false,
             show_reasoning: false,
+            reasoning_open: BTreeSet::new(),
+        }
+    }
+}
+
+impl AiState {
+    /// Whether message `index`'s reasoning block is expanded.
+    pub fn reasoning_expanded(&self, index: usize) -> bool {
+        self.reasoning_open.contains(&index)
+    }
+
+    /// Expand/collapse message `index`'s reasoning block.
+    pub fn toggle_reasoning(&mut self, index: usize) {
+        if !self.reasoning_open.remove(&index) {
+            self.reasoning_open.insert(index);
         }
     }
 }
@@ -1159,6 +1177,8 @@ pub struct AppState {
     pub ai: AiState,
     pub ai_test_slot: Option<Arc<Mutex<Option<Result<Vec<String>, String>>>>>,
     pub ai_test_result: Option<String>,
+    /// Elapsed milliseconds of the last connection test (`AI_TEST_MS_NONE` until it finishes).
+    pub ai_test_ms: Arc<AtomicU64>,
     pub mcp: Vec<McpServer>,
     /// Last-test summaries loaded from `mcp-state.json`; pruned to the configured servers on save.
     pub mcp_test_cache: BTreeMap<String, mcp::McpTestSummary>,
@@ -1285,6 +1305,7 @@ impl AppState {
             ai: AiState::default(),
             ai_test_slot: None,
             ai_test_result: None,
+            ai_test_ms: Arc::new(AtomicU64::new(crate::ai::AI_TEST_MS_NONE)),
             mcp: Vec::new(),
             mcp_test_cache: BTreeMap::new(),
             mcp_form: McpForm::default(),
@@ -2150,6 +2171,30 @@ impl AppState {
         self.copy_text(text, "当前笔记");
     }
 
+    /// Copy one message's reasoning trace only (never the answer text). Empty traces are a
+    /// no-op, matching the hidden controls in the AI panel.
+    pub fn copy_ai_reasoning(&mut self, index: usize) {
+        let Some(reasoning) = self.ai.messages.get(index).map(|m| m.reasoning.clone()) else {
+            return;
+        };
+        if reasoning.trim().is_empty() {
+            return;
+        }
+        self.copy_text(reasoning, "推理过程");
+    }
+
+    /// Copy the whole conversation as Markdown. An empty conversation only toasts; the
+    /// clipboard is left untouched.
+    pub fn copy_ai_conversation(&mut self) {
+        let markdown = crate::ai::conversation_markdown(&self.ai.messages);
+        if markdown.trim().is_empty() {
+            self.set_toast("当前对话为空");
+            return;
+        }
+        self.clipboard_copy = Some(markdown);
+        self.set_toast("已复制当前对话 Markdown");
+    }
+
     /// 从剪贴板纯文本派生标题：优先第一个 `# ` 标题，否则第一条非空行（剥常见
     /// Markdown 前缀/后缀，截断至 24 字符）；全空则 None。
     fn title_from_clipboard(text: &str) -> Option<String> {
@@ -2279,6 +2324,7 @@ impl AppState {
         self.ai.usage = None;
         self.ai.duration_ms = None;
         self.ai.models_open = false;
+        self.ai.reasoning_open.clear();
     }
 
     /// Open/close the model dropdown; fetch `/models` the first time it is opened.
@@ -2325,9 +2371,22 @@ impl AppState {
 
     pub fn start_ai_test(&mut self) {
         self.ai_test_result = Some("测试中…".into());
+        // The start time lives with the background test; the duration lands in the shared
+        // slot before the result does, so the settings label can always pair the two.
+        let started = std::time::Instant::now();
+        let duration_ms = Arc::new(AtomicU64::new(crate::ai::AI_TEST_MS_NONE));
+        self.ai_test_ms = Arc::clone(&duration_ms);
         let base = self.config.ai.base_url.clone();
         let key = self.config.ai.api_key.clone();
-        self.ai_test_slot = Some(crate::ai::spawn_test_models(base, key));
+        self.ai_test_slot = Some(crate::ai::spawn_test_models(base, key, started, duration_ms));
+    }
+
+    /// Measured duration of the last connection test, `None` while it runs or before the first.
+    pub fn ai_test_duration_ms(&self) -> Option<u64> {
+        match self.ai_test_ms.load(Ordering::Relaxed) {
+            crate::ai::AI_TEST_MS_NONE => None,
+            ms => Some(ms),
+        }
     }
 
     pub fn toggle_skill_by_slug(&mut self, slug: &str) {
@@ -3260,6 +3319,8 @@ impl AppState {
         if prompt.is_empty() || self.ai.streaming {
             return;
         }
+        // Expansion state is index-based; drop entries that no longer point at a message.
+        self.ai.reasoning_open.retain(|&i| i < self.ai.messages.len());
         self.ai.messages.push(AiMessage::user(prompt.clone()));
         self.ai.last_prompt = Some(prompt.clone());
         let note = if self.ai.include_note { Some(self.active_body()) } else { None };
@@ -3362,6 +3423,7 @@ impl AppState {
             }
             "copy-wikilink" => self.copy_active_wikilink(),
             "copy-note" => self.copy_active_note(),
+            "copy-ai-chat" => self.copy_ai_conversation(),
             "delete-note" => {
                 self.view = View::Notes;
                 self.begin_delete_active();
@@ -3435,6 +3497,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("daily-next", "下一天的每日笔记", ""),
     ("copy-wikilink", "复制当前笔记的 wikilink", ""),
     ("copy-note", "复制当前笔记 Markdown", ""),
+    ("copy-ai-chat", "复制当前对话 Markdown", ""),
     ("delete-note", "删除当前笔记", ""),
     ("reveal-in-folder", "在文件夹中显示当前笔记", ""),
     ("quick-open", "快速切换", "⌘O"),
@@ -4239,6 +4302,72 @@ mod ui_robust_tests {
 
         s.copy_active_note();
         assert_eq!(s.clipboard_copy.as_deref(), Some("# A\n磁盘内容\n"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #24 reasoning blocks start collapsed, toggle independently and reset with the chat.
+    #[test]
+    fn reasoning_blocks_default_to_collapsed_and_toggle() {
+        let mut ai = AiState::default();
+        assert!(!ai.reasoning_expanded(0));
+        ai.toggle_reasoning(0);
+        assert!(ai.reasoning_expanded(0));
+        assert!(!ai.reasoning_expanded(1), "blocks toggle independently");
+        ai.toggle_reasoning(0);
+        assert!(!ai.reasoning_expanded(0));
+
+        let (root, mut s) = state_with_vault("reasoning-reset");
+        s.ai.messages = vec![AiMessage::assistant("a").with_reasoning("r")];
+        s.ai.toggle_reasoning(0);
+        assert!(s.ai.reasoning_expanded(0));
+        s.clear_ai();
+        assert!(!s.ai.reasoning_expanded(0), "clear_ai drops the expansion state");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #24 the copy button copies the reasoning trace alone, never the answer text.
+    #[test]
+    fn copy_ai_reasoning_copies_only_the_trace() {
+        let (root, mut s) = state_with_vault("copy-reasoning");
+        s.ai.messages = vec![AiMessage::assistant("正文").with_reasoning("推理原文")];
+        s.copy_ai_reasoning(0);
+        assert_eq!(s.clipboard_copy.as_deref(), Some("推理原文"));
+        assert!(s.toast.as_deref().unwrap_or("").contains("推理过程"));
+        // Empty reasoning hides the control; calling the helper anyway is a no-op.
+        s.clipboard_copy = None;
+        s.ai.messages[0].reasoning.clear();
+        s.copy_ai_reasoning(0);
+        assert!(s.clipboard_copy.is_none());
+        s.copy_ai_reasoning(9);
+        assert!(s.clipboard_copy.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #29 an empty conversation toasts and never writes the clipboard, even via the command.
+    #[test]
+    fn copy_ai_conversation_empty_toasts_and_skips_clipboard() {
+        let (root, mut s) = state_with_vault("copy-chat-empty");
+        s.copy_ai_conversation();
+        assert_eq!(s.toast.as_deref(), Some("当前对话为空"));
+        assert!(s.clipboard_copy.is_none());
+        s.run_command("copy-ai-chat");
+        assert!(s.clipboard_copy.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #29 the command copies the role-headed Markdown (without reasoning) to the clipboard.
+    #[test]
+    fn copy_ai_conversation_queues_markdown() {
+        let (root, mut s) = state_with_vault("copy-chat");
+        s.ai.messages = vec![
+            AiMessage::user("问题"),
+            AiMessage::assistant("回答").with_reasoning("推理"),
+        ];
+        s.run_command("copy-ai-chat");
+        let md = s.clipboard_copy.clone().expect("non-empty chat is queued");
+        assert_eq!(md, "## User\n\n问题\n\n## Assistant\n\n回答");
+        assert!(!md.contains("推理"));
+        assert_eq!(s.toast.as_deref(), Some("已复制当前对话 Markdown"));
         let _ = fs::remove_dir_all(&root);
     }
 

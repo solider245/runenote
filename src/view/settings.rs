@@ -236,6 +236,7 @@ fn ai_section(s: &AppState, k: &Kit) -> El {
             .on_edit(|s: &mut AppState| &mut s.edits.ai_temperature)
             .on_change(|s: &mut AppState, _| apply_settings(s))
             .build(k).key("settings-ai-temperature"), Some("采样温度 0–2：越小越稳定、越大越发散；留空或越界回落到 0.7")))
+        .child(temperature_chips(k))
         .child(
             row().w_full().gap(8.0).items_center()
                 .child(Button::new("测试连接").variant(ButtonVariant::Outline).control_size(ControlSize::Small)
@@ -244,7 +245,7 @@ fn ai_section(s: &AppState, k: &Kit) -> El {
                         s.start_ai_test();
                     }).build(k).key("ai-test"))
                 .child(match &s.ai_test_result {
-                    Some(r) => text(format!("连接测试: {r}")).font(k.ty.small).color(k.c.text_muted).key("ai-test-result"),
+                    Some(r) => text(crate::ai::test_connection_line(r, s.ai_test_duration_ms())).font(k.ty.small).color(k.c.text_muted).key("ai-test-result"),
                     None => text("调用 GET /models 验证连接").font(k.ty.small).color(k.c.text_faint).key("ai-test-result"),
                 }),
         )
@@ -1026,8 +1027,67 @@ pub fn apply_settings(s: &mut AppState) {
     s.persist_config();
 }
 
+/// `0.2 / 0.7 / 1.0` chips next to the Temperature field.
+fn temperature_chips(k: &Kit) -> El {
+    let mut chips = row()
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(text("预设").font(k.ty.small).color(k.c.text_faint));
+    for (i, preset) in crate::ai::TEMPERATURE_PRESETS.iter().enumerate() {
+        let preset = *preset;
+        chips = chips.child(
+            Button::new(preset.to_string())
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press(move |s: &mut AppState| apply_temperature_preset(s, preset))
+                .build(k)
+                .key(format!("settings-ai-temp-{i}")),
+        );
+    }
+    chips
+}
+
+/// Quick-pick chips: write the value into the Temperature field and run the normal
+/// apply/persist path (`apply_settings`), so behavior matches typing the number.
+pub fn apply_temperature_preset(s: &mut AppState, value: f32) {
+    let value = crate::ai::clamp_temperature(value);
+    s.edits.ai_temperature = TextEdit::new(value.to_string());
+    apply_settings(s);
+    s.set_toast(format!("Temperature 已设为 {value}"));
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn state_with_vault(name: &str) -> (std::path::PathBuf, AppState) {
+        let root = std::env::temp_dir().join(format!("runenote-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let app = root.join("app");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        (root, AppState::setup(app, Some(vault)))
+    }
+
+    // #30 the preset chips write the field and persist through apply_settings.
+    #[test]
+    fn temperature_presets_write_through_apply_and_persist() {
+        let (root, mut s) = state_with_vault("temperature-presets");
+        for preset in crate::ai::TEMPERATURE_PRESETS {
+            apply_temperature_preset(&mut s, preset);
+            assert_eq!(s.config.ai.temperature, preset);
+            assert_eq!(s.edits.ai_temperature.text, preset.to_string());
+            assert_eq!(crate::state::load_config(&s.app_dir).ai.temperature, preset);
+            assert!(s.toast.as_deref().unwrap_or("").contains(&preset.to_string()));
+        }
+        // Out-of-range presets still go through the clamp.
+        apply_temperature_preset(&mut s, 9.0);
+        assert_eq!(s.config.ai.temperature, crate::ai::MAX_TEMPERATURE);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn secret_fields_are_marked_secure_in_ui_state() {
         let cfg = crate::state::Config::default();

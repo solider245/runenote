@@ -170,26 +170,52 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                     .w_full()
                     .px(4.0)
                     .gap(2.0);
-                // `reasoning_content` lives next to the answer, never mixed into it.
+                // `reasoning_content` lives next to the answer, never mixed into it. The block
+                // starts collapsed so long traces do not push the answer off screen.
                 if s.ai.show_reasoning && !m.reasoning.is_empty() {
-                    bubble = bubble.child(
-                        col()
-                            .key(format!("ai-reasoning-{i}"))
-                            .w_full()
-                            .px(8.0)
-                            .py(6.0)
-                            .radius(6.0)
-                            .fill(c.layer_02)
-                            .gap(2.0)
-                            .child(text("推理过程").font(k.ty.small).color(c.text_faint))
-                            .child(
-                                text(m.reasoning.clone())
-                                    .font(k.ty.small)
-                                    .color(c.text_muted)
-                                    .wrap()
-                                    .wrap_anywhere(),
-                            ),
-                    );
+                    let expanded = s.ai.reasoning_expanded(i);
+                    let mut block = col()
+                        .key(format!("ai-reasoning-{i}"))
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(c.layer_02)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .gap(4.0)
+                                .child(text("推理过程").font(k.ty.small).color(c.text_faint))
+                                .child(spacer())
+                                .child(
+                                    Button::new(if expanded { "收起" } else { "展开" })
+                                        .variant(ButtonVariant::Ghost)
+                                        .control_size(ControlSize::Mini)
+                                        .on_press(move |s: &mut AppState| s.ai.toggle_reasoning(i))
+                                        .build(k)
+                                        .key(format!("ai-reasoning-toggle-{i}")),
+                                )
+                                .child(
+                                    Button::new("复制")
+                                        .variant(ButtonVariant::Ghost)
+                                        .control_size(ControlSize::Mini)
+                                        .on_press(move |s: &mut AppState| s.copy_ai_reasoning(i))
+                                        .build(k)
+                                        .key(format!("ai-reasoning-copy-{i}")),
+                                ),
+                        );
+                    if expanded {
+                        block = block.child(
+                            text(m.reasoning.clone())
+                                .font(k.ty.small)
+                                .color(c.text_muted)
+                                .wrap()
+                                .wrap_anywhere(),
+                        );
+                    }
+                    bubble = bubble.child(block);
                 }
                 if m.content.is_empty() {
                     bubble = bubble.child(
@@ -282,6 +308,14 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                         .key("ai-models-toggle"),
                 )
                 .child(
+                    Button::new("复制对话")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press(|s: &mut AppState| s.copy_ai_conversation())
+                        .build(k)
+                        .key("ai-copy-chat"),
+                )
+                .child(
                     Button::new("清空")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
@@ -363,6 +397,20 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                 .wrap()
                 .wrap_anywhere()
                 .key("ai-notice"),
+        );
+    }
+    // #23 how much of the history budget the next request would use.
+    if !s.ai.messages.is_empty() {
+        let (count, chars) = crate::ai::history_budget(&s.ai.messages);
+        panel = panel.child(
+            text(format!(
+                "下次请求历史：{count}/{} 条 · {chars}/{} 字符",
+                crate::ai::HISTORY_MAX_MESSAGES,
+                crate::ai::HISTORY_CHAR_LIMIT
+            ))
+            .font(k.ty.small)
+            .color(c.text_faint)
+            .key("ai-history-budget"),
         );
     }
     panel.child(input_row)
