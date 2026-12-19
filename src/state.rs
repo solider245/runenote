@@ -1913,6 +1913,9 @@ pub struct AppState {
     pub backlinks_stale: bool,
     pub note_menu_open: bool,
     pub note_menu_target: Option<String>,
+    /// #47: target-folder picker for moving a note, opened from the note menu / palette.
+    pub move_note_open: bool,
+    pub move_note_target: Option<String>,
     /// Parsed note bodies keyed by rel path, invalidated by (mtime, size) or explicit clears.
     pub body_cache: std::collections::HashMap<String, BodyCacheEntry>,
     /// Rendered Markdown previews keyed by note/mtime/width/theme/source (#63). Interior
@@ -2063,6 +2066,8 @@ impl AppState {
             backlinks_stale: true,
             note_menu_open: false,
             note_menu_target: None,
+            move_note_open: false,
+            move_note_target: None,
             body_cache: std::collections::HashMap::new(),
             preview_cache: std::cell::RefCell::new(PreviewCache::new()),
             clipboard_copy: None,
@@ -3467,6 +3472,82 @@ impl AppState {
         self.note_menu_target = None;
     }
 
+    /// #47: open the target-folder picker for `rel` (the note menu closes behind it).
+    pub fn open_move_note(&mut self, rel: &str) {
+        self.note_menu_open = false;
+        self.note_menu_target = None;
+        self.move_note_target = Some(rel.to_string());
+        self.move_note_open = true;
+    }
+
+    pub fn close_move_note(&mut self) {
+        self.move_note_open = false;
+        self.move_note_target = None;
+    }
+
+    /// #47: move `rel` into `target_dir` ("" = vault root). A dirty buffer is saved first;
+    /// when that save fails nothing is moved. On success every open tab, the last-note
+    /// pointer, the body/preview caches and the vault/search state follow the new path.
+    pub fn move_note_to(&mut self, rel: &str, target_dir: &str) -> bool {
+        self.flush_editor_to_tab();
+        if let Some(idx) = self.tabs.iter().position(|t| t.note_path == rel) {
+            // `save_tab_if_dirty` is false for a clean tab too, so only a dirty tab that
+            // failed to save aborts the move.
+            if self.tabs[idx].dirty && !self.save_tab_if_dirty(idx) {
+                return false;
+            }
+        }
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            self.set_toast("移动失败: 未打开 vault");
+            return false;
+        };
+        match vault::move_note(&root, rel, target_dir) {
+            Ok(new_rel) => {
+                for t in self.tabs.iter_mut() {
+                    if t.note_path == rel {
+                        t.note_path = new_rel.clone();
+                        t.title = Path::new(&new_rel)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&new_rel)
+                            .to_string();
+                    }
+                }
+                self.body_cache.remove(rel);
+                self.body_cache.remove(&new_rel);
+                self.preview_cache.borrow_mut().invalidate_rel(rel);
+                self.preview_cache.borrow_mut().invalidate_rel(&new_rel);
+                if let Some(pos) = self.recent_notes.iter().position(|r| r == rel) {
+                    self.recent_notes[pos] = new_rel.clone();
+                }
+                if self.config.last_note.as_deref() == Some(rel) {
+                    self.config.last_note = Some(new_rel.clone());
+                    self.persist_config();
+                }
+                self.refresh_vault();
+                // Reveal the moved note: expand the destination and its parents.
+                if let Some(v) = &mut self.vault {
+                    let mut prefix = String::new();
+                    for part in target_dir.split('/').filter(|p| !p.is_empty()) {
+                        if !prefix.is_empty() {
+                            prefix.push('/');
+                        }
+                        prefix.push_str(part);
+                        v.expanded_dirs.insert(prefix.clone());
+                    }
+                }
+                self.remember_last_note();
+                self.close_move_note();
+                self.set_toast(format!("已移动到 {new_rel}"));
+                true
+            }
+            Err(e) => {
+                self.set_toast(format!("移动失败: {e}"));
+                false
+            }
+        }
+    }
+
     pub fn set_toast(&mut self, msg: impl Into<String>) {
         // Toasts can echo server errors, so credentials never reach the screen (#86).
         self.toast = Some(crate::log::redact(&msg.into()));
@@ -3483,6 +3564,16 @@ impl AppState {
     /// Paint one more page of the sidebar file tree (#65).
     pub fn show_more_tree_rows(&mut self) {
         self.tree_limit = self.tree_limit.saturating_add(TREE_PAGE_SIZE);
+    }
+
+    /// #46 「折叠全部」: collapse every folder and return to the first page. Notes and
+    /// directories are untouched, so root-level rows stay visible and expanding restores.
+    pub fn collapse_all_tree(&mut self) {
+        if let Some(v) = &mut self.vault {
+            v.expanded_dirs.clear();
+        }
+        self.tree_limit = TREE_PAGE_SIZE;
+        self.set_toast("已折叠全部文件夹");
     }
 
     // --- #79 clipboard helpers ------------------------------------------------
@@ -4417,6 +4508,11 @@ impl AppState {
             "focus-mode" => self.toggle_focus_mode(),
             "keys-help" => self.open_keys_help(),
             "tree-sort" => self.toggle_tree_sort(),
+            "collapse-tree" => self.collapse_all_tree(),
+            "move-note" => match self.active_tab().map(|t| t.note_path.clone()) {
+                Some(rel) => self.open_move_note(&rel),
+                None => self.set_toast("没有打开的笔记"),
+            },
             _ => {}
         }
     }
@@ -4489,6 +4585,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("focus-mode", "专注模式（隐藏左右栏）", "⌘\\"),
     ("keys-help", "快捷键一览", "⌘/"),
     ("tree-sort", "切换文件树排序（名称/最近修改）", ""),
+    ("collapse-tree", "折叠全部文件夹", ""),
+    ("move-note", "移动当前笔记到文件夹", ""),
 ];
 
 pub fn filtered_commands(query: &str) -> Vec<(&'static str, &'static str, &'static str)> {
@@ -4949,6 +5047,146 @@ mod ui_robust_tests {
         assert_eq!(s.tree_limit, TREE_PAGE_SIZE);
         s.show_more_tree_rows();
         assert_eq!(s.tree_limit, TREE_PAGE_SIZE * 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #46: 折叠全部清空展开集合、回到首页，但根目录/根笔记仍可见，重新展开即可恢复。
+    #[test]
+    fn collapse_all_tree_keeps_root_rows_and_expanding_restores() {
+        let (root, mut s) = state_with_vault("collapse-all");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::create_dir_all(vault_dir.join("文件夹/子")).unwrap();
+        fs::write(vault_dir.join("文件夹/子/嵌套.md"), "# 嵌套\n").unwrap();
+        fs::write(vault_dir.join("根.md"), "# 根\n").unwrap();
+        s.refresh_vault();
+        {
+            let v = s.vault.as_mut().unwrap();
+            v.expanded_dirs.insert("文件夹".into());
+            v.expanded_dirs.insert("文件夹/子".into());
+        }
+        s.tree_limit = TREE_PAGE_SIZE * 3;
+
+        s.collapse_all_tree();
+        {
+            let v = s.vault.as_ref().unwrap();
+            assert!(v.expanded_dirs.is_empty());
+            assert_eq!(v.notes.len(), 2, "collapsing never deletes data");
+            let rows = tree_rows_page(v, TreeSort::Name, usize::MAX).0;
+            assert!(
+                rows.iter().any(|r| matches!(r, TreeRow::Dir { rel, .. } if rel == "文件夹")),
+                "root folder stays visible"
+            );
+            assert!(
+                rows.iter().any(|r| matches!(r, TreeRow::Note { rel, .. } if rel == "根.md")),
+                "root note stays visible"
+            );
+            assert!(
+                !rows.iter().any(|r| matches!(r, TreeRow::Note { rel, .. } if rel == "文件夹/子/嵌套.md")),
+                "nested note is folded away"
+            );
+        }
+        assert_eq!(s.tree_limit, TREE_PAGE_SIZE, "back to the first page");
+
+        s.vault.as_mut().unwrap().expanded_dirs.insert("文件夹".into());
+        let rows = tree_rows_page(s.vault.as_ref().unwrap(), TreeSort::Name, usize::MAX).0;
+        assert!(rows.iter().any(|r| matches!(r, TreeRow::Dir { rel, .. } if rel == "文件夹/子")));
+        s.vault.as_mut().unwrap().expanded_dirs.insert("文件夹/子".into());
+        let rows = tree_rows_page(s.vault.as_ref().unwrap(), TreeSort::Name, usize::MAX).0;
+        assert!(rows.iter().any(|r| matches!(r, TreeRow::Note { rel, .. } if rel == "文件夹/子/嵌套.md")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #47: a successful move follows through tabs, last_note, vault and tree expansion.
+    #[test]
+    fn move_note_updates_tab_last_note_and_vault_state() {
+        let (root, mut s) = state_with_vault("move-state");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::create_dir_all(vault_dir.join("项目/子")).unwrap();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        let tab_id = s.active_tab().unwrap().id;
+        s.open_note_menu("a.md");
+        s.open_move_note("a.md");
+        assert!(s.move_note_open && !s.note_menu_open, "picker replaces the note menu");
+        assert_eq!(s.move_note_target.as_deref(), Some("a.md"));
+
+        assert!(s.move_note_to("a.md", "项目/子"));
+        assert!(!s.move_note_open, "picker closes after the move");
+        assert!(s.toast.as_deref().unwrap_or("").contains("已移动到 项目/子/a.md"));
+        let tab = s.tabs.iter().find(|t| t.id == tab_id).unwrap();
+        assert_eq!(tab.note_path, "项目/子/a.md");
+        assert_eq!(tab.title, "a");
+        assert_eq!(s.config.last_note.as_deref(), Some("项目/子/a.md"));
+        let v = s.vault.as_ref().unwrap();
+        assert!(v.notes.iter().any(|n| n.rel == "项目/子/a.md"));
+        assert!(!v.notes.iter().any(|n| n.rel == "a.md"));
+        assert!(
+            v.expanded_dirs.contains("项目") && v.expanded_dirs.contains("项目/子"),
+            "destination folder is revealed"
+        );
+        assert!(vault_dir.join("项目/子/a.md").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #47: a same-name destination aborts the move and leaves tab + both files untouched.
+    #[test]
+    fn move_note_conflict_keeps_tab_and_both_files() {
+        let (root, mut s) = state_with_vault("move-conflict");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::create_dir_all(vault_dir.join("归档")).unwrap();
+        fs::write(vault_dir.join("a.md"), "源内容").unwrap();
+        fs::write(vault_dir.join("归档/a.md"), "已有内容").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+
+        assert!(!s.move_note_to("a.md", "归档"));
+        assert!(s.toast.as_deref().unwrap_or("").contains("移动失败"));
+        assert_eq!(s.active_tab().unwrap().note_path, "a.md");
+        assert_eq!(fs::read_to_string(vault_dir.join("a.md")).unwrap(), "源内容");
+        assert_eq!(fs::read_to_string(vault_dir.join("归档/a.md")).unwrap(), "已有内容");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #47: an illegal or missing target fails without touching the open tab or the file.
+    #[test]
+    fn move_note_invalid_target_keeps_tab_unchanged() {
+        let (root, mut s) = state_with_vault("move-invalid-state");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "x").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+
+        for target in ["..", "不存在"] {
+            assert!(!s.move_note_to("a.md", target));
+            assert!(s.toast.as_deref().unwrap_or("").contains("移动失败"), "{target}");
+            assert_eq!(s.active_tab().unwrap().note_path, "a.md");
+            assert!(vault_dir.join("a.md").exists());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #47: an unsaved buffer is written to disk before the move, then follows the new path.
+    #[test]
+    fn move_dirty_note_saves_before_moving() {
+        let (root, mut s) = state_with_vault("move-dirty");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::create_dir_all(vault_dir.join("归档")).unwrap();
+        fs::write(vault_dir.join("草稿.md"), "# 草稿\n").unwrap();
+        s.refresh_vault();
+        s.open_note("草稿.md");
+        s.editor.text = "# 草稿\n未保存的内容\n".into();
+        s.flush_editor_to_tab();
+        assert!(s.active_tab().unwrap().dirty);
+
+        assert!(s.move_note_to("草稿.md", "归档"));
+        assert_eq!(s.active_tab().unwrap().note_path, "归档/草稿.md");
+        assert!(!s.active_tab().unwrap().dirty, "saved before the move");
+        assert_eq!(
+            fs::read_to_string(vault_dir.join("归档/草稿.md")).unwrap(),
+            "# 草稿\n未保存的内容\n"
+        );
+        assert!(!vault_dir.join("草稿.md").exists());
         let _ = fs::remove_dir_all(&root);
     }
 

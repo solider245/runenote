@@ -99,6 +99,14 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                         .key("sidebar-new-folder"),
                 )
                 .child(
+                    Button::new("折叠")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.collapse_all_tree())
+                        .build(k)
+                        .key("sidebar-collapse-all"),
+                )
+                .child(
                     Button::new(s.tree_sort.label())
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
@@ -377,9 +385,10 @@ fn body_results(s: &AppState, k: &Kit, query: &str) -> El {
     list
 }
 
-/// Right-click note menu dialog (rename / delete / copy / send to Telegram).
+/// Right-click note menu dialog (rename / move / delete / copy / send to Telegram).
 pub fn build_overlays(s: &AppState, k: &Kit, layer: &mut Vec<rune::El>) {
     note_menu_dialog(s, k, layer);
+    move_note_dialog(s, k, layer);
     tab_menu_dialog(s, k, layer);
 }
 
@@ -392,6 +401,7 @@ fn note_menu_dialog(s: &AppState, k: &Kit, layer: &mut Vec<rune::El>) {
     let c = &k.c;
     let title = rel.rsplit('/').next().unwrap_or(&rel).to_string();
     let rel_rename = rel.clone();
+    let rel_move = rel.clone();
     let rel_delete = rel.clone();
     let rel_tg = rel.clone();
     let rel_link = rel.clone();
@@ -412,6 +422,14 @@ fn note_menu_dialog(s: &AppState, k: &Kit, layer: &mut Vec<rune::El>) {
                 })
                 .build(k)
                 .key("note-menu-rename"),
+        )
+        .child(
+            Button::new("移动到文件夹…")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| s.open_move_note(&rel_move))
+                .build(k)
+                .key("note-menu-move"),
         )
         .child(
             Button::new("复制 wikilink")
@@ -473,9 +491,71 @@ fn note_menu_dialog(s: &AppState, k: &Kit, layer: &mut Vec<rune::El>) {
     Dialog::new("note-menu", format!("笔记操作 · {title}"))
         .open(s.note_menu_open)
         .width(340.0)
-        .height(380.0)
+        .height(430.0)
         .body_padded(true)
         .on_close(|s: &mut AppState| s.close_note_menu())
+        .child(body)
+        .build(k, layer);
+}
+
+/// #47 target-folder picker for moving a note. The list is the current vault's directories
+/// plus the root; the folder the note already lives in is shown disabled.
+fn move_note_dialog(s: &AppState, k: &Kit, layer: &mut Vec<rune::El>) {
+    use rune_kit::{Button, ButtonVariant, ControlSize, Dialog};
+    if !s.move_note_open {
+        return;
+    }
+    let Some(rel) = s.move_note_target.clone() else { return };
+    let c = &k.c;
+    let title = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+    let current = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("").to_string();
+    let dirs: Vec<String> = s.vault.as_ref().map(|v| v.dirs.clone()).unwrap_or_default();
+    let mut list = col().key("move-note-list").w_full().gap(4.0);
+    for dir in std::iter::once(String::new()).chain(dirs) {
+        let label = if dir.is_empty() { "根目录".to_string() } else { dir.clone() };
+        let is_current = dir == current;
+        let key = if dir.is_empty() { "move-dir-root".to_string() } else { format!("move-dir-{dir}") };
+        let target = dir.clone();
+        let rel_for_click = rel.clone();
+        list = list.child(
+            Button::new(if is_current { format!("{label}（当前）") } else { label })
+                .variant(if is_current { ButtonVariant::Ghost } else { ButtonVariant::Outline })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    if !is_current {
+                        s.move_note_to(&rel_for_click, &target);
+                    }
+                })
+                .build(k)
+                .key(key),
+        );
+    }
+    let body = col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            text(format!("笔记: {rel}"))
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap()
+                .wrap_anywhere(),
+        )
+        .child(list)
+        .child(
+            Button::new("取消")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.close_move_note())
+                .build(k)
+                .key("move-note-cancel"),
+        );
+    Dialog::new("move-note", format!("移动到文件夹 · {title}"))
+        .open(s.move_note_open)
+        .width(420.0)
+        .height(440.0)
+        .body_padded(true)
+        .body_scrollable(true)
+        .on_close(|s: &mut AppState| s.close_move_note())
         .child(body)
         .build(k, layer);
 }
@@ -637,6 +717,67 @@ mod tests {
         let (root, rt) = runtime("tree-small", false, None);
         assert_eq!(note_rows(&rt), 3);
         assert!(rt.find("tree-show-more").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Vault with a nested folder, an empty target folder and one root note.
+    fn nested_runtime(name: &str) -> (PathBuf, Runtime<AppState>) {
+        let root = std::env::temp_dir().join(format!("runenote-sidebar-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join("文件夹")).unwrap();
+        fs::create_dir_all(vault.join("归档")).unwrap();
+        fs::write(vault.join("文件夹/嵌套.md"), "# 嵌套\n").unwrap();
+        fs::write(vault.join("a.md"), "# A\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        crate::state::save_config(&app_dir, &Config::default()).unwrap();
+        let state = AppState::setup(app_dir, Some(vault));
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        (root, rt)
+    }
+
+    // #46: the header button folds every folder; root rows stay and clicking re-expands.
+    #[test]
+    fn collapse_all_button_folds_and_reopens_the_tree() {
+        let (root, mut rt) = nested_runtime("collapse-button");
+        assert!(rt.find("sidebar-collapse-all").is_some());
+        assert!(rt.find("tree-dir-文件夹").is_some());
+        assert!(rt.find("tree-note-文件夹/嵌套.md").is_some(), "top-level folder starts expanded");
+
+        rt.click("sidebar-collapse-all");
+        rt.frame(0.0);
+        assert!(rt.find("tree-dir-文件夹").is_some(), "root folder remains visible");
+        assert!(rt.find("tree-note-a.md").is_some(), "root note remains visible");
+        assert!(rt.find("tree-note-文件夹/嵌套.md").is_none(), "nested note is folded");
+
+        rt.click("tree-dir-文件夹");
+        rt.frame(0.0);
+        assert!(rt.find("tree-note-文件夹/嵌套.md").is_some(), "expanding restores the rows");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #47: the note menu opens the folder picker and choosing a folder moves the note.
+    #[test]
+    fn note_menu_move_opens_folder_picker_and_moves_the_note() {
+        let (root, mut rt) = nested_runtime("move-picker");
+        rt.update(|s, _| s.open_note_menu("a.md"));
+        rt.frame(0.0);
+        assert!(rt.find("note-menu-move").is_some());
+
+        rt.click("note-menu-move");
+        rt.frame(0.0);
+        assert!(rt.find("move-note-list").is_some());
+        assert!(rt.find("move-dir-root").is_some(), "root is a target");
+        assert!(rt.find("move-dir-归档").is_some(), "vault folders are listed");
+        assert!(rt.find("move-dir-文件夹").is_some());
+
+        rt.click("move-dir-归档");
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_tab().unwrap().note_path, "归档/a.md");
+        assert!(!rt.state.move_note_open, "picker closes after the move");
+        assert!(rt.state.vault.as_ref().unwrap().notes.iter().any(|n| n.rel == "归档/a.md"));
         let _ = fs::remove_dir_all(&root);
     }
 }

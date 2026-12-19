@@ -687,6 +687,47 @@ pub fn rename_note(root: &Path, rel: &str, new_name: &str) -> std::io::Result<St
     Ok(new_rel)
 }
 
+/// Move a note into another folder of the same vault. `target_dir` is vault-relative
+/// (empty = vault root) and must already exist. Traversal (`..`, absolute paths), a
+/// missing target, the note's current folder and an existing destination all fail
+/// without touching the source, so a move never overwrites another note.
+pub fn move_note(root: &Path, rel: &str, target_dir: &str) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+
+    let src_rel = safe_rel(rel).ok_or_else(|| Error::new(ErrorKind::InvalidInput, "笔记路径非法"))?;
+    let src = root.join(&src_rel);
+    if !src.is_file() {
+        return Err(Error::new(ErrorKind::NotFound, format!("笔记不存在: {rel}")));
+    }
+    let dir_rel = safe_rel(target_dir)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, format!("目标文件夹非法: {target_dir}")))?;
+    let dst_dir = root.join(&dir_rel);
+    if !dst_dir.is_dir() {
+        return Err(Error::new(ErrorKind::NotFound, format!("目标文件夹不存在: {target_dir}")));
+    }
+    // A symlinked folder must not move the note outside the vault.
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let dst_canon = fs::canonicalize(&dst_dir)?;
+    if !dst_canon.starts_with(&root_canon) {
+        return Err(Error::new(ErrorKind::InvalidInput, "目标文件夹不在 vault 内"));
+    }
+    let current_dir = src_rel.parent().map(Path::to_path_buf).unwrap_or_default();
+    if current_dir == dir_rel {
+        return Err(Error::new(ErrorKind::InvalidInput, "笔记已在该文件夹"));
+    }
+    let Some(name) = src_rel.file_name() else {
+        return Err(Error::new(ErrorKind::InvalidInput, "笔记路径非法"));
+    };
+    let dst_rel = dir_rel.join(name);
+    let dst_rel = dst_rel.to_string_lossy().replace('\\', "/");
+    let dst = root.join(&dst_rel);
+    if dst.exists() {
+        return Err(Error::new(ErrorKind::AlreadyExists, format!("目标已存在同名文件: {dst_rel}")));
+    }
+    fs::rename(&src, &dst)?;
+    Ok(dst_rel)
+}
+
 pub fn new_folder(root: &Path, rel: &str) -> std::io::Result<()> {
     let clean = safe_rel(rel).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad path"))?;
     fs::create_dir_all(root.join(clean))
@@ -859,6 +900,61 @@ mod tests {
         let new_rel = rename_note(&root, "文件夹/嵌套.md", "改名").unwrap();
         assert_eq!(new_rel, "文件夹/改名.md");
         assert!(root.join("文件夹/改名.md").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_note_into_folder_keeps_content_and_returns_new_rel() {
+        let root = tmp("move-ok");
+        fs::create_dir_all(root.join("归档/子目录")).unwrap();
+        fs::write(root.join("草稿.md"), "正文\n").unwrap();
+        let new_rel = move_note(&root, "草稿.md", "归档/子目录").unwrap();
+        assert_eq!(new_rel, "归档/子目录/草稿.md");
+        assert!(!root.join("草稿.md").exists());
+        assert_eq!(fs::read_to_string(root.join(&new_rel)).unwrap(), "正文\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_note_back_to_root_uses_the_bare_name() {
+        let root = tmp("move-root");
+        fs::create_dir_all(root.join("归档")).unwrap();
+        fs::write(root.join("归档/笔记.md"), "x").unwrap();
+        let new_rel = move_note(&root, "归档/笔记.md", "").unwrap();
+        assert_eq!(new_rel, "笔记.md");
+        assert!(root.join("笔记.md").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_note_refuses_same_name_without_overwriting() {
+        let root = tmp("move-conflict");
+        fs::create_dir_all(root.join("归档")).unwrap();
+        fs::write(root.join("a.md"), "源内容").unwrap();
+        fs::write(root.join("归档/a.md"), "已有内容").unwrap();
+        let err = move_note(&root, "a.md", "归档").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), "源内容", "source stays");
+        assert_eq!(fs::read_to_string(root.join("归档/a.md")).unwrap(), "已有内容", "destination untouched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_note_rejects_traversal_missing_target_and_current_folder() {
+        let root = tmp("move-invalid");
+        fs::create_dir_all(root.join("归档")).unwrap();
+        fs::write(root.join("a.md"), "x").unwrap();
+
+        for bad in ["..", "../外面", "/绝对路径", "归档/../../etc"] {
+            let err = move_note(&root, "a.md", bad).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad}: {err}");
+        }
+        let err = move_note(&root, "a.md", "不存在").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        let err = move_note(&root, "a.md", "").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+
+        assert!(root.join("a.md").exists(), "failed moves never touch the source");
         let _ = fs::remove_dir_all(&root);
     }
 

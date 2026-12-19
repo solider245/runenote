@@ -169,6 +169,8 @@ fn reset_overlays(s: &mut AppState) {
     s.skill_delete_confirm = false;
     s.note_menu_open = false;
     s.note_menu_target = None;
+    s.move_note_open = false;
+    s.move_note_target = None;
     s.keys_help_open = false;
     s.tab_menu_open = false;
     s.tab_menu_target = None;
@@ -783,6 +785,9 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             hit = true;
         } else if s.quick_open {
             s.quick_open = false;
+            hit = true;
+        } else if s.move_note_open {
+            s.close_move_note();
             hit = true;
         } else if s.note_menu_open {
             s.note_menu_open = false;
