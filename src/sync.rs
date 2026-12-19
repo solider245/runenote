@@ -635,13 +635,8 @@ pub fn has_md_ext(rel: &str) -> bool {
     }
 }
 
+/// True for a `.md` path sync should see at all: no dot-directories and no conflict copies.
 pub fn syncable_rel(rel: &str) -> bool {
-    syncable_rel_with(rel, &[])
-}
-
-/// [`syncable_rel`] plus the user's `sync.ignore` globs. Used for the local scan, the remote
-/// listing and therefore also for delete propagation (an ignored path is simply never seen).
-pub fn syncable_rel_with(rel: &str, ignore: &[String]) -> bool {
     let comps: Vec<&str> = rel.split('/').collect();
     if comps
         .iter()
@@ -651,10 +646,13 @@ pub fn syncable_rel_with(rel: &str, ignore: &[String]) -> bool {
     }
     // Conflict copies stay local; uploading them would make them fight across devices.
     let Some(name) = comps.last() else { return false };
-    if name.contains(".conflict-") {
-        return false;
-    }
-    !is_sync_ignored(rel, ignore)
+    !name.contains(".conflict-")
+}
+
+/// [`syncable_rel`] plus the user's `sync.ignore` globs. Used for the local scan, the remote
+/// listing and therefore also for delete propagation (an ignored path is simply never seen).
+pub fn syncable_rel_with(rel: &str, ignore: &[String]) -> bool {
+    syncable_rel(rel) && !is_sync_ignored(rel, ignore)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -750,11 +748,14 @@ pub fn mtime_secs(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
+/// Convenience wrapper for an empty ignore list (kept for tests and callers with no config).
+#[allow(dead_code)]
 pub fn local_files(root: &Path) -> Vec<(NoteMeta, String, i64)> {
     local_files_with(root, &[])
 }
 
-/// [`local_files`] with `sync.ignore` applied to every collected path.
+/// [`local_files`] with `sync.ignore` applied to every collected path. Both sync engines go
+/// through this one scanner, so S3 and Hub see the same set of local notes.
 pub fn local_files_with(root: &Path, ignore: &[String]) -> Vec<(NoteMeta, String, i64)> {
     let mut rels = Vec::new();
     walk_md(root, root, ignore, &mut rels);

@@ -1027,10 +1027,13 @@ struct ApplyCtx<'a> {
     /// Paths this round already pushed: a differing hub copy becomes a conflict copy instead
     /// of silently overwriting the content we just uploaded.
     pushed: &'a BTreeSet<String>,
+    /// `sync.ignore` globs, applied to the local scan and to every remote change (pull,
+    /// conflict and delete decisions alike).
+    ignore: &'a [String],
 }
 
-fn local_map(root: &Path) -> BTreeMap<String, (String, i64)> {
-    sync::local_files(root).into_iter().map(|(n, sha, mt)| (n.rel, (sha, mt))).collect()
+fn local_map(root: &Path, ignore: &[String]) -> BTreeMap<String, (String, i64)> {
+    sync::local_files_with(root, ignore).into_iter().map(|(n, sha, mt)| (n.rel, (sha, mt))).collect()
 }
 
 /// Apply one hub delta to the local vault. Returns the set of syncable paths the delta covered.
@@ -1040,11 +1043,13 @@ fn apply_changes(
     changes: &[HubChange],
     report: &mut SyncReport,
 ) -> BTreeSet<String> {
-    let local = local_map(ctx.root);
+    let local = local_map(ctx.root, ctx.ignore);
     let mut settled: BTreeSet<String> = BTreeSet::new();
     for ch in changes {
         let rel = ch.path.as_str();
-        if !sync::syncable_rel(rel) || safe_hub_rel(rel).is_none() {
+        // Same ignore helper as the S3 path: an ignored note is never pulled, conflict-copied
+        // or deleted, and does not count as settled for the push phase.
+        if !sync::syncable_rel_with(rel, ctx.ignore) || safe_hub_rel(rel).is_none() {
             continue;
         }
         settled.insert(ch.path.clone());
@@ -1112,6 +1117,8 @@ fn apply_changes(
 
 /// Two-way sync of `.md` files against a hub. `seq`-based delta pull, sha-based push,
 /// conflict copies for paths touched on both sides, deletions only when `hub_delete` is on.
+/// `sync.ignore` globs are applied to the local scan and to every remote change, so ignored
+/// notes are never pushed, pulled or deleted in either direction.
 ///
 /// Two delta reads per round: the first drives what we apply, the second (taken *after* our
 /// own pushes) advances `hub_seq` without skipping anything another client pushed in
@@ -1123,22 +1130,26 @@ pub fn sync_hub_vault(
     stamp: &str,
 ) -> Result<SyncReport, String> {
     let client = HubClient::from_config(cfg);
+    let ignore = cfg.ignore.as_slice();
+    // Manifest entries for now-ignored paths are dropped so un-ignoring later re-syncs the
+    // note (a stale sha would otherwise look "already synced" forever).
+    manifest.files.retain(|r, _| !sync::is_sync_ignored(r, ignore));
     let mut report = SyncReport::default();
     let known: Vec<String> = manifest
         .files
         .keys()
-        .filter(|r| sync::syncable_rel(r) && safe_hub_rel(r).is_some())
+        .filter(|r| sync::syncable_rel_with(r, ignore) && safe_hub_rel(r).is_some())
         .cloned()
         .collect();
 
     // 1. Apply the hub delta accumulated since the last round.
     let delta = client.delta(manifest.hub_seq)?;
     let none: BTreeSet<String> = BTreeSet::new();
-    let ctx = ApplyCtx { root, delete_enabled: cfg.hub_delete, stamp, pushed: &none };
+    let ctx = ApplyCtx { root, delete_enabled: cfg.hub_delete, stamp, pushed: &none, ignore };
     let settled = apply_changes(&ctx, manifest, &delta.changes, &mut report);
 
     // 2. Push local additions/modifications the delta did not cover.
-    let local = local_map(root);
+    let local = local_map(root, ignore);
     let mut pushed: BTreeSet<String> = BTreeSet::new();
     for (rel, (lsha, lmt)) in &local {
         if settled.contains(rel) {
@@ -1183,7 +1194,7 @@ pub fn sync_hub_vault(
     // 4. Second delta read: everything that landed while we were pushing (our own writes and
     //    any concurrent push) is applied and the cursor advances past it.
     let tail = client.delta(delta.seq)?;
-    let ctx2 = ApplyCtx { root, delete_enabled: cfg.hub_delete, stamp, pushed: &pushed };
+    let ctx2 = ApplyCtx { root, delete_enabled: cfg.hub_delete, stamp, pushed: &pushed, ignore };
     apply_changes(&ctx2, manifest, &tail.changes, &mut report);
     manifest.hub_seq = tail.seq;
     manifest.last_sync = sync::now_secs();
@@ -1794,6 +1805,106 @@ mod tests {
         assert!(rb.errors.is_empty(), "{rb:?}");
         assert_eq!(read(&b, "a.md"), None, "B deleted the note to match the hub");
         assert_eq!(read(&b, "keep.md").as_deref(), Some("K\n"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_sync_ignore_skips_local_pushes() {
+        let hub = Hub::start("ignore-push");
+        let root = tmp_dir("ignore-push-vault");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        write(&vault, "keep.md", "K\n");
+        write(&vault, "drafts/a.md", "D\n");
+        let mut cfg = hub.cfg();
+        cfg.ignore = vec!["drafts/**".into()];
+        let mut manifest = SyncManifest::default();
+        let r = sync_hub_vault(&vault, &cfg, &mut manifest, "20261219-100000").unwrap();
+        assert!(r.errors.is_empty(), "{r:?}");
+        assert_eq!(r.uploaded, 1, "only keep.md is pushed: {r:?}");
+        assert!(!manifest.files.contains_key("drafts/a.md"));
+        let paths: Vec<String> = hub.client().delta(0).unwrap().changes.into_iter().map(|c| c.path).collect();
+        assert_eq!(paths, vec!["keep.md".to_string()]);
+        assert_eq!(read(&vault, "drafts/a.md").as_deref(), Some("D\n"), "ignored local note stays on disk");
+
+        // A later round does not push it either.
+        let r2 = sync_hub_vault(&vault, &cfg, &mut manifest, "20261219-100100").unwrap();
+        assert_eq!(r2.uploaded, 0, "{r2:?}");
+        assert_eq!(hub.client().delta(0).unwrap().changes.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_sync_ignore_skips_remote_pulls() {
+        let hub = Hub::start("ignore-pull");
+        hub.client().put_note("keep.md", "K\n").unwrap();
+        hub.client().put_note("secret/a.md", "S\n").unwrap();
+        let root = tmp_dir("ignore-pull-vault");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let mut cfg = hub.cfg();
+        cfg.ignore = vec!["secret/**".into()];
+        let mut manifest = SyncManifest::default();
+        let r = sync_hub_vault(&vault, &cfg, &mut manifest, "20261219-100000").unwrap();
+        assert!(r.errors.is_empty(), "{r:?}");
+        assert_eq!(r.downloaded, 1, "only keep.md is pulled: {r:?}");
+        assert_eq!(read(&vault, "keep.md").as_deref(), Some("K\n"));
+        assert_eq!(read(&vault, "secret/a.md"), None, "ignored remote note is never pulled");
+        assert!(!manifest.files.contains_key("secret/a.md"));
+
+        // Remote edits of an ignored note are not pulled either.
+        hub.client().put_note("secret/a.md", "S2\n").unwrap();
+        let r2 = sync_hub_vault(&vault, &cfg, &mut manifest, "20261219-100100").unwrap();
+        assert_eq!(r2.downloaded, 0, "{r2:?}");
+        assert_eq!(read(&vault, "secret/a.md"), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_sync_ignore_skips_delete_propagation() {
+        let hub = Hub::start("ignore-del");
+        let root = tmp_dir("ignore-del-vault");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        write(&vault, "keep.md", "K\n");
+        write(&vault, "drafts/a.md", "D\n");
+        let mut cfg = hub.cfg();
+        cfg.hub_delete = true;
+        let mut manifest = SyncManifest::default();
+        sync_hub_vault(&vault, &cfg, &mut manifest, "20261219-100000").unwrap();
+        assert_eq!(hub.client().delta(0).unwrap().changes.len(), 2);
+
+        // Ignore the path, then delete it locally: the hub copy must survive untouched.
+        cfg.ignore = vec!["drafts/**".into()];
+        fs::remove_file(vault.join("drafts/a.md")).unwrap();
+        let r = sync_hub_vault(&vault, &cfg, &mut manifest, "20261219-100100").unwrap();
+        assert!(r.errors.is_empty(), "{r:?}");
+        assert_eq!(r.uploaded, 0, "no delete push for an ignored path: {r:?}");
+        assert_eq!(hub.client().fetch_note("drafts/a.md").unwrap(), "D\n");
+        assert!(hub.client().delta(2).unwrap().changes.iter().all(|c| !c.deleted), "no tombstone");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_sync_ignore_skips_remote_tombstones() {
+        let hub = Hub::start("ignore-tombstone");
+        hub.client().put_note("drafts/a.md", "D\n").unwrap();
+        let root = tmp_dir("ignore-tombstone-vault");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        write(&vault, "drafts/a.md", "D\n");
+        let mut cfg = hub.cfg();
+        cfg.hub_delete = true;
+        cfg.ignore = vec!["drafts/**".into()];
+        let mut manifest = SyncManifest::default();
+        sync_hub_vault(&vault, &cfg, &mut manifest, "20261219-100000").unwrap();
+
+        // The hub deletes the note, but an ignored path is not deleted locally.
+        hub.client().delete_note("drafts/a.md").unwrap();
+        let r = sync_hub_vault(&vault, &cfg, &mut manifest, "20261219-100100").unwrap();
+        assert!(r.errors.is_empty(), "{r:?}");
+        assert_eq!(r.downloaded, 0, "{r:?}");
+        assert_eq!(read(&vault, "drafts/a.md").as_deref(), Some("D\n"));
         let _ = fs::remove_dir_all(&root);
     }
 
