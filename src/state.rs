@@ -3419,6 +3419,42 @@ impl AppState {
         }
     }
 
+    /// #73: full sync status text for the cloud chip hover tooltip.
+    pub fn sync_status_full(&self) -> String {
+        if self.sync.running {
+            return "同步中…".to_string();
+        }
+        if !self.sync.last_summary.is_empty() {
+            return format!("云: {} （{}）", self.sync.status_short, self.sync.last_sync_display);
+        }
+        "云: 未同步".to_string()
+    }
+
+    /// #73: full git status text for the git chip hover tooltip.
+    pub fn git_status_full(&self) -> String {
+        if !self.git.is_repo {
+            return "当前 vault 不是 Git 仓库".to_string();
+        }
+        let sha = self.git.last_commit.as_deref().unwrap_or("-");
+        let mut out = format!("Git 分支 HEAD: {sha}（短 SHA 点击可复制）");
+        if self.git.auto_commit {
+            out.push_str("；自动提交已开启");
+        }
+        if self.git.missing_identity {
+            out.push_str("；未配置 git user.name / user.email，自动提交会被拒绝");
+        }
+        out
+    }
+
+    /// #78: truncate a tab title to at most `max_chars` visible characters, keeping whole
+    /// characters (no UTF-8 splitting). Returns the original when it already fits.
+    pub fn truncate_title(title: &str, max_chars: usize) -> String {
+        if title.chars().count() <= max_chars {
+            return title.to_string();
+        }
+        title.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…"
+    }
+
     pub fn select_skill(&mut self, slug: &str) {
         if let Some(s) = self.skills.iter().find(|s| s.slug == slug) {
             self.skills_selected = Some(s.slug.clone());
@@ -5590,4 +5626,92 @@ mod ui_robust_tests {
         assert_eq!(st.counter_label(), "3/3");
         assert_eq!(st.current(), Some((6, 9)));
     }
+
+    // #78: 标签标题省略，hover 显示完整名（纯函数：truncate_title）。
+    #[test]
+    fn truncate_title_keeps_short_titles_whole() {
+        assert_eq!(crate::state::truncate_title("笔记", 26), "笔记");
+        assert_eq!(crate::state::truncate_title("短标题.md", 26), "短标题.md");
+    }
+
+    #[test]
+    fn truncate_title_cuts_long_titles_at_char_boundary() {
+        let long = "这是一个非常非常长的笔记标题，肯定超过二十六个字符";
+        let out = crate::state::truncate_title(&long, 26);
+        assert!(out.chars().count() == 26, "truncated to max_chars incl. ellipsis: {out}");
+        assert!(out.ends_with('…'), "ends with ellipsis: {out}");
+        assert!(long.starts_with(&out.strip_suffix('…').unwrap()), "keeps the prefix intact");
+    }
+
+    #[test]
+    fn truncate_title_exact_fit_is_not_cut() {
+        let s = "a".repeat(26);
+        assert_eq!(crate::state::truncate_title(&s, 26), s);
+    }
+
+    // #73: 状态栏云 chip hover 显示完整状态。
+    #[test]
+    fn sync_status_full_reports_configured_and_idle() {
+        let mut s = AppState::default_setup_empty();
+        s.sync.status_short = "云: ↑2 ↓1".into();
+        s.sync.last_sync_display = "2026-12-19 10:00:00".into();
+        let full = s.sync_status_full();
+        assert!(full.contains("云: ↑2 ↓1"), "{full}");
+        assert!(full.contains("2026-12-19 10:00:00"), "{full}");
+    }
+
+    #[test]
+    fn sync_status_full_reports_running() {
+        let mut s = AppState::default_setup_empty();
+        s.sync.running = true;
+        s.sync.status_short = "云: ↑2 ↓1".into();
+        assert_eq!(s.sync_status_full(), "同步中…");
+    }
+
+    #[test]
+    fn sync_status_full_reports_never_synced() {
+        let s = AppState::default_setup_empty();
+        assert_eq!(s.sync_status_full(), "云: 未同步");
+    }
+
+    // #73: Git chip hover 显示完整状态。
+    #[test]
+    fn git_status_full_reports_non_repo() {
+        let s = AppState::default_setup_empty();
+        assert_eq!(s.git_status_full(), "当前 vault 不是 Git 仓库");
+    }
+
+    #[test]
+    fn git_status_full_reports_head_and_auto_commit() {
+        let mut s = AppState::default_setup_empty();
+        s.git.is_repo = true;
+        s.git.last_commit = Some("a1b2c3d".into());
+        s.git.auto_commit = true;
+        let full = s.git_status_full();
+        assert!(full.contains("a1b2c3d"), "{full}");
+        assert!(full.contains("自动提交已开启"), "{full}");
+    }
+
+    #[test]
+    fn git_status_full_reports_missing_identity() {
+        let mut s = default_setup_empty();
+        s.git.is_repo = true;
+        s.git.last_commit = Some("a1b2c3d".into());
+        s.git.missing_identity = true;
+        let full = s.git_status_full();
+        assert!(full.contains("未配置 git user.name / user.email"), "{full}");
+    }
+}
+
+/// Minimal `AppState` for pure-function tests: empty vault dir, no real files needed.
+fn default_setup_empty() -> AppState {
+    let dir = std::env::temp_dir().join(format!("runenote-empty-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    crate::state::save_config(&dir, &Config::default()).unwrap();
+    let root = dir.join("vault");
+    fs::create_dir_all(&root).unwrap();
+    let mut s = AppState::setup(dir, Some(root));
+    // `setup` opens the vault; the empty vault still yields a valid state.
+    s
 }

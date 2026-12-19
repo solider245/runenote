@@ -79,7 +79,18 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                     .grow(1.0)
                     .center()
                     .gap(10.0)
-                    .child(text("没有打开的笔记").font(k.ty.ui_medium).color(c.text_muted))
+                    .child(
+                        text("没有打开的笔记")
+                            .font(k.ty.ui_medium)
+                            .color(c.text_muted)
+                            .key("empty-no-note"),
+                    )
+                    .child(
+                        text("新建第一篇笔记")
+                            .font(k.ty.ui)
+                            .color(c.text_muted)
+                            .key("empty-cta"),
+                    )
                     .child(
                         Button::new("新建笔记")
                             .variant(ButtonVariant::Contrast)
