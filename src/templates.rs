@@ -512,6 +512,7 @@ pub fn cli(args: &[String], app_dir: &Path) -> i32 {
 fn cli_with_writer(args: &[String], app_dir: &Path, out: &mut dyn Write) -> i32 {
     let has_help = args.iter().any(|a| a == "--help" || a == "-h");
     let has_version = args.iter().any(|a| a == "--version" || a == "-V");
+    let json = has_flag(args, "--json");
     if args.is_empty() || has_help {
         let _ = writeln!(out, "{}", template_help());
         return 0;
@@ -525,6 +526,9 @@ fn cli_with_writer(args: &[String], app_dir: &Path, out: &mut dyn Write) -> i32 
         "show" => cli_show(&args[1..], app_dir, out),
         "new" => cli_new(&args[1..], app_dir, out),
         other => {
+            if json {
+                return cli_error(out, true, 2, &format!("未知的子命令: {other}"));
+            }
             let _ = writeln!(out, "未知的子命令: {other}");
             let _ = writeln!(out, "{}", template_help());
             2
@@ -532,12 +536,48 @@ fn cli_with_writer(args: &[String], app_dir: &Path, out: &mut dyn Write) -> i32 
     }
 }
 
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+/// `--vault` 后必须有非空路径；`--vault --json` 这类也视为缺值。
+fn vault_arg_error(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--vault" {
+            match args.get(i + 1) {
+                Some(value) if !value.is_empty() && !value.starts_with("--") => i += 2,
+                _ => return Some("--vault 需要一个路径".to_string()),
+            }
+        } else if let Some(value) = args[i].strip_prefix("--vault=") {
+            if value.is_empty() {
+                return Some("--vault 需要一个路径".to_string());
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// CLI 错误出口：`--json` 时输出 `{"ok":false,"error":...}`，否则输出人类可读文本。
+fn cli_error(out: &mut dyn Write, json: bool, code: i32, message: &str) -> i32 {
+    if json {
+        let value = serde_json::json!({"ok": false, "error": message});
+        let _ = writeln!(out, "{value}");
+    } else {
+        let _ = writeln!(out, "{message}");
+    }
+    code
+}
+
 fn template_help() -> String {
     concat!(
         "用法：runenote template <子命令> [选项]\n\n\
         子命令：\n\
           list [--json]                  列出可用模板（发现顺序：vault > 插件 > 内置）\n\
-          show <name>                    打印指定模板的内容\n\
+          show <name> [--json]           打印指定模板的内容\n\
           new <name> [--title <title>] [--out <rel>] [--vault <path>] [--json]\n\
                                          从模板新建笔记，默认输出 <vault>/<name>-<date>.md\n\n\
         选项：\n\
@@ -593,9 +633,15 @@ fn vault_from_args(args: &[String]) -> PathBuf {
 }
 
 fn cli_list(args: &[String], app_dir: &Path, out: &mut dyn Write) -> i32 {
-    let vault = vault_from_args(args);
     let (remaining, _) = extract_vault(args);
-    let json = remaining.iter().any(|a| a == "--json");
+    let json = has_flag(args, "--json");
+    if let Some(error) = vault_arg_error(args) {
+        return cli_error(out, json, 2, &error);
+    }
+    if let Some(unexpected) = remaining.iter().find(|a| a.as_str() != "--json") {
+        return cli_error(out, json, 2, &format!("意外的参数: {unexpected}"));
+    }
+    let vault = vault_from_args(args);
     let infos = list_templates(&vault, app_dir);
     if json {
         match serde_json::to_string_pretty(&infos) {
@@ -603,10 +649,7 @@ fn cli_list(args: &[String], app_dir: &Path, out: &mut dyn Write) -> i32 {
                 let _ = writeln!(out, "{s}");
                 0
             }
-            Err(e) => {
-                let _ = writeln!(out, "序列化失败: {e}");
-                1
-            }
+            Err(e) => cli_error(out, true, 1, &format!("序列化失败: {e}")),
         }
     } else {
         if infos.is_empty() {
@@ -626,12 +669,19 @@ fn cli_list(args: &[String], app_dir: &Path, out: &mut dyn Write) -> i32 {
 }
 
 fn cli_show(args: &[String], app_dir: &Path, out: &mut dyn Write) -> i32 {
-    let vault = vault_from_args(args);
     let (remaining, _) = extract_vault(args);
-    let Some(name) = remaining.first().cloned() else {
-        let _ = writeln!(out, "用法: runenote template show <name>");
-        return 2;
+    let json = has_flag(args, "--json");
+    if let Some(error) = vault_arg_error(args) {
+        return cli_error(out, json, 2, &error);
+    }
+    let positional: Vec<&String> = remaining.iter().filter(|a| a.as_str() != "--json").collect();
+    let Some(name) = positional.first().map(|name| (*name).clone()) else {
+        return cli_error(out, json, 2, "用法: runenote template show <name> [--vault <path>] [--json]");
     };
+    if let Some(unexpected) = positional.get(1) {
+        return cli_error(out, json, 2, &format!("意外的参数: {unexpected}"));
+    }
+    let vault = vault_from_args(args);
     match read_template(&vault, app_dir, &name) {
         Ok(content) => {
             let _ = write!(out, "{content}");
@@ -640,32 +690,38 @@ fn cli_show(args: &[String], app_dir: &Path, out: &mut dyn Write) -> i32 {
             }
             0
         }
-        Err(e) => {
-            let _ = writeln!(out, "模板未找到: {name} ({e})");
-            1
-        }
+        Err(e) => cli_error(out, json, 1, &format!("模板未找到: {name} ({e})")),
     }
 }
 
 fn cli_new(args: &[String], app_dir: &Path, out: &mut dyn Write) -> i32 {
-    let vault = vault_from_args(args);
     let (remaining, _) = extract_vault(args);
+    if let Some(error) = vault_arg_error(args) {
+        return cli_error(out, has_flag(args, "--json"), 2, &error);
+    }
+    let vault = vault_from_args(args);
 
     let mut title: Option<String> = None;
     let mut out_rel: Option<String> = None;
-    let mut json = false;
+    let mut json = has_flag(args, "--json");
     let mut name: Option<String> = None;
 
     let mut i = 0;
     while i < remaining.len() {
         let a = &remaining[i];
         if a == "--title" {
-            title = remaining.get(i + 1).cloned();
+            match remaining.get(i + 1) {
+                Some(value) => title = Some(value.clone()),
+                None => return cli_error(out, json, 2, "--title 需要一个值"),
+            }
             i += 2;
             continue;
         }
         if a == "--out" {
-            out_rel = remaining.get(i + 1).cloned();
+            match remaining.get(i + 1) {
+                Some(value) => out_rel = Some(value.clone()),
+                None => return cli_error(out, json, 2, "--out 需要一个值"),
+            }
             i += 2;
             continue;
         }
@@ -684,19 +740,18 @@ fn cli_new(args: &[String], app_dir: &Path, out: &mut dyn Write) -> i32 {
             out_rel = Some(o.to_string());
         } else if let Some(v) = a.strip_prefix("--vault=") {
             let _ = v; // 已被 vault_from_args 读取
+        } else if a.starts_with('-') {
+            return cli_error(out, json, 2, &format!("未知选项: {a}"));
         } else if name.is_none() {
             name = Some(a.clone());
         } else {
-            let _ = writeln!(out, "意外的参数: {a}");
-            let _ = writeln!(out, "{}", new_help());
-            return 2;
+            return cli_error(out, json, 2, &format!("意外的参数: {a}\n{}", new_help()));
         }
         i += 1;
     }
 
     let Some(name) = name else {
-        let _ = writeln!(out, "{}", new_help());
-        return 2;
+        return cli_error(out, json, 2, &new_help());
     };
 
     let date = today();
@@ -713,10 +768,7 @@ fn cli_new(args: &[String], app_dir: &Path, out: &mut dyn Write) -> i32 {
             }
             0
         }
-        Err(e) => {
-            let _ = writeln!(out, "创建失败: {e}");
-            1
-        }
+        Err(e) => cli_error(out, json, 1, &format!("创建失败: {e}")),
     }
 }
 
@@ -959,6 +1011,52 @@ mod tests {
         assert_ne!(code, 0);
         let (code, _out) = run_cli(["new"], &app_dir);
         assert_eq!(code, 2);
+    }
+
+    #[test]
+    fn cli_parameter_errors_are_json_with_json_flag() {
+        let vault = tmp_dir("cli-errors-vault");
+        let app_dir = tmp_dir("cli-errors-app");
+        let vault = vault.to_str().unwrap();
+
+        // show 缺 name。
+        let (code, out) = run_cli(["show", "--json", "--vault", vault], &app_dir);
+        assert_eq!(code, 2);
+        let value: serde_json::Value = serde_json::from_str(&out).expect("show error must be JSON");
+        assert_eq!(value["ok"], false);
+        assert!(value["error"].as_str().unwrap().contains("show"));
+
+        // new 缺 name。
+        let (code, out) = run_cli(["new", "--json"], &app_dir);
+        assert_eq!(code, 2);
+        let value: serde_json::Value = serde_json::from_str(&out).expect("new error must be JSON");
+        assert_eq!(value["ok"], false);
+
+        // new 非法输出路径。
+        let (code, out) = run_cli(["new", "report", "--out", "../evil.md", "--json", "--vault", vault], &app_dir);
+        assert_ne!(code, 0);
+        let value: serde_json::Value = serde_json::from_str(&out).expect("create error must be JSON");
+        assert_eq!(value["ok"], false);
+        assert!(value["error"].as_str().unwrap().contains("创建失败"));
+
+        // list 未知参数。
+        let (code, out) = run_cli(["list", "--bogus", "--json", "--vault", vault], &app_dir);
+        assert_eq!(code, 2);
+        let value: serde_json::Value = serde_json::from_str(&out).expect("list error must be JSON");
+        assert_eq!(value["ok"], false);
+        assert!(value["error"].as_str().unwrap().contains("--bogus"));
+
+        // 未知子命令。
+        let (code, out) = run_cli(["frobnicate", "--json"], &app_dir);
+        assert_eq!(code, 2);
+        let value: serde_json::Value = serde_json::from_str(&out).expect("unknown subcommand must be JSON");
+        assert_eq!(value["ok"], false);
+
+        // 缺少 --vault 的值（即使后面跟着 --json）。
+        let (code, out) = run_cli(["list", "--vault", "--json"], &app_dir);
+        assert_eq!(code, 2);
+        let value: serde_json::Value = serde_json::from_str(&out).expect("vault error must be JSON");
+        assert_eq!(value["ok"], false);
     }
 
     #[test]

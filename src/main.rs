@@ -8,6 +8,7 @@ mod acceptance_tests;
 mod smoke_tests;
 mod daily;
 mod git;
+mod init;
 mod instance;
 mod log;
 mod hub;
@@ -29,7 +30,7 @@ fn help_text() -> String {
         "RuneNote {ver} — local-first Markdown notes with AI, MCP and skills\n\n\
 USAGE:\n  runenote [--vault <path>]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n\n\
 OPTIONS:\n  --vault <path>   open a vault directory (created only if it is the default vault)\n  -V, --version    print version and exit\n  -h, --help       print this help and exit\n\n\
-SUBCOMMANDS:\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
+SUBCOMMANDS:\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  init             prepare the vault + app dir (idempotent, no secrets); see `runenote init --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
 ENVIRONMENT:\n  RUNENOTE_APP_DIR  app data directory (config.json / mcp.json / skills / bin)\n  RUNENOTE_VAULT    default vault path when --vault is not given\n  RUNENOTE_HUB_TOKEN / RUNENOTE_HUB_DATA  defaults for `runenote serve` and Hub sync\n\n\
 DEV:\n  --scene <name> --snap <png>   render a headless scene (debug builds)\n",
         ver = state::APP_VERSION
@@ -55,6 +56,51 @@ fn plugin_cli_requested(args: &[String]) -> bool {
     false
 }
 
+/// True when the first argument is `template` (after [`normalize_global_vault`]).
+fn template_cli_requested(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("template")
+}
+
+/// True when the first argument is `init` (after [`normalize_global_vault`]).
+fn init_cli_requested(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("init")
+}
+
+/// Move leading global `--vault <path>` / `--vault=<path>` flags behind the
+/// subcommand, so `runenote --vault V template list` is dispatched exactly like
+/// `runenote template list --vault V`. Everything after `--` (plugin args) keeps
+/// its order; flags already after the subcommand are untouched.
+fn normalize_global_vault(args: &[String]) -> Vec<String> {
+    let mut leading: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--vault" {
+            match args.get(i + 1) {
+                Some(value) => {
+                    leading.push(arg.clone());
+                    leading.push(value.clone());
+                    i += 2;
+                }
+                None => break,
+            }
+        } else if arg.starts_with("--vault=") {
+            leading.push(arg.clone());
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if leading.is_empty() {
+        return args.to_vec();
+    }
+    let mut rest: Vec<String> = args[i..].to_vec();
+    // Keep the moved flags out of `-- <插件参数...>`.
+    let insert_at = rest.iter().position(|arg| arg == "--").unwrap_or(rest.len());
+    rest.splice(insert_at..insert_at, leading);
+    rest
+}
+
 fn handle_cli_meta(args: &[String]) -> bool {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("RuneNote {}", state::APP_VERSION);
@@ -68,10 +114,19 @@ fn handle_cli_meta(args: &[String]) -> bool {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
     // `runenote serve …` runs the headless sync hub: no window, no GPU warmup.
-    if args.first().map(String::as_str) == Some("serve") {
-        std::process::exit(hub::cli_serve(&args[1..]));
+    // It keeps the raw args: `serve` has its own flag parsing.
+    if raw_args.first().map(String::as_str) == Some("serve") {
+        std::process::exit(hub::cli_serve(&raw_args[1..]));
+    }
+    // Global `--vault` may precede the subcommand (`runenote --vault V template list`);
+    // normalize before dispatch so every CLI sees it after the subcommand.
+    let args = normalize_global_vault(&raw_args);
+    // `init …` is headless: dispatch before `handle_cli_meta` so `runenote init --help`
+    // prints init's help instead of the global one.
+    if init_cli_requested(&args) {
+        std::process::exit(init::cli(&args[1..], &state::app_dir()));
     }
     // Plugin host CLI: `runenote plugins …` / `runenote publish …` never open a window.
     if plugin_cli_requested(&args) {
@@ -80,7 +135,7 @@ fn main() {
     // `template …` is a headless CLI command: dispatch before GUI setup and before
     // `handle_cli_meta` so `runenote template --help` uses the template help text.
     // `--version`/`-V` stay handled globally for the bare command.
-    if args.first().map(String::as_str) == Some("template") {
+    if template_cli_requested(&args) {
         std::process::exit(templates::cli(&args[1..], &state::app_dir()));
     }
     if handle_cli_meta(&args) {
@@ -171,5 +226,61 @@ mod tests {
         assert!(h.contains(crate::state::APP_VERSION));
         assert!(h.contains("--vault"));
         assert!(h.contains("--version"));
+        assert!(h.contains("init"));
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn normalize_global_vault_moves_only_leading_flags() {
+        assert_eq!(
+            crate::normalize_global_vault(&args(&["--vault", "/tmp/v", "template", "list", "--json"])),
+            args(&["template", "list", "--json", "--vault", "/tmp/v"])
+        );
+        assert_eq!(
+            crate::normalize_global_vault(&args(&["--vault=/tmp/v", "plugins", "list"])),
+            args(&["plugins", "list", "--vault=/tmp/v"])
+        );
+        assert_eq!(
+            crate::normalize_global_vault(&args(&["--vault", "a", "--vault=b", "init", "--json"])),
+            args(&["init", "--json", "--vault", "a", "--vault=b"])
+        );
+        // Already in subcommand position (or no subcommand): untouched.
+        let existing = args(&["template", "list", "--vault", "/tmp/v"]);
+        assert_eq!(crate::normalize_global_vault(&existing), existing);
+        let bare = args(&["--vault", "/tmp/v"]);
+        assert_eq!(crate::normalize_global_vault(&bare), bare);
+        // Moved flags stay before `--` so they never become plugin args.
+        assert_eq!(
+            crate::normalize_global_vault(&args(&[
+                "--vault", "/tmp/v", "plugins", "run", "id", "--", "--vault", "x"
+            ])),
+            args(&["plugins", "run", "id", "--vault", "/tmp/v", "--", "--vault", "x"])
+        );
+    }
+
+    #[test]
+    fn global_vault_before_subcommand_routes_to_cli() {
+        // Without normalization the template dispatcher misses the subcommand (the
+        // reproducible bug: `runenote --vault V template list` opened the GUI).
+        let raw = args(&["--vault", "/tmp/v", "template", "list", "--json"]);
+        assert!(!crate::template_cli_requested(&raw));
+        let normalized = crate::normalize_global_vault(&raw);
+        assert!(crate::template_cli_requested(&normalized));
+
+        let normalized = crate::normalize_global_vault(&args(&["--vault=/tmp/v", "plugins", "list"]));
+        assert!(crate::plugin_cli_requested(&normalized));
+        let normalized = crate::normalize_global_vault(&args(&["--vault", "/tmp/v", "publish", "id", "n.md"]));
+        assert!(crate::plugin_cli_requested(&normalized));
+        let normalized = crate::normalize_global_vault(&args(&["--vault", "/tmp/v", "init", "--json"]));
+        assert!(crate::init_cli_requested(&normalized));
+
+        // A bare vault flag is not a subcommand request.
+        let normalized = crate::normalize_global_vault(&args(&["--vault", "/tmp/v"]));
+        assert!(!crate::template_cli_requested(&normalized));
+        assert!(!crate::plugin_cli_requested(&normalized));
+        assert!(!crate::init_cli_requested(&normalized));
     }
 }

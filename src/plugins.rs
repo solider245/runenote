@@ -758,17 +758,25 @@ fn print_json(value: &serde_json::Value) {
     }
 }
 
+fn error_payload(message: &str) -> serde_json::Value {
+    serde_json::json!({"ok": false, "error": message})
+}
+
 fn error_exit(json: bool, message: &str) -> i32 {
     if json {
-        print_json(&serde_json::json!({"ok": false, "error": message}));
+        print_json(&error_payload(message));
     } else {
         eprintln!("错误: {message}");
     }
     1
 }
 
-fn usage_error(message: &str) -> i32 {
-    eprintln!("错误: {message}");
+fn usage_error(json: bool, message: &str) -> i32 {
+    if json {
+        print_json(&error_payload(message));
+    } else {
+        eprintln!("错误: {message}");
+    }
     2
 }
 
@@ -820,7 +828,11 @@ fn plugin_target_dir(app_dir: &Path, target: &str) -> PathBuf {
 pub fn cli(args: &[String], app_dir: &Path) -> i32 {
     let (rest, vault) = split_global(args);
     let vault = resolve_vault(vault);
+    let json = has_flag(&rest, "--json");
     let Some(first) = rest.first().map(String::as_str) else {
+        if json {
+            return usage_error(true, "缺少子命令（plugins / publish）");
+        }
         eprint!("{}", plugins_help());
         return 2;
     };
@@ -832,6 +844,9 @@ pub fn cli(args: &[String], app_dir: &Path) -> i32 {
             0
         }
         other => {
+            if json {
+                return usage_error(true, &format!("未知子命令: {other}"));
+            }
             eprintln!("未知子命令: {other}\n");
             eprint!("{}", plugins_help());
             2
@@ -840,7 +855,11 @@ pub fn cli(args: &[String], app_dir: &Path) -> i32 {
 }
 
 fn cmd_plugins(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
+    let json = has_flag(args, "--json");
     let Some(sub) = args.first().map(String::as_str) else {
+        if json {
+            return usage_error(true, "缺少 plugins 子命令");
+        }
         eprint!("{}", plugins_help());
         return 2;
     };
@@ -857,6 +876,9 @@ fn cmd_plugins(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
             0
         }
         other => {
+            if json {
+                return usage_error(true, &format!("未知 plugins 子命令: {other}"));
+            }
             eprintln!("未知 plugins 子命令: {other}\n");
             eprint!("{}", plugins_help());
             2
@@ -934,7 +956,7 @@ fn cmd_list(args: &[String], app_dir: &Path) -> i32 {
 fn cmd_validate(args: &[String], app_dir: &Path) -> i32 {
     let json = has_flag(args, "--json");
     let Some(target) = positionals(args).first().copied() else {
-        return usage_error("用法: runenote plugins validate <dir|id> [--json]");
+        return usage_error(json, "用法: runenote plugins validate <dir|id> [--json]");
     };
     let dir = plugin_target_dir(app_dir, target);
     match validate_plugin_dir(&dir) {
@@ -982,7 +1004,7 @@ fn cmd_test(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
     let json = has_flag(args, "--json");
     let dry_run = has_flag(args, "--dry-run");
     let Some(id) = positionals(args).first().copied() else {
-        return usage_error("用法: runenote plugins test <id> [--dry-run] [--json]");
+        return usage_error(json, "用法: runenote plugins test <id> [--dry-run] [--json]");
     };
     match test_plugin(app_dir, vault, id, dry_run) {
         Ok(value) => {
@@ -1004,7 +1026,7 @@ fn cmd_test(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
 fn cmd_toggle(args: &[String], app_dir: &Path, enabled: bool) -> i32 {
     let json = has_flag(args, "--json");
     let Some(id) = positionals(args).first().copied() else {
-        return usage_error("用法: runenote plugins enable|disable <id> [--json]");
+        return usage_error(json, "用法: runenote plugins enable|disable <id> [--json]");
     };
     match resolve_plugin(app_dir, id) {
         Ok((_, manifest)) => match set_enabled(app_dir, &manifest.id, enabled) {
@@ -1035,7 +1057,7 @@ fn cmd_publish(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
     let dry_run = has_flag(args, "--dry-run");
     let positional = positionals(args);
     let (Some(id), Some(note)) = (positional.first().copied(), positional.get(1).copied()) else {
-        return usage_error("用法: runenote publish <id> <note-path> [--dry-run] [--json]");
+        return usage_error(json, "用法: runenote publish <id> <note-path> [--dry-run] [--json]");
     };
     match publish_note(app_dir, vault, id, note, dry_run) {
         Ok(value) => {
@@ -1067,7 +1089,7 @@ fn cmd_run(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
         .map(|i| args[i + 1..].to_vec())
         .unwrap_or_default();
     let Some(id) = positionals(head).first().copied() else {
-        return usage_error("用法: runenote plugins run <id> [--json] [-- <插件参数...>]");
+        return usage_error(json, "用法: runenote plugins run <id> [--json] [-- <插件参数...>]");
     };
     let (dir, manifest) = match resolve_plugin(app_dir, id) {
         Ok(found) => found,
@@ -1568,6 +1590,16 @@ print(json.dumps({"ok": True, "message": "from the last line"}))
         assert!(error.contains("不是有效 JSON"), "{error}");
         let error = set_enabled(&app, "alpha", true).unwrap_err();
         assert!(error.contains("不是有效 JSON"), "{error}");
+    }
+
+    #[test]
+    fn error_payload_is_a_json_error_object() {
+        let value = error_payload("boom");
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"], "boom");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&value).unwrap()).unwrap();
+        assert_eq!(parsed, value);
     }
 
     #[test]
