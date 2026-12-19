@@ -3361,7 +3361,7 @@ impl AppState {
                 self.skill_delete_confirm = false;
             }
         }
-        crate::log::log_line(&self.app_dir, "检测到 MCP/Skills 外部修改，已重新加载");
+        // #68: a normal reload is not a log event; the toast is enough.
         self.set_toast("已重新加载 MCP 与 Skills");
         true
     }
@@ -3658,7 +3658,7 @@ impl AppState {
             return false;
         }
         self.refresh_vault();
-        crate::log::log_line(&self.app_dir, "检测到外部修改，已刷新 vault");
+        // #68: a normal refresh is not a log event; the toast is enough.
         self.set_toast("检测到外部修改，已刷新 vault");
         true
     }
@@ -4408,6 +4408,7 @@ impl AppState {
                 self.begin_delete_active();
             }
             "reveal-in-folder" => self.reveal_active_in_folder(),
+            "open-app-dir" => self.open_app_dir(),
             "quick-open" => self.quick_open = true,
             "palette" => self.palette_open = true,
             "focus-mode" => self.toggle_focus_mode(),
@@ -4479,6 +4480,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("copy-ai-chat", "复制当前对话 Markdown", ""),
     ("delete-note", "删除当前笔记", ""),
     ("reveal-in-folder", "在文件夹中显示当前笔记", ""),
+    ("open-app-dir", "打开应用数据目录（日志/配置）", ""),
     ("quick-open", "快速切换", "⌘O"),
     ("palette", "命令面板", "⌘K"),
     ("focus-mode", "专注模式（隐藏左右栏）", "⌘\\"),
@@ -5504,6 +5506,38 @@ mod ui_robust_tests {
         s.set_toast("同步完成");
         assert_eq!(s.toast.as_deref(), Some("同步完成"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // #68 normal reloads/refreshes are toast-only; only startup, errors and updates log.
+    #[test]
+    fn normal_reload_and_refresh_do_not_write_log_noise() {
+        let (root, mut s) = state_with_vault("log-noise");
+        let app_dir = s.app_dir.clone();
+
+        // A real MCP/Skills reload: the signature changes when a skill file appears.
+        fs::create_dir_all(skills_dir(&app_dir)).unwrap();
+        fs::write(skills_dir(&app_dir).join("demo.md"), "---\nname: Demo\n---\nbody\n").unwrap();
+        assert!(s.reload_mcp_skills_if_changed(), "changed skills should reload");
+
+        // A real external vault change.
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("new.md"), "# new\n").unwrap();
+        assert!(s.check_external_changes(), "changed vault should refresh");
+
+        let log = fs::read_to_string(crate::log::log_path(&app_dir)).unwrap_or_default();
+        assert!(log.is_empty(), "normal reload/refresh must not log: {log}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // #88 the crash notice names the log path and the app dir is one command away.
+    #[test]
+    fn app_dir_is_reachable_from_the_command_palette() {
+        let ids: Vec<&str> = COMMANDS.iter().map(|(id, _, _)| *id).collect();
+        assert!(ids.contains(&"open-app-dir"));
+        assert!(
+            filtered_commands("应用数据目录").iter().any(|c| c.0 == "open-app-dir"),
+            "palette search should find the app-dir command"
+        );
     }
 
     // --- P3: 剪贴板新建 / 复制当前笔记 ---------------------------------------

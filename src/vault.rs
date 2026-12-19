@@ -230,29 +230,54 @@ pub fn write_note(root: &Path, rel: &str, content: &str) -> std::io::Result<Path
     Ok(path)
 }
 
-/// Sibling temp path used by [`write_file_atomic`]. The leading dot keeps it out of `scan`.
+/// Per-write suffix for [`atomic_tmp_path`]: a process-local counter (unique even for
+/// concurrent writes) plus the clock's sub-second part (distinct across runs that reuse a
+/// pid). Both parts are decimal, so older `.tmp-*` cleanup rules still recognise the name.
+fn unique_tmp_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    format!("{seq}-{nanos}")
+}
+
+/// Sibling temp path used by [`write_file_atomic`]: `.<name>.tmp-<pid>-<seq>-<nanos>`.
+/// The leading dot keeps it out of `scan`; the numeric suffix keeps it compatible with
+/// [`is_atomic_tmp_name`] (and therefore with stale-file cleanup from older versions).
 pub fn atomic_tmp_path(path: &Path) -> PathBuf {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("note");
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    parent.join(format!(".{name}.tmp-{}", std::process::id()))
+    parent.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        unique_tmp_suffix()
+    ))
 }
 
 /// Write `data` to a sibling temp file, then `rename` it over `path`. A failure at any step
 /// leaves the original file untouched and removes the temp file.
 pub fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
     let tmp = atomic_tmp_path(path);
+    write_file_atomic_with_tmp(path, data, &tmp)
+}
+
+/// [`write_file_atomic`] with an explicit temp path, so tests can force a failure.
+fn write_file_atomic_with_tmp(path: &Path, data: &[u8], tmp: &Path) -> std::io::Result<()> {
+    use std::io::Write;
     let write = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
+        let mut f = fs::File::create(tmp)?;
         f.write_all(data)?;
         f.flush()
     })();
     if let Err(e) = write {
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
+    if let Err(e) = fs::rename(tmp, path) {
+        let _ = fs::remove_file(tmp);
         return Err(e);
     }
     Ok(())
@@ -262,8 +287,9 @@ pub fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 pub const TMP_FILE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// True for the sibling temp names written by [`write_file_atomic`] (and the hub):
-/// `.<name>.tmp-<pid>` or `.<name>.tmp-<pid>-<n>`. Anything else is a user file and is
-/// never touched by the cleanup.
+/// `.<name>.tmp-<pid>` or `.<name>.tmp-<pid>-<n>[-<n>…]` (all-numeric suffix parts, which
+/// keeps names from older and newer versions mutually cleanable). Anything else is a user
+/// file and is never touched by the cleanup.
 pub fn is_atomic_tmp_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix('.') else { return false };
     let Some((stem, suffix)) = rest.rsplit_once(".tmp-") else { return false };
@@ -1006,10 +1032,41 @@ mod tests {
         write_note(&root, "a.md", "original").unwrap();
         let target = root.join("a.md");
         // Occupy the temp path with a directory so creating the temp file fails.
-        fs::create_dir_all(atomic_tmp_path(&target)).unwrap();
-        let err = write_note(&root, "a.md", "clobbered");
+        let tmp_path = root.join(".a.md.tmp-test");
+        fs::create_dir_all(&tmp_path).unwrap();
+        let err = write_file_atomic_with_tmp(&target, b"clobbered", &tmp_path);
         assert!(err.is_err(), "write should fail when the temp path is unusable");
         assert_eq!(read_note(&root, "a.md").unwrap(), "original");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_tmp_names_are_unique_and_still_cleanable() {
+        use std::collections::BTreeSet;
+        use std::time::{Duration, SystemTime};
+
+        let root = tmp("tmp-unique");
+        let target = root.join("a.md");
+        let paths: BTreeSet<PathBuf> = (0..32).map(|_| atomic_tmp_path(&target)).collect();
+        assert_eq!(paths.len(), 32, "every atomic write needs its own temp name");
+        for path in &paths {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with(".a.md.tmp-"), "{name}");
+            assert!(is_atomic_tmp_name(name), "cleanup must recognise {name}");
+            // The pre-#86 rule only accepted numeric suffix segments: stay compatible.
+            let suffix = name.rsplit_once(".tmp-").unwrap().1;
+            assert!(
+                suffix.split('-').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
+                "{name} must keep the numeric .tmp-<pid>-… shape"
+            );
+            fs::write(path, "x").unwrap();
+        }
+
+        // An old-style cleanup pass removes every abandoned temp file.
+        let now = SystemTime::now() + Duration::from_secs(2 * 60 * 60);
+        let removed = cleanup_stale_tmp_files(&root, now, TMP_FILE_MAX_AGE);
+        assert_eq!(removed.len(), 32, "{removed:?}");
+        assert!(paths.iter().all(|p| !p.exists()));
         let _ = fs::remove_dir_all(&root);
     }
 
