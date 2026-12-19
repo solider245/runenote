@@ -245,3 +245,11 @@
 
 - **2026-12-19 用户确认**：按本方案执行；已补充 `remote-desktop` 三件套（Alma computer-use + TailRemote 看屏 + Motty MCP）作为 GUI 测试/复核能力；Beam/Iceman 不考虑；GitHub 在验收通过后按 §2 由主线决定同步。
 - 执行时按 §5：先建回退点 `rollback/pre-next-max-parallel-20261219`，再开 8 条 lane；完成后回填实际结果、测试数、GUI 证据与远端状态。
+
+### 执行结果回填（2026-12-19）
+
+- 8 条 lane 全部完成并合入 main（`editor-find` / `ai-panel-ux` / `sync-ops-polish` / `vault-search-perf` / `settings-discoverability` / `plugin-permission-audit` / `docs-release-ops` / `gui-test-harness`）；合并冲突一处（`state.rs` 测试块）由主线手工合并。
+- 权威验证：`cargo check --bin runenote` 0 warnings；`cargo test --bin runenote` **430 passed / 0 failed / 3 ignored**；`scripts/run-acceptance.sh` 完整模式与 `--fast` 均通过（修复验收脚本可选场景输出变量 `$out/$shot` 后复跑）。
+- GUI 验收：mac T3 用 `alma cu` 验证了合并后 `23bd045` debug 构建（窗口/首页/设置 AI 温度预设/复制对话入口/插件列表/权限确认）；键盘和弦因 app 在后台被 `alma cu` 策略拒绝，标 BLOCKED；P16 T4 因本轮无 Windows 构建标 BLOCKED/SKIPPED。详细证据：`docs/gui-smoke-2026-12-19.md`、`out/gui/2026-12-19-23bd045-mac/`。
+- 领回退点：`rollback/pre-next-max-parallel-20261219`（`bbb72d6`）；本轮结束 main `23bd045` 已推 `origin/main`（Forgejo）。GitHub 同步按 §2 在最终确认/验收全绿后处理。
+- 已知遗留：`sync.ignore` 仅 S3 模式覆盖，Hub 模式 `hub.rs::local_map` 未接；T3 前台键盘快捷键需人工/前台补测；T4 待 Windows 构建；GUI 报告不伪造通过。
