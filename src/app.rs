@@ -279,6 +279,23 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
+    // 0c. ⌘⇧V / "从剪贴板新建笔记": 异步读取剪贴板，内容到齐后在下一帧的闭包里新建笔记。
+    if s.clipboard_new_pending {
+        s.clipboard_new_pending = false;
+        tx.read_clipboard(|s: &mut AppState, content, _tx| {
+            let text = content.text();
+            if text.trim().is_empty() {
+                s.set_toast("剪贴板为空");
+                return;
+            }
+            match s.create_note_from_clipboard_text(text) {
+                Ok(_) => {}
+                Err(e) => s.set_toast(format!("从剪贴板新建失败: {e}")),
+            }
+        });
+        changed = true;
+    }
+
     // 0b. Deferred vault scan (#71). Frame one paints the shell; the scan runs here once the
     // window is up (`on_ready`) or after a short fallback delay for hosts that skip it.
     if s.vault_pending.is_some() {
@@ -570,6 +587,11 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     // ⌘⇧M: send the current note to Telegram.
     if ev.is_command('m') && ev.mods.shift {
         s.send_current_note_to_telegram();
+        return true;
+    }
+    // ⌘⇧V: create a new note from the clipboard (the async read runs in `poll`).
+    if ev.is_command('v') && ev.mods.shift {
+        s.clipboard_new_pending = true;
         return true;
     }
     if ev.is_command('t') {
