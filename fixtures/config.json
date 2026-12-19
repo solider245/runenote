@@ -50,6 +50,7 @@
   "left_width": 260.0,
   "right_width": 320.0,
   "autosave": true,
+  "auto_rename_untitled_notes": false,
   "editor_font_size": 13.0,
   "editor_line_height": 17.5,
   "last_note": "欢迎.md"

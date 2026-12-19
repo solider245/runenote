@@ -29,3 +29,14 @@
 
 - 不碰真实三端 app 配置/vault；不碰 NAS 测试 Hub 数据（测试脚本可用临时端口）；不推云端测试配置；不加依赖/unsafe/fmt。
 - 各 lane 独立 worktree、不 commit/push；主线合并后清理冲突，跑 check/test/acceptance；NAS 真实同步测试只在必要时回归（可先用单元测试）。
+
+
+---
+
+## 执行结果（2026-12-19）
+
+- 7 条 lane 全部合并（longname-atomic-write / ai-chat-persist / find-replace / tree-fold-move / daily-mini-ux / installer-autostart / sync-cli-headless）；daily-mini-ux 首轮只完成了 #49，补派一条 lane 完成剩余 #50/#58/#59/max_hits；合并时手动解决 1 处 `state.rs` 冲突（`copy_history_sha` 与 `save_all_tabs` 注释）。
+- 合并后权威验证：`cargo check --bin runenote` **0 warnings**；`cargo test --bin runenote` **524 passed / 3 ignored**；`scripts/run-acceptance.sh` 全绿（15 场景 + CLI 冒烟 + secret scan，213 秒）。
+- `runenote sync --help` 可发现；自动命名开关默认关；`docs/INSTALL.md` 与三个安装脚本入库（安装脚本未在真实三端执行，仅 dry-run/静态校验）。
+- 待后续：v0.3.1 版本号/发布/tag 尚未做（等用户确认）；安装脚本实机验收；AI 持久化只在 app_dir 本地，不跟 Hub 走（跨端同步聊天可后续考虑）；长文件名修复尚未部署到 NAS 测试 Hub（NAS 仍是 0.3.0 官方二进制，可下次回归时替换测试二进制复测）。
+- 真实数据 NAS 同步测试结论：`docs/sync-nas-test-2026-12-19.md`（188 篇中 187 篇首推、mac/P16 187 篇拉取、增量与冲突副本验证；超长文件名 bug 已由本批修复代码 + 单测覆盖）。

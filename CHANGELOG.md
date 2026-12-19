@@ -1,5 +1,19 @@
 # Changelog
 
+## 未发布 — v0.3.1 日用化（2026-12-19）
+
+基线：`cargo test` 524 passed / 3 ignored；`scripts/run-acceptance.sh` 全绿（15 场景，213 秒）。
+
+### 日用化迭代
+
+- **超长文件名原子写修复**（真实 NAS 同步测试发现）：vault/Hub 原子写临时名改为不算目标 basename 的固定短名 `.runenote-tmp-<pid>-<seq>-<nanos>`；旧 `.tmp-*` 清理仍兼容；240+ 字节中文文件名保存与 Hub PUT/GET/DELETE 有回归测试。
+- **AI 对话持久化**：`app_dir/ai-chats.json`（0600 原子写，每篇 200 条上限）按当前笔记保存；启动/切笔记恢复、清空仅删当前条目、损坏/缺失容错、改名迁移。
+- **查找替换**：`⌘F` 查找条新增替换输入、替换当前、全部替换（空替换=删除、Unicode 边界安全、dirty 保存照旧）。
+- **文件树/移动**：文件树「折叠全部」；笔记菜单「移动到文件夹…」带目标目录选择（同名/非法/不存在拒绝，dirty 先保存，不覆盖）。
+- **日常小项**：新建笔记可按首个 H1 自动命名（默认关）；预览外链 hover 记录目标 URL；Telegram 发笔记头带标题/路径/字数；Git 历史行复制完整 SHA；`search.max_hits` 设置页输入（clamp 1..=1000）。
+- **三端快捷入口/自启**：`scripts/install/{macos.sh,windows.ps1,linux.sh}`（默认 dry-run）生成 `.app`/快捷方式/`.desktop` 与可选 LaunchAgent/AtLogOn/systemd timer；见 `docs/INSTALL.md`。
+- **无窗口 `runenote sync`**：`runenote sync [--vault <dir>] [--json]`，复用 Hub/S3 同步实现与 `sync-state.json`/`hub_seq` 游标；摘要输出、错误非 0，可被启动器/定时器调用。
+
 ## v0.3.0 — 2026-12-19
 
 基线：`cargo test` 475 passed / 3 ignored；
