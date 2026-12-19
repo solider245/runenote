@@ -79,7 +79,7 @@ rune: GPU "Intel(R) UHD Graphics" (wgpu; Dx12, IntegratedGpu): the GPU driving t
 ## 验证结果（2026-12-19，main `e5d4bd7`）
 
 - `gh workflow run release.yml --ref main -f version=0.3.0 -f publish=false` → run `50502387071` success（未创建/修改 GitHub Release）。
-- CI `Guard Windows GUI subsystem (= 2)` 通过；下载 `bin-windows-x64` artifact（run 505023871? 实际 run `50502387071`）核对 PE：`magic=0x20b, subsystem=2`, size 54,006,784。
+- CI `Guard Windows GUI subsystem (= 2)` 通过；下载 `bin-windows-x64` artifact（run `50502387071`）核对 PE：`magic=0x20b, subsystem=2`, size 54,006,784。
 - P16 上 `Start-Process ... -RedirectStandardOutput/-RedirectStandardError` 实测：`--version` → `RuneNote 0.3.0`；`--help` / `serve --help` / `sync --help` 均正常输出，exit 0。
 - P16 上 `p16-smoke.ps1` 用 GUI 子系统 exe（隔离 AppDir/VaultPath）PASS：窗口 1618×1047、Ctrl+, 设置截图、helper 退出后无残留 runenote 进程。
 - 遗留 P16 清理：pid 33316 已通过交互会话 `CloseMainWindow()` 正常退出；其控制台/OpenConsole 消失，剩余 WindowsTerminal 15464 只是管理员 PowerShell 窗口未关闭；临时测试脚本/exe/结果文件已清；旧 0.3.0 CUI 二进制仍在正式 bin，等 v0.3.1 发布后替换（临时仍有隐藏启动器兜底）。
