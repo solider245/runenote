@@ -74,3 +74,12 @@ rune: GPU "Intel(R) UHD Graphics" (wgpu; Dx12, IntegratedGpu): the GPU driving t
 1. **GUI 子系统**：`src/main.rs` 顶部加 `#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]`（test 构建保留控制台；保留 `#![deny(unsafe_code)]`，不引入 FFI AttachConsole）。`.github/workflows/release.yml` 的 `windows-x64` build 新增 `Guard Windows GUI subsystem (= 2)` 步骤，解析 PE OptionalHeader.Subsystem 要求等于 2。行为说明补进 `docs/INSTALL.md`「Windows 控制台行为」：重定向/管道/CI 下 `--version/serve/--help` 输出正常；交互终端直接运行需重定向（因为不 attach 控制台）。
 2. **P16 遗留清理**：在交互会话用 `CloseMainWindow()` 正常退出 `runenote-0.3.0.exe` pid 33316（WaitForExit 8s = true）；其 OpenConsole/旧控制台随进程退出；WindowsTerminal pid 15464 现只剩管理员 PowerShell 窗口（不是 RuneNote），未关闭。测试临时 `gui-test.* / p16-close-*` 已清理。后续 E2E 仍用隔离 AppDir、helper finally 杀自启进程，不保留常驻测试实例。
 3. **真机验证**：由 main 的 `workflow_dispatch`（`publish=false`，不创建 Release）构建 Windows exe，核对 PE Subsystem=2；P16 上用重定向验证 `--version` / `--help` / `serve --help` 输出，并用 `p16-smoke.ps1` 验证 GUI 窗口启动与退出无残留。
+
+
+## 验证结果（2026-12-19，main `e5d4bd7`）
+
+- `gh workflow run release.yml --ref main -f version=0.3.0 -f publish=false` → run `50502387071` success（未创建/修改 GitHub Release）。
+- CI `Guard Windows GUI subsystem (= 2)` 通过；下载 `bin-windows-x64` artifact（run 505023871? 实际 run `50502387071`）核对 PE：`magic=0x20b, subsystem=2`, size 54,006,784。
+- P16 上 `Start-Process ... -RedirectStandardOutput/-RedirectStandardError` 实测：`--version` → `RuneNote 0.3.0`；`--help` / `serve --help` / `sync --help` 均正常输出，exit 0。
+- P16 上 `p16-smoke.ps1` 用 GUI 子系统 exe（隔离 AppDir/VaultPath）PASS：窗口 1618×1047、Ctrl+, 设置截图、helper 退出后无残留 runenote 进程。
+- 遗留 P16 清理：pid 33316 已通过交互会话 `CloseMainWindow()` 正常退出；其控制台/OpenConsole 消失，剩余 WindowsTerminal 15464 只是管理员 PowerShell 窗口未关闭；临时测试脚本/exe/结果文件已清；旧 0.3.0 CUI 二进制仍在正式 bin，等 v0.3.1 发布后替换（临时仍有隐藏启动器兜底）。
