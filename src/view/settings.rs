@@ -1099,10 +1099,11 @@ fn about_section(s: &AppState, k: &Kit) -> El {
         .child(text(format!("版本 {APP_VERSION} · 纯本地 Markdown 笔记")).font(k.ty.ui).color(c.text_base))
         .child(text(format!("UI 框架: Rune (rev {RUNE_PINNED_REV})")).font(k.ty.small).color(c.text_muted).wrap().wrap_anywhere())
         .child(text(format!("应用数据目录: {}", s.app_dir.display())).font(k.ty.small).color(c.text_muted).wrap().wrap_anywhere())
+        .child(text(format!("日志文件: {}（1 MiB 轮转，错误也会记录）", crate::log::log_path(&s.app_dir).display())).font(k.ty.small).color(c.text_muted).wrap().wrap_anywhere())
         .child(
             row().w_full().gap(8.0)
                 .child(
-                    Button::new("开启应用数据目录")
+                    Button::new("打开应用数据目录（含日志）")
                         .variant(ButtonVariant::Ghost)
                         .on_press(|s: &mut AppState| s.open_app_dir())
                         .build(k)

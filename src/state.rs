@@ -2574,6 +2574,9 @@ impl AppState {
     /// `config.vault_path` 并关闭弹窗。刷新/清除失败不发生在校验之后，所以 Err 路径总是
     /// 保留旧状态。
     pub fn switch_vault(&mut self, path: &Path) -> Result<(), String> {
+        if !crate::app::headless_scene_run() {
+            crate::log::log_line(&self.app_dir, &format!("切换 Vault -> {}", path.display()));
+        }
         if !path.exists() && !is_default_vault_path(path) {
             return Err(format!("vault 不存在: {}", path.display()));
         }
@@ -4410,7 +4413,13 @@ impl AppState {
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
         // Toasts can echo server errors, so credentials never reach the screen (#86).
-        self.toast = Some(crate::log::redact(&msg.into()));
+        let msg = crate::log::redact(&msg.into());
+        // Mirror error-like toasts into the app log (normal reload/refresh chatter stays
+        // out of the log); redaction above already ran before anything is written.
+        if !crate::app::headless_scene_run() && is_error_like_toast(&msg) {
+            crate::log::log_line(&self.app_dir, &format!("toast: {msg}"));
+        }
+        self.toast = Some(msg);
         self.toast_until = None;
     }
 
@@ -5452,6 +5461,16 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Error-like toast text that should be mirrored into `runenote.log` for later inspection.
+fn is_error_like_toast(msg: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "失败", "错误", "无法", "异常", "超时", "不可用", "未配置", "警告", "冲突", "error",
+        "failed", "unavailable", "timeout",
+    ];
+    let lower = msg.to_ascii_lowercase();
+    KEYS.iter().any(|k| msg.contains(k) || lower.contains(k))
+}
+
 /// Open a *directory* in the OS file manager (`open` / `explorer` / `xdg-open`), showing the
 /// directory itself rather than revealing a specific file inside it.
 pub fn open_folder_in_file_manager(path: &Path) -> Result<(), String> {
@@ -5928,6 +5947,19 @@ mod ui_robust_tests {
         assert_eq!(summary.notes, 3);
         let log = fs::read_to_string(crate::log::log_path(&app_dir)).unwrap();
         assert!(log.contains(&format!("scan 3 notes in {} ms", summary.ms)), "{log}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_toast_writes_redacted_line_to_the_app_log() {
+        let (root, mut s) = state_with_vault("toast-log");
+        let before = fs::read_to_string(crate::log::log_path(&s.app_dir)).unwrap_or_default();
+        s.set_toast("同步失败 token=SUPERSECRET");
+        let after = fs::read_to_string(crate::log::log_path(&s.app_dir)).unwrap();
+        assert!(after.len() > before.len(), "toast must append to runenote.log");
+        assert!(after.contains("toast: 同步失败 token=***"), "{after}");
+        assert!(!after.contains("SUPERSECRET"), "secret must be redacted in the log: {after}");
+        assert_eq!(s.toast.as_deref(), Some("同步失败 token=***"));
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -366,6 +366,7 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     // 的闭包里切过去（不在这里直接调 tx，view 只置 pending）。
     if s.vault_picker_pending {
         s.vault_picker_pending = false;
+        crate::log::log_line(&s.app_dir, "vault picker: 请求系统文件夹选择器");
         tx.open_folder(
             rune::FileDialogOptions {
                 title: crate::state::VAULT_PICKER_TITLE.into(),
@@ -373,12 +374,18 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
             },
             |s: &mut AppState, res, _tx| match res {
                 Ok(Some(path)) => {
+                    crate::log::log_line(&s.app_dir, &format!("vault picker: 选中 {}", path.display()));
                     if let Err(e) = s.switch_vault(&path) {
                         s.set_toast(format!("切换 Vault 失败: {e}"));
                     }
                 }
-                Ok(None) => {}
-                Err(e) => s.set_toast(format!("选择文件夹失败: {e}")),
+                Ok(None) => {
+                    crate::log::log_line(&s.app_dir, "vault picker: 用户取消");
+                }
+                Err(e) => {
+                    crate::log::log_line(&s.app_dir, &format!("vault picker: 失败: {e}"));
+                    s.set_toast(format!("选择文件夹失败: {e}"));
+                }
             },
         );
         changed = true;

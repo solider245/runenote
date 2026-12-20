@@ -7,6 +7,13 @@
 - 测试：**696 passed / 4 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（264 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
 - 发布与落机：tag `v0.3.8`（`6088ee6`）；Release run `50594562636`（mac job 首次因 GitHub runner DNS 失败，rerun 后 success）；assets sha Linux `cedf3441…` / mac `450fbc5b…` / Windows `874808da…`；R2 latest.json sha `bbac673f…`。Hub 升至 0.3.8（旧二进制 `bin/runenote.bak-20261220-151438`）→ `/health` notes17/seq28/version0.3.8；omarchy/mac/P16 均 0.3.8（omarchy/mac previous=0.3.7，P16 previous=0.3.7），三端 sync seq28 skipped17 0 conflicts；P16 启动监视确认 0.3.8 只拉起 `wscript`+`runenote-0.3.8.exe`，不再出现 `git.exe`/`tasklist.exe`/新可见 console。
 
+## v0.3.9 — 2026-12-20
+
+- **修复「打开其他 Vault…」文件夹选择器失败**：Rune 依赖默认没开 `native-file-dialog` feature，`tx.open_folder` 落到占位实现返回 “native file dialogs aren't supported on this platform”；已在 `Cargo.toml` 为 Rune 启用 `features = ["native-file-dialog"]`（Windows/macOS/Linux 原生选择器）。
+- **应用日志增强**：日志文件在应用数据目录 `app_dir/runenote.log`（默认 `C:\Users\xiebing\AppData\Roaming\RuneNote\runenote.log`，1 MiB 轮转到 `.1`）。现在除启动/扫描/panic 外，还会写：出错类 toast（失败/错误/无法/超时/不可用/冲突等，正常刷新不刷屏）、Vault 文件夹选择器请求/选中/取消/失败、Vault 切换目标；凭据仍先 redact 再写。
+- **日志入口可见**：设置→关于显示完整日志文件路径和「打开应用数据目录（含日志）」按钮。
+- 测试：**697 passed / 4 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（232 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
+
 ## Unreleased
 
 - **真实语料 bench 配置修复**：`scripts/bench-real-vault.py` 输出完整 Config schema（原精简 config 反序列化失败会回退默认，AI 显示未配置）；omarchy/P16 bench app 配置已更新。
