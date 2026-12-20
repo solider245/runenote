@@ -52,9 +52,11 @@ fn search_history_chips(s: &AppState, k: &Kit) -> El {
 
 pub fn build(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
+    // v0.4.0: the active layout owns the sidebar width (state keeps `left_width` in sync,
+    // but the preset is the contract).
     let mut panel = col()
         .key("sidebar")
-        .w(s.left_width)
+        .w(s.effective_layout().left.width as f32)
         .h_full()
         .shrink_by(0.0)
         .fill(c.bg_deep)
@@ -184,6 +186,15 @@ pub fn build(s: &AppState, k: &Kit) -> El {
     } else {
         tree(s, k, &q)
     };
+    // v0.4.0 virtual views: a small 「视图」 section above the tree (read-only
+    // `.runenote/views.json`, no saving UI yet). Hidden while searching.
+    let mut content = col().w_full().gap(2.0);
+    if q.is_empty() && s.search.mode == SearchMode::Title {
+        if let Some(views) = views_section(s, k) {
+            content = content.child(views);
+        }
+    }
+    content = content.child(inner);
     panel.child(
         col()
             .key("sidebar-scroll")
@@ -192,8 +203,135 @@ pub fn build(s: &AppState, k: &Kit) -> El {
             .min_h(0.0)
             .scroll(ScrollSpec::default())
             .gap(2.0)
-            .child(inner),
+            .child(content),
     )
+}
+
+/// Saved virtual views + the active view's results. Returns `None` when the layout
+/// disables saved views and there is nothing to show.
+fn views_section(s: &AppState, k: &Kit) -> Option<El> {
+    if !s.effective_layout().left.saved_views {
+        return None;
+    }
+    let views = s.saved_views();
+    let active = s.active_view_id.clone();
+    if views.is_empty() && active.is_none() {
+        return None;
+    }
+    let c = &k.c;
+    let mut section = col().key("sidebar-views").w_full().gap(1.0).pb(4.0);
+    let mut head = row()
+        .key("views-head")
+        .w_full()
+        .h(24.0)
+        .items_center()
+        .gap(4.0)
+        .px(6.0)
+        .child(text("视图").font(k.ty.small).color(c.text_faint));
+    if active.is_some() {
+        head = head.child(spacer()).child(
+            row()
+                .key("view-clear")
+                .role("button")
+                .h(20.0)
+                .px(4.0)
+                .radius(4.0)
+                .hover(c.hover)
+                .on_press(|s: &mut AppState| s.clear_active_view())
+                .child(text("清除").font(k.ty.small).color(c.text_muted)),
+        );
+    }
+    section = section.child(head);
+
+    let all_active = active.is_none();
+    section = section.child(
+        row()
+            .key("view-all")
+            .role("button")
+            .w_full()
+            .h(24.0)
+            .px(6.0)
+            .gap(4.0)
+            .center_y()
+            .radius(5.0)
+            .fill(if all_active { c.layer_03 } else { c.bg_deep })
+            .hover(c.hover)
+            .on_press(|s: &mut AppState| s.clear_active_view())
+            .child(text("·").font(k.ty.small).color(c.text_faint))
+            .child(
+                text("全部笔记")
+                    .font(if all_active { k.ty.ui_medium } else { k.ty.ui })
+                    .color(if all_active { c.text_base } else { c.text_muted }),
+            ),
+    );
+    for view in views {
+        let is_active = active.as_deref() == Some(view.id.as_str());
+        let id = view.id.clone();
+        section = section.child(
+            row()
+                .key(format!("view-{}", view.id))
+                .role("button")
+                .w_full()
+                .h(24.0)
+                .px(6.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .fill(if is_active { c.layer_03 } else { c.bg_deep })
+                .hover(c.hover)
+                .on_press(move |s: &mut AppState| {
+                    s.open_saved_view(&id);
+                })
+                .child(text("·").font(k.ty.small).color(c.text_faint))
+                .child(
+                    text(view.name.clone())
+                        .font(if is_active { k.ty.ui_medium } else { k.ty.ui })
+                        .color(if is_active { c.text_base } else { c.text_muted }),
+                ),
+        );
+    }
+
+    // Results of the active view (cached by the state when it was opened).
+    if let Some(id) = active {
+        if s.view_results_for.as_deref() == Some(id.as_str()) {
+            section = section.child(
+                text(format!("结果 · {} 篇", s.view_results.len()))
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .px(6.0)
+                    .py(2.0)
+                    .key("view-results-count"),
+            );
+            if s.view_results.is_empty() {
+                section = section.child(
+                    text("没有匹配笔记")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .px(6.0)
+                        .py(4.0)
+                        .key("view-empty"),
+                );
+            }
+            for (i, rel) in s.view_results.iter().enumerate() {
+                let target = rel.clone();
+                section = section.child(
+                    row()
+                        .key(format!("view-result-{i}"))
+                        .role("button")
+                        .w_full()
+                        .h(24.0)
+                        .pl(12.0)
+                        .pr(6.0)
+                        .center_y()
+                        .radius(5.0)
+                        .hover(c.hover)
+                        .on_press(move |s: &mut AppState| s.open_note(&target))
+                        .child(text(rel.clone()).font(k.ty.ui).color(c.text_muted).truncate()),
+                );
+            }
+        }
+    }
+    Some(section)
 }
 
 fn tree(s: &AppState, k: &Kit, query: &str) -> El {
@@ -806,6 +944,61 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.state.vault_switcher_open);
         assert!(rt.find("vault-switcher-dialog").is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v0.4.0: saved views from `.runenote/views.json` are listed read-only, clicking one
+    // shows its matching notes, and 全部笔记 clears the filter again.
+    #[test]
+    fn saved_views_render_filter_and_clear() {
+        let root =
+            std::env::temp_dir().join(format!("runenote-sidebar-views-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join(".runenote")).unwrap();
+        fs::write(vault.join("a.md"), "# A\n\n紫水晶\n").unwrap();
+        fs::write(vault.join("b.md"), "# B\n").unwrap();
+        fs::write(
+            vault.join(".runenote/views.json"),
+            r#"{"version":1,"views":[
+                {"id":"amethyst","name":"紫水晶","query":"紫水晶"},
+                {"id":"missing","name":"空视图","query":"绝对没有这个词"}
+            ]}"#,
+        )
+        .unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        crate::state::save_config(&app_dir, &Config::default()).unwrap();
+        let state = AppState::setup(app_dir, Some(vault));
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("sidebar-views").is_some());
+        assert!(rt.find("view-amethyst").is_some());
+        assert!(rt.find("view-missing").is_some());
+        assert!(rt.find("view-all").is_some());
+
+        // A view with hits: results are listed and each row opens the note.
+        rt.click("view-amethyst");
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_view_id.as_deref(), Some("amethyst"));
+        assert!(rt.find("view-result-0").is_some());
+        assert!(rt.find("view-empty").is_none());
+        rt.click("view-result-0");
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_tab().unwrap().note_path, "a.md");
+
+        // A view with no hits says so instead of showing an empty list.
+        rt.click("view-missing");
+        rt.frame(0.0);
+        assert!(rt.find("view-empty").is_some());
+        assert!(rt.find("view-result-0").is_none());
+
+        // 全部笔记 drops the filter.
+        rt.click("view-all");
+        rt.frame(0.0);
+        assert!(rt.state.active_view_id.is_none());
+        assert!(rt.find("view-empty").is_none());
         let _ = fs::remove_dir_all(&root);
     }
 }

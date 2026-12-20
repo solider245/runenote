@@ -37,44 +37,83 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .build(&k),
         );
     }
-    let body = col()
-        .key("app")
-        .w_full()
-        .h_full()
-        .fill(c.bg_base)
-        .child(tab_bar(s, &k))
+    // v0.4.0: the active layout decides whether the tab bar is part of the shell.
+    let mut body = col().key("app").w_full().h_full().fill(c.bg_base);
+    if s.effective_layout().tabs {
+        body = body.child(tab_bar(s, &k));
+    }
+    let body = body
         .child(main_row(s, &k, window_width, dark))
         .child(status_bar(s, &k));
     // With no text field focused, a pasted clipboard image still becomes a vault asset.
     // Text-only pastes keep their existing behaviour (this handler ignores them).
-    rune_kit::root(body, layer).on_paste_content(
-        |s: &mut AppState, content: &rune::ClipboardContent, _tx: &mut rune::Tx| {
-            // Catch image pastes at the root as the fallback for every view/focus state.
-            // The focused editor also runs `on_input_paste`; `paste_image_bytes` suppresses an
-            // identical image within 6 seconds, so platform double delivery still produces one
-            // asset + one Markdown link. Previously this skipped whenever an Edit tab was open,
-            // so an unfocused editor hook let the paste vanish silently.
-            if let Some(image) = content.image() {
-                s.paste_image_bytes(image.png());
+    rune_kit::root(body, layer)
+        .on_paste_content(
+            |s: &mut AppState, content: &rune::ClipboardContent, _tx: &mut rune::Tx| {
+                // Catch image pastes at the root as the fallback for every view/focus state.
+                // The focused editor also runs `on_input_paste`; `paste_image_bytes` suppresses an
+                // identical image within 6 seconds, so platform double delivery still produces one
+                // asset + one Markdown link. Previously this skipped whenever an Edit tab was open,
+                // so an unfocused editor hook let the paste vanish silently.
+                if let Some(image) = content.image() {
+                    s.paste_image_bytes(image.png());
+                }
+            },
+        )
+        // Esc cancels a staged AI request / diff preview, but only when nothing
+        // else owns Esc and no text field has focus (dialogs are handled in `app`).
+        .on_key_preview(|s: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
+            if ev.key != rune::Key::Escape {
+                return false;
             }
-        },
-    )
+            let overlay_open = s.settings_open
+                || s.palette_open
+                || s.quick_open
+                || s.vault_switcher_open
+                || s.keys_help_open
+                || s.tab_menu_open
+                || s.move_note_open
+                || s.note_menu_open
+                || s.mcp_form.open
+                || s.rename_open
+                || s.delete_confirm
+                || s.find.open
+                || s.git.history_open
+                || s.mcp_import_open
+                || s.skill_preview_open
+                || s.skills_import_open
+                || s.skill_delete_confirm;
+            if overlay_open || s.editor.focused || s.ai.input.focused || s.search.query.focused {
+                return false;
+            }
+            if s.ai_pending.is_some() {
+                s.cancel_pending_ai();
+                return true;
+            }
+            if s.apply_preview.is_some() {
+                s.cancel_apply_preview();
+                return true;
+            }
+            false
+        })
 }
 
-/// Sidebar + editor + right panel. Focus mode (#82) keeps only the editor.
+/// Sidebar + editor + right panel. Focus mode (#82) keeps only the editor; the active
+/// layout (v0.4.0) additionally hides panes and the ribbon per preset.
 fn main_row(s: &AppState, k: &Kit, window_width: f32, dark: bool) -> El {
     let c = &k.c;
-    let mut main = row()
-        .key("main")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(ribbon(s, k));
-    if !s.focus_mode {
+    let layout = s.effective_layout();
+    let show_left = layout.left.visible && !s.focus_mode;
+    let show_right = layout.right.visible && !s.focus_mode;
+    let mut main = row().key("main").w_full().grow(1.0).min_h(0.0);
+    if layout.ribbon {
+        main = main.child(ribbon(s, k));
+    }
+    if show_left {
         main = main.child(sidebar::build(s, k)).child(el().w(1.0).h_full().fill(c.border_base));
     }
     main = main.child(editor::build(s, k, window_width, dark));
-    if !s.focus_mode {
+    if show_right {
         main = main
             .child(el().w(1.0).h_full().fill(c.border_base))
             .child(right_panel::build(s, k));
@@ -442,6 +481,10 @@ mod tests {
     #[test]
     fn focus_mode_hides_both_sidebars() {
         let (root, mut rt) = runtime("focus-mode");
+        // v0.4.0 opens existing notes in preview; the focus-mode contract is about the
+        // editor pane staying visible, so pin edit mode explicitly.
+        rt.update(|s, _| s.set_mode(EditorMode::Edit));
+        rt.frame(0.0);
         assert!(rt.find("sidebar").is_some());
         assert!(rt.find("right-panel").is_some());
 
@@ -457,6 +500,75 @@ mod tests {
         rt.key(rune::KeyEvent { key: rune::Key::Command('\\'), mods: rune::Mods::CMD });
         rt.frame(0.0);
         assert!(rt.find("sidebar").is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v0.4.0: the active layout drives ribbon/tab bar/sidebar/right panel visibility and
+    // the center display mode (reading column, split editor+preview).
+    #[test]
+    fn layout_presets_reconfigure_the_shell() {
+        let (root, mut rt) = runtime("layouts");
+        // workbench (default): full chrome, no forced split.
+        assert!(rt.find("ribbon").is_some());
+        assert!(rt.find("tab-bar").is_some());
+        assert!(rt.find("sidebar").is_some());
+        assert!(rt.find("right-panel").is_some());
+        assert!(rt.find("center-split").is_none());
+
+        // reading: chrome hidden, centered reading column, explicit way back.
+        rt.update(|s, _| assert!(s.set_layout("reading")));
+        rt.frame(0.0);
+        assert!(rt.find("ribbon").is_none());
+        assert!(rt.find("tab-bar").is_none());
+        assert!(rt.find("sidebar").is_none());
+        assert!(rt.find("right-panel").is_none());
+        assert!(rt.find("preview-column").is_some());
+        assert_eq!(
+            crate::view::editor::preview_width(&rt.state, 1280.0),
+            760,
+            "reading centers a 760px column"
+        );
+        assert!(rt.find("leave-reading").is_some());
+        rt.click("leave-reading");
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_layout_name(), "workbench");
+        assert!(rt.find("sidebar").is_some(), "退出沉浸 returns to the workbench");
+
+        // studio: split editor/preview in the center.
+        rt.update(|s, _| assert!(s.set_layout("studio")));
+        rt.frame(0.0);
+        assert!(rt.find("ribbon").is_some());
+        assert!(rt.find("sidebar").is_some());
+        assert!(rt.find("right-panel").is_some());
+        assert!(rt.find("center-split").is_some());
+        assert!(rt.find("editor").is_some(), "left half is the editor");
+        assert!(rt.find("preview").is_some(), "right half is the preview");
+        assert_eq!(rt.state.effective_layout().left.width, 220, "studio uses the compact tree");
+
+        // Switching back restores the default single-pane shell.
+        rt.update(|s, _| assert!(s.set_layout("workbench")));
+        rt.frame(0.0);
+        assert!(rt.find("center-split").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v0.4.0: the palette exposes the three layout commands and applies them.
+    #[test]
+    fn palette_offers_the_three_layout_commands() {
+        let (root, mut rt) = runtime("palette-layouts");
+        rt.key(rune::KeyEvent { key: rune::Key::Command('k'), mods: rune::Mods::CMD });
+        rt.frame(0.0);
+        assert!(rt.state.palette_open);
+        for name in ["workbench", "reading", "studio"] {
+            assert!(
+                rt.find(&format!("palette-layout-{name}")).is_some(),
+                "{name} command is listed"
+            );
+        }
+        rt.click("palette-layout-reading");
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_layout_name(), "reading");
+        assert!(!rt.state.palette_open, "picking a layout closes the palette");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -824,6 +936,9 @@ mod tests {
     fn editor_field_menu_selection_actions_drive_state() {
         use crate::view::editor::{FIELD_MENU_ASK_AI, FIELD_MENU_INSERT_MARGINALIA};
         let (root, mut rt) = runtime("field-menu");
+        // The field menu lives on the TextArea, which only exists in edit mode.
+        rt.update(|s, _| s.set_mode(EditorMode::Edit));
+        rt.frame(0.0);
         let select = |rt: &mut Runtime<AppState>, needle: &str| {
             let start = rt.state.editor.text.find(needle).expect(needle);
             let end = start + needle.len();
@@ -860,8 +975,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // L1: only non-error, non-empty assistant messages get 追加到笔记; clicking it appends
-    // the answer to the active note and saves without dropping the original text.
+    // L1: only non-error, non-empty assistant messages get 追加到笔记; clicking it now
+    // only stages a diff preview (apply-before-write confirmation), and the note changes
+    // only after 应用并保存.
     #[test]
     fn ai_append_button_renders_only_for_real_answers_and_appends() {
         let (root, mut rt) = runtime("ai-append");
@@ -879,11 +995,47 @@ mod tests {
         assert!(rt.find("ai-append-2").is_none(), "empty reply has nothing to append");
         assert!(rt.find("ai-append-3").is_none(), "error bubbles cannot be appended");
 
+        let before = rt.state.tabs[0].draft.clone();
         rt.click("ai-append-1");
+        rt.frame(0.0);
+        assert_eq!(rt.state.tabs[0].draft, before, "append only builds the preview first");
+        assert!(rt.state.apply_preview.is_some(), "a diff preview is staged");
+
+        // The right-panel lane owns the confirm card; until it lands, the state entry
+        // point is the same contract (apply only on explicit confirmation).
+        if rt.find("ai-apply-confirm").is_some() {
+            rt.click("ai-apply-confirm");
+        } else {
+            rt.update(|s, _| assert!(s.confirm_apply_preview()));
+        }
         rt.frame(0.0);
         assert!(rt.state.tabs[0].draft.contains("第一段回答"), "{}", rt.state.tabs[0].draft);
         assert!(rt.state.tabs[0].draft.contains("# A"), "original content kept");
         assert!(rt.state.tabs[0].draft.ends_with('\n'), "appended block ends with a newline");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Cancel keeps the note byte-identical (the always-on half of the double confirm).
+    #[test]
+    fn ai_append_cancel_leaves_the_note_untouched() {
+        let (root, mut rt) = runtime("ai-append-cancel");
+        rt.update(|s, _| {
+            s.right_tab = crate::state::RightTab::Ai;
+            s.ai.messages = vec![crate::ai::AiMessage::assistant("不要写入")];
+        });
+        rt.frame(0.0);
+        let before = rt.state.tabs[0].draft.clone();
+        rt.click("ai-append-0");
+        rt.frame(0.0);
+        assert!(rt.state.apply_preview.is_some());
+        if rt.find("ai-apply-cancel").is_some() {
+            rt.click("ai-apply-cancel");
+        } else {
+            rt.update(|s, _| s.cancel_apply_preview());
+        }
+        rt.frame(0.0);
+        assert!(rt.state.apply_preview.is_none());
+        assert_eq!(rt.state.tabs[0].draft, before, "cancel writes nothing");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -901,8 +1053,8 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.toast.as_deref(), Some("当前对话为空，无法导出"));
 
-        // A report note makes 检查笔记 send the kind + hints prompt (no API key keeps
-        // the existing error path instead of hitting the network).
+        // A report note makes 检查笔记 stage the kind + hints prompt for confirmation
+        // (no API key keeps the existing error path instead of hitting the network).
         rt.update(|s, _| {
             s.tabs[0].frontmatter = "---\nkind: report\n---\n".into();
             s.tabs[0].draft = "# A\n".into();
@@ -911,9 +1063,20 @@ mod tests {
         rt.frame(0.0);
         rt.click("ai-check-note");
         rt.frame(0.0);
-        let prompt = rt.state.ai.messages[0].content.clone();
-        assert!(prompt.contains("kind: report"), "{prompt}");
-        assert!(prompt.contains("一句话结论"), "{prompt}");
+        let pending = rt.state.pending_ai().expect("pre-send confirmation staged").action.prompt.clone();
+        assert!(pending.contains("kind: report"), "{pending}");
+        assert!(pending.contains("一句话结论"), "{pending}");
+        assert!(rt.state.ai.messages.is_empty(), "nothing is sent before 发送");
+        if rt.find("ai-pending-send").is_some() {
+            rt.click("ai-pending-send");
+        } else {
+            // `confirm_pending_ai` returns false when the role is disabled, but it still
+            // records the error bubble we assert on below.
+            rt.update(|s, _| {
+                s.confirm_pending_ai();
+            });
+        }
+        rt.frame(0.0);
         assert!(rt.state.ai.messages.iter().any(|m| m.error), "missing AI config stays an error bubble");
 
         // With a conversation present, export writes the plain Markdown note.
@@ -923,8 +1086,9 @@ mod tests {
         assert!(exported.exists(), "export wrote {}", exported.display());
         let content = fs::read_to_string(&exported).unwrap();
         assert!(content.starts_with("# AI 对话 · a\n\n"), "{content}");
-        assert!(content.contains("## User"), "{content}");
-        assert!(content.contains("kind: report"), "{content}");
+        // The disabled role records an error bubble (no user turn is sent).
+        assert!(content.contains("## Assistant"), "{content}");
+        assert!(content.contains("未配置"), "{content}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1049,7 +1213,11 @@ mod tests {
         }
 
         // The editor input itself is not closed by Esc while nothing is open.
-        rt.update(|s, _| s.view = crate::state::View::Notes);
+        rt.update(|s, _| {
+            s.view = crate::state::View::Notes;
+            // Notes open in preview by default; the input only exists in edit mode.
+            s.set_mode(EditorMode::Edit);
+        });
         rt.frame(0.0);
         assert!(rt.find("editor").is_some());
         let _ = fs::remove_dir_all(&root);
@@ -1121,6 +1289,8 @@ mod tests {
         let (root, mut rt) = runtime("image-paste");
         rt.update(|s, _| {
             s.open_note("a.md");
+            // The TextArea only exists in edit mode (notes open in preview by default).
+            s.set_mode(EditorMode::Edit);
             s.editor.focused = true;
             s.editor.set_selection(0, 0);
         });
@@ -1146,6 +1316,8 @@ mod tests {
         let (root, mut rt) = runtime("text-paste");
         rt.update(|s, _| {
             s.open_note("a.md");
+            // The TextArea only exists in edit mode (notes open in preview by default).
+            s.set_mode(EditorMode::Edit);
             s.editor.focused = true;
             s.editor.set_selection(0, 0);
         });

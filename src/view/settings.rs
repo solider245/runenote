@@ -246,13 +246,430 @@ fn general_section(s: &AppState, k: &Kit) -> El {
             .on_edit(|s: &mut AppState| &mut s.edits.search_max_hits)
             .on_change(|s: &mut AppState, _| apply_settings(s))
             .build(k).key("settings-search-max-hits"), Some("正文搜索最多返回多少条命中（1–1000，越界自动收敛）")))
-        .child(field_wrap(k, "界面布局", text(format!("Ribbon 40px · 侧栏 {:.0}px · 右侧栏 {:.0}px · 标签栏 36px · 状态栏 24px（侧栏宽度在 config.json 的 left_width / right_width）", s.left_width, s.right_width)).font(k.ty.ui).color(c.text_base), None))
+        .child(layout_settings_group(s, k))
+        .child(views_settings_group(s, k))
         .child(settings_reset_button(s, k, SettingsSection::General))
+}
+
+// ---------------------------------------------------------------------------
+// 布局：三套预设 + 当前布局自定义（写入 app_dir/layouts.json）
+// ---------------------------------------------------------------------------
+
+/// Width step of the left/right pane steppers (logical pixels).
+const LAYOUT_WIDTH_STEP: u32 = 20;
+/// Reading-column step.
+const LAYOUT_READING_STEP: u32 = 20;
+/// Editor/preview split-ratio step.
+const LAYOUT_SPLIT_STEP: f32 = 0.05;
+
+fn step_u32(current: u32, up: bool, step: u32) -> u32 {
+    if up { current.saturating_add(step) } else { current.saturating_sub(step) }
+}
+
+fn step_f32(current: f32, up: bool, step: f32) -> f32 {
+    let next = if up { current + step } else { current - step };
+    (next * 100.0).round() / 100.0
+}
+
+/// Apply `change` to the active preset, then persist `layouts.json`. On a write
+/// failure the in-memory config is rolled back and a toast explains why; on
+/// success the panel widths are re-synced and a toast confirms the save.
+fn mutate_active_layout(
+    s: &mut AppState,
+    change: impl FnOnce(&mut crate::layout::LayoutPreset),
+) {
+    let name = s.active_layout_name().to_string();
+    let before = s.layout_config.clone();
+    let mut preset = s.effective_layout().clone();
+    change(&mut preset);
+    if !s.layout_config.set_preset(&name, preset) {
+        s.set_toast("布局修改失败：无效的布局名");
+        return;
+    }
+    persist_layout(s, before, "布局已保存");
+}
+
+fn persist_layout(
+    s: &mut AppState,
+    before: crate::layout::LayoutConfig,
+    success: &str,
+) -> bool {
+    if let Err(e) = s.layout_config.save(&s.app_dir) {
+        s.layout_config = before;
+        s.set_toast(format!("保存布局失败：{e}"));
+        return false;
+    }
+    // Re-read (also re-syncs the panel widths); the direct copy keeps the widths
+    // right even when the file signature happens to match.
+    s.reload_layout_config();
+    let preset = s.effective_layout();
+    let (left, right) = (preset.left.width as f32, preset.right.width as f32);
+    s.left_width = left;
+    s.right_width = right;
+    s.set_toast(success.to_string());
+    true
+}
+
+fn reset_active_layout(s: &mut AppState) {
+    let name = s.active_layout_name().to_string();
+    let before = s.layout_config.clone();
+    s.layout_config.reset_preset(&name);
+    persist_layout(s, before, &format!("已重置布局「{name}」"));
+}
+
+/// One clickable preset card; the active one is highlighted.
+fn layout_preset_card(s: &AppState, k: &Kit, id: crate::layout::PresetId) -> El {
+    let name = id.as_str();
+    let active = s.active_layout_name() == name;
+    let preset = s.layout_config.preset(name).cloned().unwrap_or_else(|| id.preset());
+    let center = match preset.center.mode {
+        crate::layout::CenterMode::Preview => "预览",
+        crate::layout::CenterMode::Edit => "编辑",
+        crate::layout::CenterMode::Split => "分栏",
+    };
+    let summary = format!(
+        "左{} {}px · 中{} · 右{} {}px",
+        if preset.left.visible { "显示" } else { "隐藏" },
+        preset.left.width,
+        center,
+        if preset.right.visible { "显示" } else { "隐藏" },
+        preset.right.width,
+    );
+    col()
+        .key(format!("layout-preset-{name}"))
+        .role("button")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .padding(8.0)
+        .radius(6.0)
+        .fill(if active { k.c.layer_03 } else { k.c.layer_01 })
+        .hover(k.c.hover)
+        .on_press(move |s: &mut AppState| {
+            s.set_layout(name);
+        })
+        .child(
+            text(id.label())
+                .font(if active { k.ty.ui_medium } else { k.ty.ui })
+                .color(if active { k.c.text_base } else { k.c.text_muted }),
+        )
+        .child(text(summary).font(k.ty.small).color(k.c.text_faint).wrap().wrap_anywhere())
+}
+
+fn layout_visible_switch(
+    k: &Kit,
+    label: &str,
+    on: bool,
+    key: &str,
+    flip: fn(&mut crate::layout::LayoutPreset),
+) -> El {
+    Switch::new(on)
+        .label(label)
+        .control_size(ControlSize::Small)
+        .on_toggle(move |s: &mut AppState| mutate_active_layout(s, flip))
+        .build(k)
+        .key(key)
+}
+
+/// `label  −  value  +` row; `dec` / `inc` change the active preset.
+fn layout_number_row(
+    k: &Kit,
+    label: &str,
+    value: &str,
+    key: &str,
+    dec: fn(&mut crate::layout::LayoutPreset),
+    inc: fn(&mut crate::layout::LayoutPreset),
+) -> El {
+    row()
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(text(label).font(k.ty.small).color(k.c.text_muted))
+        .child(spacer())
+        .child(
+            Button::new("−")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press(move |s: &mut AppState| mutate_active_layout(s, dec))
+                .build(k)
+                .key(format!("{key}-dec")),
+        )
+        .child(
+            text(value.to_string())
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .key(key),
+        )
+        .child(
+            Button::new("+")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press(move |s: &mut AppState| mutate_active_layout(s, inc))
+                .build(k)
+                .key(format!("{key}-inc")),
+        )
+}
+
+fn layout_preset_controls(preset: &crate::layout::LayoutPreset, k: &Kit) -> El {
+    let mode_idx = crate::layout::CenterMode::ALL
+        .iter()
+        .position(|m| *m == preset.center.mode)
+        .unwrap_or(0);
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(text("当前布局自定义").font(k.ty.ui_medium).color(k.c.text_base))
+        .child(
+            col().w_full().gap(4.0)
+                .child(layout_visible_switch(k, "左栏", preset.left.visible, "layout-left-visible", |p| {
+                    p.left.visible = !p.left.visible
+                }))
+                .child(layout_number_row(
+                    k,
+                    "左栏宽度",
+                    &format!("{}px", preset.left.width),
+                    "layout-left-width",
+                    |p| p.left.width = step_u32(p.left.width, false, LAYOUT_WIDTH_STEP),
+                    |p| p.left.width = step_u32(p.left.width, true, LAYOUT_WIDTH_STEP),
+                )),
+        )
+        .child(
+            col().w_full().gap(4.0)
+                .child(layout_visible_switch(k, "右栏", preset.right.visible, "layout-right-visible", |p| {
+                    p.right.visible = !p.right.visible
+                }))
+                .child(layout_number_row(
+                    k,
+                    "右栏宽度",
+                    &format!("{}px", preset.right.width),
+                    "layout-right-width",
+                    |p| p.right.width = step_u32(p.right.width, false, LAYOUT_WIDTH_STEP),
+                    |p| p.right.width = step_u32(p.right.width, true, LAYOUT_WIDTH_STEP),
+                )),
+        )
+        .child(
+            row().w_full().gap(8.0).items_center()
+                .child(text("中栏模式").font(k.ty.small).color(k.c.text_muted))
+                .child(
+                    SegmentedControl::new(&["预览", "编辑", "分栏"], Some(mode_idx))
+                        .on_pick(|s: &mut AppState, i, _| {
+                            mutate_active_layout(s, |p| {
+                                p.center.mode = crate::layout::CenterMode::ALL[i.min(2)]
+                            })
+                        })
+                        .build(k)
+                        .key("layout-center-mode"),
+                ),
+        )
+        .child(layout_number_row(
+            k,
+            "分栏比例",
+            &format!("{:.0}%", preset.center.split_ratio * 100.0),
+            "layout-split-ratio",
+            |p| p.center.split_ratio = step_f32(p.center.split_ratio, false, LAYOUT_SPLIT_STEP),
+            |p| p.center.split_ratio = step_f32(p.center.split_ratio, true, LAYOUT_SPLIT_STEP),
+        ))
+        .child(layout_number_row(
+            k,
+            "阅读列宽",
+            &format!("{}px", preset.center.reading_width),
+            "layout-reading-width",
+            |p| p.center.reading_width = step_u32(p.center.reading_width, false, LAYOUT_READING_STEP),
+            |p| p.center.reading_width = step_u32(p.center.reading_width, true, LAYOUT_READING_STEP),
+        ))
+}
+
+fn layout_settings_group(s: &AppState, k: &Kit) -> El {
+    let active = s.active_layout_name().to_string();
+    let preset = s.effective_layout().clone();
+    let mut cards = row().w_full().gap(6.0);
+    for id in crate::layout::PresetId::ALL {
+        cards = cards.child(layout_preset_card(s, k, id));
+    }
+    let custom: Vec<String> = s
+        .layout_preset_names()
+        .into_iter()
+        .filter(|n| crate::layout::PresetId::from_name(n).is_none())
+        .collect();
+    let mut group = col().w_full().gap(8.0)
+        .child(
+            row().w_full().gap(6.0).items_center()
+                .child(text("布局").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(spacer())
+                .child(
+                    text(format!("当前：{active}"))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .key("layout-active"),
+                ),
+        )
+        .child(cards);
+    if !custom.is_empty() {
+        let mut row_el = row().w_full().gap(6.0).items_center()
+            .child(text("自定义").font(k.ty.small).color(k.c.text_muted));
+        for name in custom {
+            let label = s
+                .layout_config
+                .preset(&name)
+                .map(|p| p.label.clone())
+                .unwrap_or_else(|| name.clone());
+            let picked = name.clone();
+            row_el = row_el.child(
+                Button::new(label)
+                    .variant(if active == name {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState| {
+                        s.set_layout(&picked);
+                    })
+                    .build(k)
+                    .key(format!("layout-custom-{name}")),
+            );
+        }
+        group = group.child(row_el);
+    }
+    group
+        .child(layout_preset_controls(&preset, k))
+        .child(
+            row().w_full().gap(8.0).items_center()
+                .child(
+                    Button::new("重置当前布局")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| reset_active_layout(s))
+                        .build(k)
+                        .key("layout-reset"),
+                )
+                .child(
+                    text(format!("layouts.json：{}", crate::layout::layout_path(&s.app_dir).display()))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .wrap()
+                        .wrap_anywhere()
+                        .key("layout-path"),
+                ),
+        )
+        .child(hint(k, "可手动编辑 layouts.json 新增命名布局（custom）；回到窗口后自动重载。宽度范围：左右栏 160–560，阅读列 480–1200，分栏比例 20–80%。"))
+}
+
+// ---------------------------------------------------------------------------
+// 虚拟视图（保存的搜索）：列表 + 打开/删除
+// ---------------------------------------------------------------------------
+
+fn views_settings_group(s: &AppState, k: &Kit) -> El {
+    let path = s
+        .views_store
+        .as_ref()
+        .map(|st| st.path().display().to_string())
+        .unwrap_or_else(|| "（未打开 Vault）".to_string());
+    let views = s.saved_views();
+    let mut page = col().w_full().gap(6.0)
+        .child(
+            row().w_full().gap(6.0).items_center()
+                .child(text("虚拟视图（保存的搜索）").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(spacer())
+                .child(
+                    text(format!("{} 个", views.len()))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .key("views-count"),
+                ),
+        )
+        .child(hint(k, &format!("保存在 {path}（vault 内隐藏目录，不参与笔记扫描/同步）；可手动编辑，此处支持打开与删除。")));
+    if views.is_empty() {
+        return page.child(
+            col()
+                .key("views-empty")
+                .w_full()
+                .padding(10.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(k.c.layer_01)
+                .child(text("还没有保存的视图").font(k.ty.small).color(k.c.text_muted))
+                .child(
+                    text("视图 = 名称 + 关键词/标题/文件夹/标签。新建与编辑的输入入口暂未接入设置页；可先手写 views.json。")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .wrap()
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+    for view in views {
+        let id = view.id.clone();
+        let open_id = id.clone();
+        let delete_id = id.clone();
+        let mut detail = Vec::new();
+        if !view.query.trim().is_empty() {
+            detail.push(format!("关键词「{}」", view.query.trim()));
+        }
+        if let Some(folder) = &view.folder {
+            if !folder.trim().is_empty() {
+                detail.push(format!("文件夹 {folder}"));
+            }
+        }
+        if let Some(tags) = &view.tags {
+            if !tags.is_empty() {
+                detail.push(format!("标签 {}", tags.join(", ")));
+            }
+        }
+        let detail = if detail.is_empty() {
+            "匹配全部笔记".to_string()
+        } else {
+            detail.join(" · ")
+        };
+        let active = s.active_view_id.as_deref() == Some(id.as_str());
+        page = page.child(
+            row()
+                .key(format!("settings-view-{id}"))
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .padding(6.0)
+                .radius(4.0)
+                .fill(if active { k.c.layer_03 } else { k.c.layer_01 })
+                .child(text(view.name.clone()).font(k.ty.ui).color(k.c.text_base))
+                .child(
+                    text(detail)
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("打开")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press(move |s: &mut AppState| {
+                            s.open_saved_view(&open_id);
+                        })
+                        .build(k)
+                        .key(format!("settings-view-open-{id}")),
+                )
+                .child(
+                    Button::new("删除")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press(move |s: &mut AppState| {
+                            s.remove_saved_view(&delete_id);
+                        })
+                        .build(k)
+                        .key(format!("settings-view-delete-{id}")),
+                ),
+        );
+    }
+    page
 }
 
 fn ai_section(s: &AppState, k: &Kit) -> El {
     let mut page = col().w_full().gap(10.0)
         .child(heading(k, "AI（OpenAI 兼容）"))
+        .child(hint(k, "三个角色共用 OpenAI 兼容协议：Chat 是默认网关与 key；Embedding / Vision 的地址、key 留空即继承，model 留空表示不启用。"))
+        .child(text("Chat（对话）").font(k.ty.ui_medium).color(k.c.text_base))
         .child(field_wrap(k, "Base URL", TextInput::new(&s.edits.ai_base_url)
             .width(None)
             .placeholder("https://api.openai.com/v1")
@@ -272,6 +689,7 @@ fn ai_section(s: &AppState, k: &Kit) -> El {
             .on_edit(|s: &mut AppState| &mut s.edits.ai_model)
             .on_change(|s: &mut AppState, _| apply_settings(s))
             .build(k).key("settings-ai-model"), None))
+        .child(ai_role_status(s, k, crate::ai_config::AiRole::Chat))
         .child(
             row().w_full().gap(8.0).items_center()
                 .child(Button::new("从 /models 选择").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
@@ -320,6 +738,20 @@ fn ai_section(s: &AppState, k: &Kit) -> El {
             .on_change(|s: &mut AppState, _| apply_settings(s))
             .build(k).key("settings-ai-temperature"), Some("采样温度 0–2：越小越稳定、越大越发散；留空或越界回落到 0.7")))
         .child(temperature_chips(k))
+        .child(field_wrap(k, "发送前确认（推荐开启）", Switch::new(s.edits.ai_confirm_before_send)
+            .label("AI 动作先出草稿，点「发送」才请求网关")
+            .control_size(ControlSize::Small)
+            .on_toggle(|s: &mut AppState| {
+                s.edits.ai_confirm_before_send = !s.edits.ai_confirm_before_send;
+                apply_settings(s);
+                s.set_toast(if s.edits.ai_confirm_before_send {
+                    "发送前确认：开启"
+                } else {
+                    "发送前确认：关闭（应用前 diff 确认仍强制）"
+                });
+            })
+            .build(k).key("settings-ai-confirm-before-send"),
+            Some("关掉它只会跳过发送前草稿；AI 写回笔记前的 diff 确认始终保留，不可关闭。")))
         .child(
             row().w_full().gap(8.0).items_center()
                 .child(Button::new("测试连接").variant(ButtonVariant::Outline).control_size(ControlSize::Small)
@@ -332,8 +764,185 @@ fn ai_section(s: &AppState, k: &Kit) -> El {
                     None => text("调用 GET /models 验证连接").font(k.ty.small).color(k.c.text_faint).key("ai-test-result"),
                 }),
         )
+        .child(ai_role_group(s, k, crate::ai_config::AiRole::Embedding))
+        .child(ai_role_group(s, k, crate::ai_config::AiRole::Vision))
+        .child(ai_validation(s, k))
         .child(hint(k, "AI 只返回文本，不会写入任何文件。当前笔记正文超过 24000 字符时会被截断后附加到系统提示词，聊天历史只保留最近 12 条且总长不超过 24000 字符。"))
         .child(settings_reset_button(s, k, SettingsSection::Ai))
+}
+
+/// One editable role slot (Embedding / Vision): base URL, key and model plus the
+/// effective status. Empty address/key inherit the Chat defaults; an empty model
+/// disables the capability. The key input is secure and the status only ever
+/// shows whether a key is configured (and its length).
+fn ai_role_group(s: &AppState, k: &Kit, role: crate::ai_config::AiRole) -> El {
+    use crate::ai_config::AiRole;
+    let prefix = role.as_str();
+    let (title, intro, base, key, model) = match role {
+        AiRole::Embedding => (
+            "Embedding（向量 / 相关笔记）",
+            "用于本地语义索引与「相关笔记」排序。",
+            &s.edits.ai_embedding_base_url,
+            &s.edits.ai_embedding_api_key,
+            &s.edits.ai_embedding_model,
+        ),
+        AiRole::Vision => (
+            "Vision（看图）",
+            "只在明确点「让 AI 看这张图」时使用。",
+            &s.edits.ai_vision_base_url,
+            &s.edits.ai_vision_api_key,
+            &s.edits.ai_vision_model,
+        ),
+        AiRole::Chat => unreachable!("chat fields are rendered inline"),
+    };
+    let base_edit: fn(&mut AppState) -> &mut TextEdit = match role {
+        AiRole::Embedding => |s| &mut s.edits.ai_embedding_base_url,
+        AiRole::Vision => |s| &mut s.edits.ai_vision_base_url,
+        AiRole::Chat => unreachable!(),
+    };
+    let key_edit: fn(&mut AppState) -> &mut TextEdit = match role {
+        AiRole::Embedding => |s| &mut s.edits.ai_embedding_api_key,
+        AiRole::Vision => |s| &mut s.edits.ai_vision_api_key,
+        AiRole::Chat => unreachable!(),
+    };
+    let model_edit: fn(&mut AppState) -> &mut TextEdit = match role {
+        AiRole::Embedding => |s| &mut s.edits.ai_embedding_model,
+        AiRole::Vision => |s| &mut s.edits.ai_vision_model,
+        AiRole::Chat => unreachable!(),
+    };
+    col().w_full().gap(6.0)
+        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(hint(k, intro))
+        .child(ai_text_field(k, "Base URL", base, format!("settings-ai-{prefix}-base-url"),
+            "留空继承默认网关（上方 Chat 的 Base URL）", None, false, base_edit))
+        .child(ai_text_field(k, "API Key", key, format!("settings-ai-{prefix}-key"),
+            "留空继承默认 key", Some("只显示是否已配置与长度；内容绝不打印"), true, key_edit))
+        .child(ai_text_field(k, "模型", model, format!("settings-ai-{prefix}-model"),
+            "留空=不启用", None, false, model_edit))
+        .child(ai_role_status(s, k, role))
+}
+
+/// A settings text field bound to one `SettingsEdits` field.
+fn ai_text_field(
+    k: &Kit,
+    label: &str,
+    value: &TextEdit,
+    key: String,
+    placeholder: &str,
+    help: Option<&str>,
+    secure: bool,
+    edit: fn(&mut AppState) -> &mut TextEdit,
+) -> El {
+    let mut input = TextInput::new(value)
+        .width(None)
+        .placeholder(placeholder)
+        .on_edit(edit)
+        .on_change(|s: &mut AppState, _| apply_settings(s));
+    if secure {
+        input = input.secure();
+    }
+    field_wrap(k, label, input.build(k).key(key), help)
+}
+
+/// Effective status of one AI role, rendered without ever touching the key content.
+fn ai_role_status(s: &AppState, k: &Kit, role: crate::ai_config::AiRole) -> El {
+    let resolved = s.config.ai.role(role);
+    let enabled = resolved.is_enabled();
+    col().w_full().gap(2.0)
+        .child(
+            row().w_full().gap(6.0).items_center()
+                .child(
+                    el().h(18.0).px(5.0).radius(4.0).center_y()
+                        .fill(if enabled { k.c.layer_02 } else { k.c.layer_01 })
+                        .child(text(if enabled { "已启用" } else { "未启用" }).font(k.ty.small)
+                            .color(if enabled { k.c.text_accent } else { k.c.text_faint })),
+                )
+                .child(text(format!("{} 有效状态", role.label())).font(k.ty.small).color(k.c.text_muted)),
+        )
+        .child(
+            text(ai_role_status_text(role, &resolved))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap()
+                .wrap_anywhere()
+                .key(format!("settings-ai-{}-status", role.as_str())),
+        )
+}
+
+/// Plain-text status of a resolved role: state, effective address/model, key state
+/// (configured + length only) and where each value came from. Never the key itself.
+fn ai_role_status_text(
+    role: crate::ai_config::AiRole,
+    resolved: &crate::ai_config::ResolvedRole,
+) -> String {
+    use crate::ai_config::{AiRole, FieldSource};
+    let source = |src: FieldSource| match src {
+        FieldSource::Role => "独立",
+        FieldSource::TopLevel if role == AiRole::Chat => "顶层",
+        FieldSource::TopLevel => "继承默认",
+        FieldSource::Unset => "未配置",
+    };
+    let base = if resolved.base_url().is_empty() {
+        "（未配置）".to_string()
+    } else {
+        resolved.base_url().to_string()
+    };
+    let model = if resolved.model().is_empty() {
+        "（未配置 → 禁用）".to_string()
+    } else {
+        resolved.model().to_string()
+    };
+    let key = resolved.key_status();
+    let key = if key.configured {
+        format!("已配置（{} 字符）", key.len)
+    } else {
+        "未配置".to_string()
+    };
+    let mut line = format!(
+        "{} · 地址 {base}（{}） · 模型 {model} · key {key}（{}）",
+        if resolved.is_enabled() { "已启用" } else { "未启用" },
+        source(resolved.base_url_source()),
+        source(resolved.api_key_source()),
+    );
+    if let Some(reason) = resolved.disabled_reason() {
+        line.push_str(" · ");
+        line.push_str(reason.message());
+    }
+    line
+}
+
+/// Validation summary of the AI config (errors first, keys never included).
+fn ai_validation(s: &AppState, k: &Kit) -> El {
+    let report = s.config.ai.validate();
+    let mut page = col().w_full().gap(2.0)
+        .child(text("配置校验").font(k.ty.ui_medium).color(k.c.text_base));
+    if report.is_empty() {
+        return page.child(
+            text("校验通过：没有发现问题")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key("settings-ai-validation-ok"),
+        );
+    }
+    let mut issues: Vec<_> = report.issues().iter().collect();
+    issues.sort_by_key(|i| std::cmp::Reverse(i.severity));
+    for (i, issue) in issues.iter().enumerate() {
+        let color = match issue.severity {
+            crate::ai_config::Severity::Error => k.c.text_accent,
+            crate::ai_config::Severity::Warning => k.c.text_muted,
+            crate::ai_config::Severity::Info => k.c.text_faint,
+        };
+        let role = issue.role.map(|r| format!("{}: ", r.label())).unwrap_or_default();
+        page = page.child(
+            text(format!("[{}] {role}{}", issue.severity, issue.message))
+                .font(k.ty.small)
+                .color(color)
+                .wrap()
+                .wrap_anywhere()
+                .key(format!("settings-ai-validation-{i}")),
+        );
+    }
+    page
 }
 
 fn sync_section(s: &AppState, k: &Kit) -> El {
@@ -1181,26 +1790,12 @@ fn about_section(s: &AppState, k: &Kit) -> El {
 }
 
 /// Copy the text fields' current values into `config` and persist.
+///
+/// The AI fields (chat + embedding + vision + 发送前确认) are owned by the state
+/// layer: [`AppState::apply_ai_settings_from_edits`] copies every one of them and
+/// persists the config, so it is the final write of this function.
 pub fn apply_settings(s: &mut AppState) {
     let e = &s.edits;
-    s.config.ai.base_url = e.ai_base_url.text.trim().to_string();
-    s.config.ai.api_key = e.ai_api_key.text.trim().to_string();
-    s.config.ai.model = e.ai_model.text.trim().to_string();
-    s.config.ai.max_tokens = e
-        .ai_max_tokens
-        .text
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|v| *v > 0)
-        .unwrap_or(4096);
-    s.config.ai.temperature = crate::ai::clamp_temperature(
-        e.ai_temperature
-            .text
-            .trim()
-            .parse::<f32>()
-            .unwrap_or(crate::ai::DEFAULT_TEMPERATURE),
-    );
     s.config.sync.endpoint = e.sync_endpoint.text.trim().to_string();
     s.config.sync.region = e.sync_region.text.trim().to_string();
     s.config.sync.bucket = e.sync_bucket.text.trim().to_string();
@@ -1232,7 +1827,8 @@ pub fn apply_settings(s: &mut AppState) {
         .clamp(1, crate::state::SEARCH_MAX_HITS_LIMIT);
     s.config.theme = s.theme;
     s.git.auto_commit = s.config.git.auto_commit && s.git.is_repo;
-    s.persist_config();
+    // AI fields last: this also persists everything written above.
+    s.apply_ai_settings_from_edits();
 }
 
 /// `0.2 / 0.7 / 1.0` chips next to the Temperature field.
@@ -1293,6 +1889,163 @@ mod tests {
         // Out-of-range presets still go through the clamp.
         apply_temperature_preset(&mut s, 9.0);
         assert_eq!(s.config.ai.temperature, crate::ai::MAX_TEMPERATURE);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // v0.4.0: the Settings form saves chat + embedding + vision + the confirm switch
+    // through the state layer, and the section reset covers every new field.
+    #[test]
+    fn ai_settings_apply_covers_chat_embedding_vision_and_confirm() {
+        use crate::ai_config::AiRole;
+        let (root, mut s) = state_with_vault("ai-apply-all");
+        s.edits.ai_base_url = TextEdit::new("http://127.0.0.1:3435/v1");
+        s.edits.ai_api_key = TextEdit::new("chat-secret");
+        s.edits.ai_model = TextEdit::new("chat-model");
+        s.edits.ai_max_tokens = TextEdit::new("2048");
+        s.edits.ai_temperature = TextEdit::new("0.3");
+        s.edits.ai_confirm_before_send = false;
+        s.edits.ai_embedding_model = TextEdit::new("embed-model");
+        s.edits.ai_embedding_api_key = TextEdit::new("embed-secret");
+        s.edits.ai_vision_base_url = TextEdit::new("http://127.0.0.1:3437/v1");
+        s.edits.ai_vision_model = TextEdit::new("vision-model");
+        apply_settings(&mut s);
+
+        let disk = crate::state::load_config(&s.app_dir);
+        assert_eq!(disk.ai.model, "chat-model");
+        assert_eq!(disk.ai.api_key, "chat-secret");
+        assert_eq!(disk.ai.max_tokens, 2048);
+        assert_eq!(disk.ai.temperature, 0.3);
+        assert!(!disk.ai.confirm_before_send);
+        assert_eq!(disk.ai.embedding.model, "embed-model");
+        assert_eq!(disk.ai.embedding.api_key, "embed-secret");
+        assert!(disk.ai.embedding.base_url.is_empty(), "空 → 继承");
+        assert_eq!(disk.ai.role(AiRole::Embedding).base_url(), "http://127.0.0.1:3435/v1");
+        assert_eq!(disk.ai.vision.base_url, "http://127.0.0.1:3437/v1");
+        assert_eq!(disk.ai.role(AiRole::Vision).api_key(), "chat-secret", "空 key 继承顶层");
+        assert_eq!(s.config.ai, disk.ai);
+
+        // The section reset restores the new fields too.
+        s.reset_settings_section(SettingsSection::Ai);
+        assert!(s.edits.ai_confirm_before_send, "重置后回到默认开启");
+        assert_eq!(s.edits.ai_embedding_model.text, "");
+        assert_eq!(s.edits.ai_vision_base_url.text, "");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The status line may name the key state and length, never the key itself.
+    #[test]
+    fn ai_role_status_text_redacts_keys_and_marks_sources() {
+        use crate::ai_config::{AiConfig, AiRole, ApiKey, RoleConfig};
+        let mut cfg = AiConfig::default();
+        cfg.api_key = ApiKey::new("sk-top-secret-value");
+        cfg.embedding = RoleConfig::new("", "sk-embed-secret-value", "embed-model");
+        cfg.vision = RoleConfig::new("http://127.0.0.1:3437/v1", "", "");
+        let embedding = cfg.role(AiRole::Embedding);
+        let line = ai_role_status_text(AiRole::Embedding, &embedding);
+        assert!(line.contains("已启用"), "{line}");
+        assert!(line.contains("继承默认"), "address inherits: {line}");
+        assert!(line.contains("独立"), "key is role-owned: {line}");
+        assert!(line.contains("embed-model"), "{line}");
+        assert!(line.contains("已配置"), "{line}");
+        assert!(!line.contains("sk-top-secret-value"), "top key leaked: {line}");
+        assert!(!line.contains("sk-embed-secret-value"), "embed key leaked: {line}");
+
+        let vision = cfg.role(AiRole::Vision);
+        let line = ai_role_status_text(AiRole::Vision, &vision);
+        assert!(line.contains("未启用"), "{line}");
+        assert!(line.contains("独立"), "{line}");
+        assert!(line.contains("继承默认"), "key inherits: {line}");
+        assert!(!line.contains("sk-top-secret-value"), "{line}");
+    }
+
+    // v0.4.0 layout controls: preset switch, width/visibility/mode changes persist to
+    // layouts.json and reset restores the factory preset.
+    #[test]
+    fn layout_preset_and_controls_persist() {
+        let (root, mut s) = state_with_vault("layout-controls");
+        assert_eq!(s.active_layout_name(), "workbench");
+        assert!(s.set_layout("reading"));
+        assert_eq!(s.active_layout_name(), "reading");
+
+        let before = s.effective_layout().left.width;
+        mutate_active_layout(&mut s, |p| {
+            p.left.width = step_u32(p.left.width, true, LAYOUT_WIDTH_STEP)
+        });
+        let widened = s.effective_layout().left.width;
+        assert_eq!(widened, before + LAYOUT_WIDTH_STEP);
+        assert_eq!(s.left_width, widened as f32, "panel width re-synced");
+
+        let right_before = s.effective_layout().right.visible;
+        mutate_active_layout(&mut s, |p| p.right.visible = !p.right.visible);
+        assert_eq!(s.effective_layout().right.visible, !right_before);
+        mutate_active_layout(&mut s, |p| {
+            p.center.mode = crate::layout::CenterMode::Split;
+            p.center.split_ratio = 0.95;
+            p.center.reading_width = 9999;
+        });
+        assert_eq!(s.effective_layout().center.mode, crate::layout::CenterMode::Split);
+        assert_eq!(s.effective_layout().center.split_ratio, 0.8, "clamped on save");
+        assert_eq!(s.effective_layout().center.reading_width, 1200, "clamped on save");
+
+        let disk = crate::layout::LayoutConfig::load(&s.app_dir);
+        assert_eq!(disk.active_name(), "reading");
+        assert_eq!(disk.effective_preset(), s.effective_layout());
+
+        reset_active_layout(&mut s);
+        assert_eq!(s.effective_layout(), &crate::layout::PresetId::Reading.preset());
+        let disk = crate::layout::LayoutConfig::load(&s.app_dir);
+        assert_eq!(disk.effective_preset(), &crate::layout::PresetId::Reading.preset());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The settings page renders the stable keys for the layout and views management.
+    #[test]
+    fn settings_general_renders_layout_and_views_keys() {
+        use rune::{Env, Runtime};
+        let (root, mut s) = state_with_vault("layout-keys");
+        let id = s.add_saved_view("会议笔记", "会议", None, None).unwrap();
+        let mut rt = Runtime::new(s, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            s.settings_open = true;
+            s.settings_section = SettingsSection::General;
+        });
+        rt.frame(0.0);
+        let mut keys: Vec<String> = [
+            "layout-preset-workbench",
+            "layout-preset-reading",
+            "layout-preset-studio",
+            "layout-left-visible",
+            "layout-left-width",
+            "layout-left-width-dec",
+            "layout-left-width-inc",
+            "layout-right-visible",
+            "layout-center-mode",
+            "layout-split-ratio",
+            "layout-reading-width",
+            "layout-reset",
+            "layout-path",
+        ]
+        .iter()
+        .map(|k| k.to_string())
+        .collect();
+        keys.push(format!("settings-view-{id}"));
+        keys.push(format!("settings-view-open-{id}"));
+        keys.push(format!("settings-view-delete-{id}"));
+        for key in &keys {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        // The preset cards are real buttons: clicking one switches the active layout.
+        rt.click("layout-preset-reading");
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_layout_name(), "reading");
+        // Deleting (the button's action) empties the list and shows the empty state.
+        rt.update(|s, _| {
+            s.remove_saved_view(&id);
+        });
+        rt.frame(0.0);
+        assert!(rt.state.saved_views().is_empty());
+        assert!(rt.find("views-empty").is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 

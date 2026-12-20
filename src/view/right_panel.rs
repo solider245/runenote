@@ -1,10 +1,21 @@
-//! Right sidebar: AI chat panel, outline and backlinks.
+//! Right sidebar: AI chat panel (with the two confirmations), outline and links.
 
 use rune::{El, ScrollSpec, TextEdit, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, CopyButton, Kit, Markdown, SegmentedControl, Switch, TextArea};
 
-use crate::state::{AppState, RightTab};
+use crate::ai_confirm::{ApplyKind, DiffKind};
+use crate::links::{MAX_RELATED, RelatedNote, RelatedSource};
+use crate::state::{AppState, EditorMode, RightTab};
 use crate::vault;
+
+/// Smallest width the panel is drawn at, whatever the layout preset says.
+const PANEL_MIN_WIDTH: f32 = 160.0;
+/// Rows rendered per link section before the rest is collapsed into a count.
+const LINK_ROWS_LIMIT: usize = 40;
+/// Lines of a diff shown at once (unchanged stretches are folded around changes).
+const DIFF_LINES_LIMIT: usize = 120;
+/// Characters per diff line before it is truncated.
+const DIFF_LINE_CHARS: usize = 160;
 
 pub fn build(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
@@ -13,7 +24,7 @@ pub fn build(s: &AppState, k: &Kit) -> El {
         RightTab::Outline => 1,
         RightTab::Backlinks => 2,
     };
-    let tabs = SegmentedControl::new(&["AI", "大纲", "反向链接"], Some(idx))
+    let tabs = SegmentedControl::new(&["AI", "大纲", "链接"], Some(idx))
         .segment_key(0, "right-ai")
         .segment_key(1, "right-outline")
         .segment_key(2, "right-backlinks")
@@ -23,17 +34,23 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                 1 => RightTab::Outline,
                 _ => RightTab::Backlinks,
             };
+            // The links page builds its graph lazily, on the first frame it is shown.
+            if s.right_tab == RightTab::Backlinks {
+                s.ensure_links();
+            }
         })
         .build(k)
         .key("right-tabs");
     let content = match s.right_tab {
         RightTab::Ai => ai_panel(s, k),
         RightTab::Outline => outline_panel(s, k),
-        RightTab::Backlinks => backlinks_panel(s, k),
+        RightTab::Backlinks => links_panel(s, k),
     };
-    col()
+    // The apply confirmation belongs to the whole panel, not just the AI tab: a
+    // preview staged earlier must stay visible (and cancellable) from 链接 / 大纲.
+    let mut panel = col()
         .key("right-panel")
-        .w(s.right_width)
+        .w(s.right_width.max(PANEL_MIN_WIDTH))
         .h_full()
         .shrink_by(0.0)
         .fill(c.bg_deep)
@@ -41,8 +58,11 @@ pub fn build(s: &AppState, k: &Kit) -> El {
         .pt(8.0)
         .pb(8.0)
         .gap(8.0)
-        .child(tabs)
-        .child(content)
+        .child(tabs);
+    if let Some(card) = apply_preview_card(s, k) {
+        panel = panel.child(card);
+    }
+    panel.child(content)
 }
 
 fn ai_panel(s: &AppState, k: &Kit) -> El {
@@ -52,13 +72,9 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
             Button::new("改写")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
+                // Stages the request when 发送前确认 is on; sends directly when it is off.
                 .on_press(|s: &mut AppState| {
-                    let body = s.active_body();
-                    if body.trim().is_empty() {
-                        s.set_toast("当前笔记为空");
-                    } else {
-                        s.send_ai(crate::ai::rewrite_prompt(&body));
-                    }
+                    s.stage_ai_rewrite();
                 })
                 .build(k)
                 .key("ai-rewrite"),
@@ -68,12 +84,7 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState| {
-                    let body = s.active_body();
-                    if body.trim().is_empty() {
-                        s.set_toast("当前笔记为空");
-                    } else {
-                        s.send_ai(crate::ai::summarize_prompt(&body));
-                    }
+                    s.stage_ai_summarize();
                 })
                 .build(k)
                 .key("ai-summarize"),
@@ -83,12 +94,7 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState| {
-                    let body = s.active_body();
-                    if body.trim().is_empty() {
-                        s.set_toast("当前笔记为空");
-                    } else {
-                        s.send_ai(crate::ai::translate_prompt(&body));
-                    }
+                    s.stage_ai_translate();
                 })
                 .build(k)
                 .key("ai-translate"),
@@ -97,6 +103,8 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
             Button::new("检查笔记")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
+                // `send_ai_check_note` is the UI entry point; it stages the request
+                // (`stage_ai_check_note`) instead of sending it directly.
                 .on_press(|s: &mut AppState| s.send_ai_check_note())
                 .build(k)
                 .key("ai-check-note"),
@@ -121,6 +129,42 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                 .truncate()
                 .key("ai-search-hint"),
         );
+    // Vision entry: only an image the current note already references can be sent,
+    // and only when the user presses this button (never with a text action).
+    let image_rel = first_local_image(s);
+    let vision_hint = match &image_rel {
+        Some(rel) => format!("将发送：{rel}"),
+        None => "笔记里没有本地图片引用".to_string(),
+    };
+    let vision_row = row()
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(
+            Button::new("让 AI 看图片")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press({
+                    let image_rel = image_rel.clone();
+                    move |s: &mut AppState| match image_rel.as_deref() {
+                        Some(rel) => {
+                            s.ask_ai_view_image(rel);
+                        }
+                        None => s.set_toast(
+                            "先在笔记里粘贴或引用一张图片（assets/… 或 _attachments/…）",
+                        ),
+                    }
+                })
+                .build(k)
+                .key("ai-view-image"),
+        )
+        .child(
+            text(vision_hint)
+                .font(k.ty.small)
+                .color(if image_rel.is_some() { c.text_muted } else { c.text_faint })
+                .truncate()
+                .key("ai-view-image-hint"),
+        );
     let mut messages = col()
         .key("ai-messages")
         .w_full()
@@ -129,6 +173,10 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
         .scroll(ScrollSpec::stick_bottom())
         .gap(8.0)
         .py(4.0);
+    // 「替换选区」 only makes sense against the live editor buffer of the active tab.
+    let editing_active = s
+        .active_tab()
+        .is_some_and(|tab| s.editor_tab == Some(tab.id) && tab.mode == EditorMode::Edit);
     if s.ai.messages.is_empty() {
         messages = messages.child(
             text("选择上方动作，或在下方输入问题。AI 只会返回文本，不会修改文件。")
@@ -269,6 +317,8 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                             .gap(4.0)
                             .child(spacer())
                             .child(
+                                // Never writes directly: the public entry point builds
+                                // the diff preview (`preview_append_ai_message`).
                                 Button::new("追加到笔记")
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Mini)
@@ -278,6 +328,16 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                                     .build(k)
                                     .key(format!("ai-append-{i}")),
                             )
+                            .children(editing_active.then(|| {
+                                Button::new("替换选区")
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Mini)
+                                    .on_press(move |s: &mut AppState| {
+                                        s.preview_replace_selection_ai_message(i);
+                                    })
+                                    .build(k)
+                                    .key(format!("ai-replace-{i}"))
+                            }))
                             .child(
                                 CopyButton::new(m.content.clone())
                                     .show_label(true)
@@ -342,6 +402,7 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
         .gap(6.0)
         .child(actions)
         .child(search_row)
+        .child(vision_row)
         .child(
             row().w_full().items_center().gap(6.0)
                 .child(
@@ -492,7 +553,242 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
             .key("ai-history-budget"),
         );
     }
+    // Pre-send confirmation sits right above the input, always visible while staged.
+    if let Some(card) = pending_ai_card(s, k) {
+        panel = panel.child(card);
+    }
     panel.child(input_row)
+}
+
+/// Pre-send confirmation card (`ai-pending-send` / `ai-pending-cancel`).
+/// Renders only the sanitized summary from [`crate::ai_confirm::PendingAction`]:
+/// action, target, scope, size, role/model and base host, never the key.
+fn pending_ai_card(s: &AppState, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let pending = s.pending_ai()?;
+    let action = &pending.action;
+    let mut card = col()
+        .key("ai-pending")
+        .w_full()
+        .px(8.0)
+        .py(6.0)
+        .radius(8.0)
+        .fill(c.warning.bg)
+        .border(1.0, c.warning.border)
+        .gap(3.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(4.0)
+                .child(
+                    text(format!("待发送确认 · {}", action.kind.label()))
+                        .font(k.ty.ui_medium)
+                        .color(c.warning.fg),
+                )
+                .child(spacer())
+                .child(
+                    text(if s.ai.streaming { "发送中…" } else { "确认后才会请求" })
+                        .font(k.ty.small)
+                        .color(c.text_muted),
+                ),
+        );
+    for line in action.summary_lines() {
+        card = card.child(
+            text(line)
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap()
+                .wrap_anywhere(),
+        );
+    }
+    let busy = s.ai.streaming || action.is_empty();
+    card = card.child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(4.0)
+            .child(spacer())
+            .child(
+                Button::new("本次不发送")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .on_press(|s: &mut AppState| s.cancel_pending_ai())
+                    .build(k)
+                    .key("ai-pending-cancel"),
+            )
+            .child(
+                Button::new("发送")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Mini)
+                    .disabled(busy)
+                    .on_press(|s: &mut AppState| {
+                        s.confirm_pending_ai();
+                    })
+                    .build(k)
+                    .key("ai-pending-send"),
+            ),
+    );
+    Some(card)
+}
+
+/// Apply-before-write diff card (`ai-apply-confirm` / `ai-apply-copy` / `ai-apply-cancel`).
+/// Colors: additions green `+`, removals red `-`, unchanged context muted.
+fn apply_preview_card(s: &AppState, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let state = s.pending_apply()?;
+    let preview = &state.preview;
+    let mut card = col()
+        .key("ai-apply")
+        .w_full()
+        .px(8.0)
+        .py(6.0)
+        .radius(8.0)
+        .fill(c.layer_02)
+        .border(1.0, c.border_strong)
+        .gap(4.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(4.0)
+                .child(
+                    text(format!("待应用修改 · {}", apply_kind_label(&preview.kind)))
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base),
+                )
+                .child(spacer())
+                .child(
+                    text(format!(
+                        "+{} / -{} 行",
+                        preview.added_lines, preview.removed_lines
+                    ))
+                    .font(k.ty.small)
+                    .color(c.text_muted),
+                ),
+        )
+        .child(
+            text(format!("目标笔记：{}", state.rel))
+                .font(k.ty.small)
+                .color(c.text_accent)
+                .truncate(),
+        )
+        .child(
+            text(format!(
+                "{} → {} 字符 · 确认前不会写入",
+                preview.original_len, preview.new_len
+            ))
+            .font(k.ty.small)
+            .color(c.text_faint),
+        );
+    // Diff excerpt: changed lines plus two lines of context, capped and scrollable.
+    let excerpt = diff_excerpt(&preview.diff, DIFF_LINES_LIMIT);
+    let shown = excerpt.len();
+    let mut diff = col()
+        .key("ai-apply-diff")
+        .w_full()
+        .max_h(180.0)
+        .scroll(ScrollSpec::default())
+        .gap(0.0)
+        .px(4.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(c.bg_deep);
+    for (n, line) in excerpt.into_iter().enumerate() {
+        let (prefix, color) = match line.kind {
+            DiffKind::Add => ('+', c.success.fg),
+            DiffKind::Del => ('-', c.danger.fg),
+            DiffKind::Same => (' ', c.text_faint),
+        };
+        diff = diff.child(
+            text(format!(
+                "{prefix}{}",
+                crate::ai::truncate_chars(&line.text, DIFF_LINE_CHARS)
+            ))
+            .key(format!("ai-apply-line-{n}"))
+            .font(k.ty.mono)
+            .color(color)
+            .truncate(),
+        );
+    }
+    if preview.diff.len() > shown {
+        diff = diff.child(
+            text(format!("… 已折叠 {} 行未显示", preview.diff.len() - shown))
+                .font(k.ty.small)
+                .color(c.text_faint),
+        );
+    }
+    card = card.child(diff).child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(4.0)
+            .child(spacer())
+            .child(
+                Button::new("取消")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .on_press(|s: &mut AppState| s.cancel_apply_preview())
+                    .build(k)
+                    .key("ai-apply-cancel"),
+            )
+            .child(
+                Button::new("仅复制")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .on_press(|s: &mut AppState| {
+                        s.copy_apply_preview_text();
+                    })
+                    .build(k)
+                    .key("ai-apply-copy"),
+            )
+            .child(
+                Button::new("应用并保存")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Mini)
+                    .on_press(|s: &mut AppState| {
+                        s.confirm_apply_preview();
+                    })
+                    .build(k)
+                    .key("ai-apply-confirm"),
+            ),
+    );
+    Some(card)
+}
+
+fn apply_kind_label(kind: &ApplyKind) -> String {
+    match kind {
+        ApplyKind::AppendToNote => "追加到末尾".to_string(),
+        ApplyKind::ReplaceSelection { start, end } => format!("替换选区 {start}..{end}"),
+        ApplyKind::InsertLink { target, .. } => format!("插入链接 [[{target}]]"),
+    }
+}
+
+/// Changed lines with two lines of context around each change, capped at `limit`.
+/// Everything unchanged outside those windows is dropped so a big note's diff
+/// still starts at the actual edit.
+fn diff_excerpt(lines: &[crate::ai_confirm::DiffLine], limit: usize) -> Vec<&crate::ai_confirm::DiffLine> {
+    let changed: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.kind != DiffKind::Same)
+        .map(|(i, _)| i)
+        .collect();
+    if changed.is_empty() {
+        return lines.iter().take(limit).collect();
+    }
+    let mut keep = std::collections::BTreeSet::new();
+    for idx in changed {
+        let start = idx.saturating_sub(2);
+        let end = (idx + 2).min(lines.len().saturating_sub(1));
+        for i in start..=end {
+            keep.insert(i);
+        }
+        if keep.len() >= limit {
+            break;
+        }
+    }
+    keep.into_iter().take(limit).map(|i| &lines[i]).collect()
 }
 
 /// 底部「来源」列表：本次「查笔记」真实附给 AI 的笔记（rel + 命中行 + 片段摘要）。
@@ -631,38 +927,660 @@ fn outline_panel(s: &AppState, k: &Kit) -> El {
     list
 }
 
-fn backlinks_panel(s: &AppState, k: &Kit) -> El {
+/// 链接页签: 出链 / 反向链接 / 未链接提及 / 相关笔记.
+///
+/// Reads the cached [`crate::links::LinkGraph`] directly (the render path only has
+/// `&AppState`); `on_mount` builds it lazily when the tab appears, so a frame never
+/// rescans the vault. A stale graph (note saved while the tab stays open) shows 待更新
+/// and the 刷新 button.
+fn links_panel(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let mut list = col()
-        .key("backlinks-list")
+        .key("links-panel")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
-        .gap(4.0);
-    if s.active_tab().is_none() {
-        return list.child(text("没有打开的笔记").font(k.ty.small).color(c.text_muted));
+        .gap(10.0)
+        .on_mount(|s: &mut AppState, _tx| {
+            s.ensure_links();
+            // Warms the embedding index (when configured) so 相关笔记 can merge
+            // semantic hits in the same frame; keyword fallback otherwise.
+            let _ = s.related_notes_current(MAX_RELATED);
+        });
+    if s.vault.is_none() {
+        return list.child(
+            text("没有打开的笔记库").font(k.ty.small).color(c.text_muted).px(4.0),
+        );
     }
-    if s.backlinks.is_empty() {
-        list = list.child(text("没有反向链接").font(k.ty.small).color(c.text_muted).px(4.0));
+    let Some(rel) = s.active_tab().map(|t| t.note_path.clone()) else {
+        return list.child(text("没有打开的笔记").font(k.ty.small).color(c.text_muted).px(4.0));
+    };
+    let stale = s.links_stale();
+    let graph_ms = s.link_graph_ms;
+    list = list.child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .child(text(format!("[[{rel}]]")).font(k.ty.small).color(c.text_accent).truncate())
+            .child(spacer())
+            .children(stale.then(|| text("待更新").font(k.ty.small).color(c.warning.fg)))
+            .children(
+                (!stale && graph_ms > 0)
+                    .then(|| text(format!("{graph_ms} ms")).font(k.ty.small).color(c.text_faint)),
+            )
+            .child(
+                Button::new("刷新")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .on_press(|s: &mut AppState| {
+                        s.refresh_links();
+                    })
+                    .build(k)
+                    .key("links-refresh"),
+            ),
+    );
+    let Some(graph) = s.link_graph.as_ref() else {
+        return list.child(
+            text("正在建立链接索引…").font(k.ty.small).color(c.text_muted).px(4.0),
+        );
+    };
+    let links = graph.links_for_current(&rel);
+    let semantic = semantic_related_view(s, &rel);
+    let related = graph.related_for_current(&rel, &semantic, MAX_RELATED);
+
+    // --- 出链 -------------------------------------------------------------
+    list = list.child(section_header("出链", links.outgoing.len(), k));
+    if links.outgoing.is_empty() {
+        list = list.child(empty_section("这篇笔记没有链接到其他笔记", k));
     }
-    for (i, b) in s.backlinks.iter().enumerate() {
-        let rel = b.rel.clone();
+    for (i, link) in links.outgoing.iter().take(LINK_ROWS_LIMIT).enumerate() {
+        let line = link.line;
+        let display = if link.display.trim().is_empty() {
+            link.target.clone()
+        } else {
+            link.display.clone()
+        };
+        match &link.resolved {
+            Some(resolved) => {
+                let target = resolved.clone();
+                list = list.child(
+                    row()
+                        .key(format!("links-out-{i}"))
+                        .role("button")
+                        .w_full()
+                        .py(4.0)
+                        .px(6.0)
+                        .radius(5.0)
+                        .hover(c.hover)
+                        .gap(4.0)
+                        .on_press(move |s: &mut AppState| s.open_note(&target))
+                        .child(text(display).font(k.ty.ui).color(c.text_base).truncate())
+                        .child(spacer())
+                        .child(
+                            text(format!("第 {line} 行"))
+                                .font(k.ty.small)
+                                .color(c.text_faint),
+                        ),
+                );
+            }
+            None => {
+                list = list.child(
+                    col()
+                        .key(format!("links-out-{i}"))
+                        .w_full()
+                        .py(4.0)
+                        .px(6.0)
+                        .radius(5.0)
+                        .gap(1.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .gap(4.0)
+                                .child(
+                                    text(format!("→ {display}"))
+                                        .font(k.ty.ui)
+                                        .color(c.warning.fg)
+                                        .truncate(),
+                                )
+                                .child(spacer())
+                                .child(text("未找到").font(k.ty.small).color(c.warning.fg))
+                                .child(
+                                    text(format!("第 {line} 行"))
+                                        .font(k.ty.small)
+                                        .color(c.text_faint),
+                                ),
+                        )
+                        .child(
+                            text("目标笔记不存在，不会自动创建")
+                                .font(k.ty.small)
+                                .color(c.text_faint),
+                        ),
+                );
+            }
+        }
+    }
+    list = list.children(overflow_row(links.outgoing.len(), LINK_ROWS_LIMIT, k));
+
+    // --- 反向链接 ---------------------------------------------------------
+    list = list.child(section_header("反向链接", links.backlinks.len(), k));
+    if links.backlinks.is_empty() {
+        list = list.child(empty_section("没有笔记链接到这篇", k));
+    }
+    for (i, backlink) in links.backlinks.iter().take(LINK_ROWS_LIMIT).enumerate() {
+        let target = backlink.rel.clone();
         list = list.child(
-            row()
-                .key(format!("backlink-{i}"))
+            col()
+                .key(format!("links-backlink-{i}"))
                 .role("button")
                 .w_full()
-                .py(5.0)
+                .py(4.0)
                 .px(6.0)
                 .radius(5.0)
                 .hover(c.hover)
-                .on_press(move |s: &mut AppState| s.open_note(&rel))
-                .child(text(b.title.clone()).font(k.ty.ui).color(c.text_base).truncate())
-                .child(spacer())
-                .child(text(b.rel.clone()).font(k.ty.small).color(c.text_faint).truncate()),
+                .gap(1.0)
+                .on_press(move |s: &mut AppState| s.open_note(&target))
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(4.0)
+                        .child(
+                            text(backlink.title.clone())
+                                .font(k.ty.ui)
+                                .color(c.text_base)
+                                .truncate(),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(backlink.rel.clone())
+                                .font(k.ty.small)
+                                .color(c.text_faint)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!("第 {} 行", backlink.line))
+                                .font(k.ty.small)
+                                .color(c.text_faint),
+                        ),
+                )
+                .child(
+                    text(backlink.snippet.clone())
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate(),
+                ),
+        );
+    }
+    list = list.children(overflow_row(links.backlinks.len(), LINK_ROWS_LIMIT, k));
+
+    // --- 未链接提及 -------------------------------------------------------
+    list = list.child(section_header("未链接提及", links.unlinked_mentions.len(), k));
+    if links.unlinked_mentions.is_empty() {
+        list = list.child(empty_section("没有未链接的提及", k));
+    }
+    for (i, mention) in links.unlinked_mentions.iter().take(LINK_ROWS_LIMIT).enumerate() {
+        let source = mention.rel.clone();
+        let open = mention.rel.clone();
+        let needle = mention.matched.clone();
+        let line = mention.line;
+        let target = rel.clone();
+        list = list.child(
+            col()
+                .key(format!("links-mention-{i}"))
+                .w_full()
+                .py(4.0)
+                .px(6.0)
+                .radius(5.0)
+                .gap(1.0)
+                .child(
+                    row()
+                        .key(format!("links-mention-open-{i}"))
+                        .role("button")
+                        .w_full()
+                        .items_center()
+                        .gap(4.0)
+                        .hover(c.hover)
+                        .on_press(move |s: &mut AppState| s.open_note(&open))
+                        .child(
+                            text(mention.title.clone())
+                                .font(k.ty.ui)
+                                .color(c.text_base)
+                                .truncate(),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(format!("第 {line} 行"))
+                                .font(k.ty.small)
+                                .color(c.text_faint),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(4.0)
+                        .child(
+                            text(format!("匹配：{}", mention.matched))
+                                .font(k.ty.small)
+                                .color(c.text_accent)
+                                .truncate(),
+                        )
+                        .child(spacer())
+                        .child(
+                            Button::new("转为链接")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Mini)
+                                .on_press(move |s: &mut AppState| {
+                                    convert_mention_to_link(s, &source, line, &needle, &target);
+                                })
+                                .build(k)
+                                .key(format!("links-mention-link-{i}")),
+                        ),
+                )
+                .child(
+                    text(mention.snippet.clone())
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate(),
+                ),
+        );
+    }
+    list = list.children(overflow_row(
+        links.unlinked_mentions.len(),
+        LINK_ROWS_LIMIT,
+        k,
+    ));
+
+    // --- 相关笔记 ---------------------------------------------------------
+    list = list.child(section_header("相关笔记", related.len(), k));
+    if related.is_empty() {
+        list = list.child(empty_section("没有相关笔记", k));
+    }
+    for (i, note) in related.iter().enumerate() {
+        let open = note.rel.clone();
+        let target = note.rel.clone();
+        let (source_label, source_color) = match note.source {
+            RelatedSource::Semantic => ("语义", c.text_accent),
+            RelatedSource::Keyword => ("关键词", c.text_muted),
+        };
+        list = list.child(
+            col()
+                .key(format!("links-related-{i}"))
+                .w_full()
+                .py(4.0)
+                .px(6.0)
+                .radius(5.0)
+                .gap(1.0)
+                .child(
+                    row()
+                        .key(format!("links-related-open-{i}"))
+                        .role("button")
+                        .w_full()
+                        .items_center()
+                        .gap(4.0)
+                        .hover(c.hover)
+                        .on_press(move |s: &mut AppState| s.open_note(&open))
+                        .child(
+                            text(note.title.clone())
+                                .font(k.ty.ui)
+                                .color(c.text_base)
+                                .truncate(),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(format!("{source_label} {:.2}", note.score))
+                                .font(k.ty.small)
+                                .color(source_color),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(4.0)
+                        .child(
+                            text(note.rel.clone())
+                                .font(k.ty.small)
+                                .color(c.text_faint)
+                                .truncate(),
+                        )
+                        .child(spacer())
+                        .child(
+                            Button::new("插入链接")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Mini)
+                                .on_press(move |s: &mut AppState| {
+                                    insert_related_link(s, &target);
+                                })
+                                .build(k)
+                                .key(format!("links-related-insert-{i}")),
+                        ),
+                ),
         );
     }
     list
+}
+
+fn section_header(title: &str, count: usize, k: &Kit) -> El {
+    row()
+        .w_full()
+        .items_center()
+        .gap(4.0)
+        .child(text(title.to_string()).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(text(count.to_string()).font(k.ty.small).color(k.c.text_faint))
+}
+
+fn empty_section(message: &str, k: &Kit) -> El {
+    text(message.to_string()).font(k.ty.small).color(k.c.text_muted).px(4.0)
+}
+
+fn overflow_row(total: usize, limit: usize, k: &Kit) -> Option<El> {
+    (total > limit).then(|| {
+        text(format!("还有 {} 条未显示", total - limit))
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .px(4.0)
+    })
+}
+
+/// Semantic related candidates from the already-loaded embedding index, mirroring
+/// [`AppState::related_notes_current`] with read-only access (the render pass only
+/// has `&AppState`). Empty when no index/vector exists; the keyword fallback wins.
+fn semantic_related_view(s: &AppState, rel: &str) -> Vec<RelatedNote> {
+    let Some(index) = s.embed_index.index.as_ref() else {
+        return Vec::new();
+    };
+    let Some(entry) = index.entry(rel) else {
+        return Vec::new();
+    };
+    if entry.vector.is_empty() {
+        return Vec::new();
+    }
+    let hits = index.search_top_k(&entry.vector, crate::state::SEMANTIC_RELATED_K + 1);
+    let titles: std::collections::HashMap<&str, &str> = s
+        .vault
+        .as_ref()
+        .map(|v| v.notes.iter().map(|n| (n.rel.as_str(), n.title.as_str())).collect())
+        .unwrap_or_default();
+    hits.into_iter()
+        .filter(|hit| hit.rel != rel)
+        .take(crate::state::SEMANTIC_RELATED_K)
+        .map(|hit| {
+            let title = titles
+                .get(hit.rel.as_str())
+                .map(|title| (*title).to_string())
+                .unwrap_or_else(|| hit.rel.trim_end_matches(".md").to_string());
+            RelatedNote::semantic(hit.rel, title, hit.score)
+        })
+        .collect()
+}
+
+/// The active note text a write-back preview would be computed against: the live
+/// editor buffer while editing, else the tab draft (matches `AppState::apply_target`).
+fn active_apply_text(s: &AppState) -> Option<String> {
+    let tab = s.active_tab()?;
+    Some(if s.editor_tab == Some(tab.id) && tab.mode == EditorMode::Edit {
+        s.editor.text.clone()
+    } else {
+        tab.draft.clone()
+    })
+}
+
+/// Byte range an 「插入链接」 button uses: the editor selection while editing,
+/// else the end of the note (empty range).
+fn insert_link_range(s: &AppState) -> Option<(usize, usize)> {
+    let tab = s.active_tab()?;
+    if s.editor_tab == Some(tab.id) && tab.mode == EditorMode::Edit {
+        return Some(
+            s.editor_selection_range()
+                .unwrap_or((s.editor.text.len(), s.editor.text.len())),
+        );
+    }
+    Some((tab.draft.len(), tab.draft.len()))
+}
+
+fn insert_related_link(s: &mut AppState, target: &str) {
+    let Some((start, end)) = insert_link_range(s) else {
+        s.set_toast("没有打开的笔记");
+        return;
+    };
+    s.preview_insert_link(target, start, end);
+}
+
+/// Open the source note of a mention and stage `[[target]]` over the matched text
+/// through the same diff confirmation. Nothing is written until the user confirms.
+fn convert_mention_to_link(
+    s: &mut AppState,
+    source: &str,
+    line: usize,
+    needle: &str,
+    target: &str,
+) {
+    s.open_note(source);
+    if s.active_tab().map(|t| t.note_path.as_str()) != Some(source) {
+        s.set_toast("无法打开来源笔记");
+        return;
+    }
+    let Some(text) = active_apply_text(s) else {
+        s.set_toast("无法读取来源笔记");
+        return;
+    };
+    let Some((line_start, line_end)) = line_span(&text, line) else {
+        s.set_toast("找不到提及行（笔记可能已变化）");
+        return;
+    };
+    let Some((offset, end_of_match)) = find_mention(&text[line_start..line_end], needle) else {
+        s.set_toast("找不到提及文本（笔记可能已变化）");
+        return;
+    };
+    s.preview_insert_link(target, line_start + offset, line_start + end_of_match);
+}
+
+/// Byte span of 1-based line `line_1based` (no trailing newline).
+fn line_span(text: &str, line_1based: usize) -> Option<(usize, usize)> {
+    if line_1based == 0 {
+        return None;
+    }
+    let mut start = 0;
+    for (i, line) in text.split('\n').enumerate() {
+        let end = start + line.len();
+        if i + 1 == line_1based {
+            return Some((start, end));
+        }
+        start = end + 1;
+    }
+    None
+}
+
+/// First case-insensitive occurrence of `needle` inside one line, as byte range.
+/// Lowercasing is compared per candidate char window so multi-byte text stays safe.
+fn find_mention(line: &str, needle: &str) -> Option<(usize, usize)> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let target = needle.to_lowercase();
+    let chars = needle.chars().count();
+    for (start, _) in line.char_indices() {
+        let candidate: String = line[start..].chars().take(chars).collect();
+        if candidate.to_lowercase() == target {
+            return Some((start, start + candidate.len()));
+        }
+    }
+    None
+}
+
+// --- Vision entry: find the first local image the active note references -----
+
+const IMAGE_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+
+/// First vault image referenced by the active note (`![alt](path)`, `![[path]]`),
+/// resolved against the vault root and then the note's own folder. Only paths that
+/// actually exist on disk are returned; nothing is read or sent here.
+fn first_local_image(s: &AppState) -> Option<String> {
+    let root = s.vault.as_ref()?.root.clone();
+    // Live editor buffer while editing, else the tab draft.
+    let body = active_apply_text(s)?;
+    let note_dir = s
+        .active_tab()
+        .and_then(|t| t.note_path.rsplit_once('/').map(|(dir, _)| dir.to_string()))
+        .unwrap_or_default();
+    for raw in image_targets(&body) {
+        let Some(rel) = image_rel(&raw) else { continue };
+        let mut candidates = vec![rel.clone()];
+        if !note_dir.is_empty() {
+            candidates.push(format!("{note_dir}/{rel}"));
+        }
+        for candidate in candidates {
+            let Some(normalized) = vault_relative(&candidate) else { continue };
+            if root.join(&normalized).is_file() {
+                return Some(normalized);
+            }
+        }
+    }
+    None
+}
+
+/// Image targets referenced by a Markdown body, in document order.
+fn image_targets(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    // Markdown: ![alt](target)
+    let mut rest = body;
+    while let Some(pos) = rest.find("![") {
+        let after = &rest[pos + 2..];
+        if let Some(close) = after.find(']') {
+            let tail = &after[close + 1..];
+            if let Some(tail) = tail.strip_prefix('(') {
+                if let Some(end) = tail.find(')') {
+                    let raw = tail[..end].trim();
+                    let target = raw
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or(raw)
+                        .trim_matches(['<', '>', '"', '\'']);
+                    out.push(target.to_string());
+                }
+            }
+        }
+        rest = &rest[pos + 2..];
+    }
+    // Obsidian embeds: ![[target]]
+    let mut rest = body;
+    while let Some(pos) = rest.find("![[") {
+        let after = &rest[pos + 3..];
+        if let Some(end) = after.find("]]") {
+            out.push(after[..end].trim().to_string());
+        }
+        rest = &rest[pos + 3..];
+    }
+    out
+}
+
+/// Normalize a referenced target to a vault-relative image path candidate:
+/// URLs and non-image extensions are rejected, anchors/queries dropped.
+fn image_rel(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.contains("://") || raw.starts_with("data:") {
+        return None;
+    }
+    let path = raw.split(['#', '?']).next().unwrap_or(raw);
+    let lower = path.to_ascii_lowercase();
+    if !IMAGE_EXTS.iter().any(|ext| lower.ends_with(&format!(".{ext}"))) {
+        return None;
+    }
+    let path = path.replace('\\', "/");
+    let path = path.trim_start_matches("./").trim_start_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    Some(path.to_string())
+}
+
+/// Collapse `.` / `..` in a vault-relative path; `None` when it escapes the root.
+fn vault_relative(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            p => parts.push(p),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_confirm::{DiffLine, DiffKind};
+
+    #[test]
+    fn image_targets_find_markdown_and_wiki_embeds() {
+        let body = "开头 ![图](assets/a.png) 中间 ![[_attachments/b.jpg]] 结尾";
+        assert_eq!(image_targets(body), vec!["assets/a.png", "_attachments/b.jpg"]);
+    }
+
+    #[test]
+    fn image_rel_keeps_local_images_and_rejects_urls_and_notes() {
+        assert_eq!(image_rel("./assets/a.png").as_deref(), Some("assets/a.png"));
+        assert_eq!(image_rel("_attachments/b.JPEG").as_deref(), Some("_attachments/b.JPEG"));
+        assert_eq!(image_rel("assets/a.png#anchor"), image_rel("assets/a.png"));
+        assert_eq!(image_rel("https://example.com/a.png"), None);
+        assert_eq!(image_rel("data:image/png;base64,xx"), None);
+        assert_eq!(image_rel("notes/a.md"), None);
+        assert_eq!(image_rel(""), None);
+    }
+
+    #[test]
+    fn vault_relative_collapses_and_never_escapes_the_root() {
+        assert_eq!(vault_relative("sub/../assets/a.png").as_deref(), Some("assets/a.png"));
+        assert_eq!(vault_relative("./a//b.png").as_deref(), Some("a/b.png"));
+        assert_eq!(vault_relative("../outside.png"), None);
+        assert_eq!(vault_relative(""), None);
+    }
+
+    #[test]
+    fn line_span_and_find_mention_locate_the_source_text() {
+        let text = "# 标题\n第二行没有\n第三行提到甲笔记但没有链接。\n";
+        let (start, end) = line_span(text, 3).expect("line 3");
+        assert_eq!(&text[start..end], "第三行提到甲笔记但没有链接。");
+        let (offset, end_of_match) = find_mention(&text[start..end], "甲笔记").expect("mention");
+        assert_eq!(&text[start + offset..start + end_of_match], "甲笔记");
+        assert!(line_span(text, 99).is_none());
+        assert!(find_mention("没有", "甲笔记").is_none());
+    }
+
+    #[test]
+    fn find_mention_is_ascii_case_insensitive() {
+        let line = "see RustNotes here";
+        let (offset, end) = find_mention(line, "rustnotes").expect("case-insensitive");
+        assert_eq!(&line[offset..end], "RustNotes");
+    }
+
+    #[test]
+    fn diff_excerpt_keeps_context_around_changes_and_caps() {
+        let mut lines = Vec::new();
+        for i in 0..50 {
+            lines.push(DiffLine { kind: DiffKind::Same, text: format!("line {i}") });
+        }
+        lines[25] = DiffLine { kind: DiffKind::Add, text: "added".into() };
+        let excerpt = diff_excerpt(&lines, DIFF_LINES_LIMIT);
+        assert!(excerpt.iter().any(|l| l.kind == DiffKind::Add));
+        assert!(excerpt.len() < lines.len(), "unchanged stretches are folded");
+        assert!(excerpt.len() <= DIFF_LINES_LIMIT);
+        // Without any change the first `limit` lines are shown.
+        let same: Vec<DiffLine> =
+            (0..10).map(|i| DiffLine { kind: DiffKind::Same, text: i.to_string() }).collect();
+        assert_eq!(diff_excerpt(&same, 4).len(), 4);
+    }
 }
 

@@ -1,7 +1,7 @@
 //! Center pane: note header, mode switch, editor text area, Markdown preview and
 //! rename/delete confirmation dialogs.
 
-use rune::{El, ScrollSpec, TextStyle, col, row, spacer, text};
+use rune::{El, ScrollSpec, TextStyle, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Markdown, SegmentedControl, TextArea, TextAreaMetrics, TextInput};
 
 use crate::state::{
@@ -84,10 +84,29 @@ fn editor_kit(k: &Kit, s: &AppState) -> Kit {
 /// the side panels. Only used as a cache-key dimension: any change that can reflow the
 /// preview (window resize, sidebar drag, focus mode) changes it.
 pub fn preview_width(s: &AppState, window_width: f32) -> u32 {
-    let side = if s.focus_mode { 0.0 } else { s.left_width + s.right_width + 2.0 };
-    // 40 ribbon + 24 px preview padding on each side.
-    let w = window_width - side - 40.0 - 48.0;
-    if !w.is_finite() || w <= 0.0 { 0 } else { w.round() as u32 }
+    // v0.4.0: the cache key follows what the shell actually shows for the active layout
+    // (hidden panes take no width, the preview is capped to the reading column, and in
+    // split mode it is the right-hand share), so switching layouts re-renders.
+    let layout = s.effective_layout();
+    let mut side = 2.0; // pane dividers
+    if !s.focus_mode {
+        if layout.left.visible {
+            side += layout.left.width as f32;
+        }
+        if layout.right.visible {
+            side += layout.right.width as f32;
+        }
+    }
+    let ribbon = if layout.ribbon { 40.0 } else { 0.0 };
+    let available = window_width - side - ribbon;
+    let content = if layout.center.mode == crate::layout::CenterMode::Split {
+        // Right half of the split minus the preview's own 24 px padding on each side.
+        (available - 1.0) * (1.0 - layout.center.split_ratio) - 48.0
+    } else {
+        // 24 px preview padding on each side, capped to the configured reading column.
+        (available - 48.0).min(layout.center.reading_width as f32)
+    };
+    if !content.is_finite() || content <= 0.0 { 0 } else { content.round() as u32 }
 }
 
 /// Cache key for the active preview tab (#63): `(rel, mtime, width, theme)` plus the expanded
@@ -153,8 +172,14 @@ pub fn build(s: &AppState, k: &Kit, window_width: f32, dark: bool) -> El {
             );
         }
         Some(tab) => {
+            // v0.4.0: the active layout decides whether the center shows the editor, the
+            // preview or both (split). `center.mode` is the baseline; outside split the
+            // per-tab mode toggle still wins so ⌘E keeps working.
+            let center = s.effective_layout().center.clone();
+            let split = center.mode == crate::layout::CenterMode::Split;
+            let reading = s.active_layout_name() == "reading";
             let mode_idx = if tab.mode == EditorMode::Preview { 1 } else { 0 };
-            let header = row()
+            let mut header = row()
                 .key("editor-header")
                 .w_full()
                 .h(40.0)
@@ -164,24 +189,37 @@ pub fn build(s: &AppState, k: &Kit, window_width: f32, dark: bool) -> El {
                 .items_center()
                 .child(text(tab.title.clone()).font(k.ty.ui_medium).color(c.text_base).key("active-title"))
                 .child(text(tab.note_path.clone()).font(k.ty.small).color(c.text_faint).key("active-path"))
-                .child(spacer())
-                .child(
-                    Button::new("重命名")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| s.begin_rename_active())
-                        .build(k)
-                        .key("editor-rename"),
-                )
-                .child(
-                    Button::new("删除")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| s.begin_delete_active())
-                        .build(k)
-                        .key("editor-delete"),
-                )
-                .child(
+                .child(spacer());
+            // Immersive reading keeps the header to title/path/mode + a way back out.
+            if !reading {
+                header = header
+                    .child(
+                        Button::new("重命名")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut AppState| s.begin_rename_active())
+                            .build(k)
+                            .key("editor-rename"),
+                    )
+                    .child(
+                        Button::new("删除")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut AppState| s.begin_delete_active())
+                            .build(k)
+                            .key("editor-delete"),
+                    );
+            }
+            if split {
+                // Split always shows both sides; the per-tab toggle would be a no-op.
+                header = header.child(
+                    text("分栏")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .key("mode-split"),
+                );
+            } else {
+                header = header.child(
                     SegmentedControl::new(&["编辑", "预览"], Some(mode_idx))
                         .segment_key(0, "mode-edit")
                         .segment_key(1, "mode-preview")
@@ -191,155 +229,212 @@ pub fn build(s: &AppState, k: &Kit, window_width: f32, dark: bool) -> El {
                         .build(k)
                         .key("mode-toggle"),
                 );
+            }
+            if reading {
+                header = header.child(
+                    Button::new("退出沉浸")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| {
+                            // Keep unsaved editor text when the center mode changes.
+                            s.flush_editor_to_tab();
+                            s.set_layout("workbench");
+                        })
+                        .build(k)
+                        .key("leave-reading"),
+                );
+            }
             pane = pane.child(header);
             if s.find.open {
                 pane = pane.child(find_bar(s, k));
             }
-            match tab.mode {
-                EditorMode::Edit => {
-                    let ek = editor_kit(k, s);
-                    let area = TextArea::new(&s.editor)
-                        .width(None)
-                        .rows(36)
-                        .plain()
-                        .return_inserts_newline(true)
-                        .placeholder("开始写 Markdown…")
-                        .on_edit(|s: &mut AppState| &mut s.editor)
-                        .field_menu(
-                            |_s: &mut AppState, ctx: &rune::FieldMenuContext, menu: rune::PopupMenu| {
-                                selection_field_menu(ctx.selection(), menu)
-                            },
-                            |s: &mut AppState, id: &str, ctx: &rune::FieldMenuContext, _tx: &mut rune::Tx| {
-                                let (start, end) = ctx.selection();
-                                let selected =
-                                    s.editor.text.get(start..end).unwrap_or_default().to_string();
-                                match id {
-                                    FIELD_MENU_ASK_AI => s.ask_ai_about_selection(&selected),
-                                    FIELD_MENU_INSERT_MARGINALIA => {
-                                        s.insert_marginalia_for_selection(start, end);
-                                    }
-                                    _ => {}
-                                }
-                            },
+            if split {
+                let ratio = center.split_ratio;
+                let edit = edit_pane(s, k);
+                let preview = preview_pane(s, tab, k, window_width, dark);
+                pane = pane.child(
+                    row()
+                        .key("center-split")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .child(
+                            col()
+                                .key("split-edit")
+                                .min_w(0.0)
+                                .min_h(0.0)
+                                .h_full()
+                                .grow(ratio)
+                                .child(edit),
                         )
-                        // A pasted image becomes `assets/…` + Markdown; text pastes fall
-                        // through to the editor's normal insertion.
-                        .on_input_paste(
-                            |s: &mut AppState, content: &rune::ClipboardContent, _tx: &mut rune::Tx| {
-                                match content.image() {
-                                    Some(image) => s.paste_image_bytes(image.png()),
-                                    None => false,
-                                }
-                            },
-                        )
-                        .build(&ek)
-                        .key("editor");
-                    pane = pane.child(
-                        col()
-                            .key("editor-scroll")
-                            .w_full()
-                            .grow(1.0)
-                            .min_h(0.0)
-                            .scroll(ScrollSpec::default())
-                            .px(12.0)
-                            .py(4.0)
-                            .child(area),
-                    );
-                }
-                EditorMode::Preview => {
-                    let (source, truncated) = preview_source(&tab.draft, s.preview_full);
-                    // #63: reuse the rendered tree when nothing that affects it changed.
-                    let key = preview_key(s, tab, window_width, dark);
-                    // Scope the borrow: the match below inserts on a miss.
-                    let cached = { s.preview_cache.borrow_mut().get(&key, source) };
-                    let rendered = match cached {
-                        Some(hit) => hit,
-                        None => {
-                            let md = wikilinks_to_markdown(source);
-                            // Local images only: the callback resolves inside the vault and
-                            // decodes through the shared cache. Markdown decides at build
-                            // time whether a picture is ready, and the preview tree is
-                            // cached, so waiting here blocks at most once per image and
-                            // never once per frame.
-                            let image_cache = s.image_cache.clone();
-                            let image_root = s.vault.as_ref().map(|v| v.root.clone());
-                            let image_note = tab.note_path.clone();
-                            let el = Markdown::new(md)
-                                .on_link(|s: &mut AppState, url| s.handle_link(url))
-                                // #50: remember the hovered external link (click unchanged).
-                                .on_link_hover(|s: &mut AppState, url, _rect, _tx| {
-                                    s.set_link_hover(url)
-                                })
-                                .images(move |src| {
-                                    let root = image_root.as_ref()?;
-                                    let path = crate::state::assets::resolve_preview_image(
-                                        root,
-                                        &image_note,
-                                        src,
-                                    )?;
-                                    let image =
-                                        image_cache.file(&path, PREVIEW_IMAGE_SIZE_PT, 1.0);
-                                    // Errors stay with the image: Markdown then draws its
-                                    // missing-image glyph instead of the picture.
-                                    let _ = image.wait();
-                                    Some(image)
-                                })
-                                .build(k)
-                                .key("preview");
-                            s.preview_cache.borrow_mut().insert(key, source.to_string(), el.clone());
-                            el
-                        }
-                    };
-                    let mut body = col().key("preview-body").w_full().gap(12.0);
-                    if truncated {
-                        let notice = preview_truncated_notice(tab.draft.len(), source.len());
-                        body = body.child(
-                            row()
-                                .key("preview-truncated")
-                                .w_full()
-                                .gap(10.0)
-                                .items_center()
-                                .px(10.0)
-                                .py(8.0)
-                                .radius(6.0)
-                                .fill(c.layer_02)
-                                .child(
-                                    text(notice)
-                                        .font(k.ty.small)
-                                        .color(c.text_muted)
-                                        .wrap()
-                                        .wrap_anywhere(),
-                                )
-                                .child(spacer())
-                                .child(
-                                    Button::new("查看全文")
-                                        .variant(ButtonVariant::Outline)
-                                        .control_size(ControlSize::Small)
-                                        .on_press(|s: &mut AppState| {
-                                            s.preview_full = true;
-                                        })
-                                        .build(k)
-                                        .key("preview-show-all"),
-                                ),
-                        );
+                        .child(el().w(1.0).h_full().fill(c.border_base))
+                        .child(
+                            col()
+                                .key("split-preview")
+                                .min_w(0.0)
+                                .min_h(0.0)
+                                .h_full()
+                                .grow(1.0 - ratio)
+                                .child(preview),
+                        ),
+                );
+            } else {
+                match tab.mode {
+                    EditorMode::Edit => pane = pane.child(edit_pane(s, k)),
+                    EditorMode::Preview => {
+                        pane = pane.child(preview_pane(s, tab, k, window_width, dark))
                     }
-                    body = body.child(rendered);
-                    pane = pane.child(
-                        col()
-                            .key("preview-scroll")
-                            .w_full()
-                            .grow(1.0)
-                            .min_h(0.0)
-                            .scroll(ScrollSpec::default())
-                            .px(24.0)
-                            .py(16.0)
-                            .child(body),
-                    );
                 }
             }
         }
     }
     pane
+}
+
+/// Editor-only center content: the Markdown TextArea inside its own scroll area.
+fn edit_pane(s: &AppState, k: &Kit) -> El {
+    let ek = editor_kit(k, s);
+    let area = TextArea::new(&s.editor)
+        .width(None)
+        .rows(36)
+        .plain()
+        .return_inserts_newline(true)
+        .placeholder("开始写 Markdown…")
+        .on_edit(|s: &mut AppState| &mut s.editor)
+        .field_menu(
+            |_s: &mut AppState, ctx: &rune::FieldMenuContext, menu: rune::PopupMenu| {
+                selection_field_menu(ctx.selection(), menu)
+            },
+            |s: &mut AppState, id: &str, ctx: &rune::FieldMenuContext, _tx: &mut rune::Tx| {
+                let (start, end) = ctx.selection();
+                let selected = s.editor.text.get(start..end).unwrap_or_default().to_string();
+                match id {
+                    FIELD_MENU_ASK_AI => s.ask_ai_about_selection(&selected),
+                    FIELD_MENU_INSERT_MARGINALIA => {
+                        s.insert_marginalia_for_selection(start, end);
+                    }
+                    _ => {}
+                }
+            },
+        )
+        // A pasted image becomes `assets/…` + Markdown; text pastes fall through to the
+        // editor's normal insertion.
+        .on_input_paste(
+            |s: &mut AppState, content: &rune::ClipboardContent, _tx: &mut rune::Tx| {
+                match content.image() {
+                    Some(image) => s.paste_image_bytes(image.png()),
+                    None => false,
+                }
+            },
+        )
+        .build(&ek)
+        .key("editor");
+    col()
+        .key("editor-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .px(12.0)
+        .py(4.0)
+        .child(area)
+}
+
+/// Preview-only center content: rendered Markdown in a centered column capped to the
+/// layout's reading width.
+fn preview_pane(
+    s: &AppState,
+    tab: &crate::state::Tab,
+    k: &Kit,
+    window_width: f32,
+    dark: bool,
+) -> El {
+    let c = &k.c;
+    let (source, truncated) = preview_source(&tab.draft, s.preview_full);
+    // #63: reuse the rendered tree when nothing that affects it changed.
+    let key = preview_key(s, tab, window_width, dark);
+    // Scope the borrow: the match below inserts on a miss.
+    let cached = { s.preview_cache.borrow_mut().get(&key, source) };
+    let rendered = match cached {
+        Some(hit) => hit,
+        None => {
+            let md = wikilinks_to_markdown(source);
+            // Local images only: the callback resolves inside the vault and decodes
+            // through the shared cache. Markdown decides at build time whether a picture
+            // is ready, and the preview tree is cached, so waiting here blocks at most
+            // once per image and never once per frame.
+            let image_cache = s.image_cache.clone();
+            let image_root = s.vault.as_ref().map(|v| v.root.clone());
+            let image_note = tab.note_path.clone();
+            let el = Markdown::new(md)
+                .on_link(|s: &mut AppState, url| s.handle_link(url))
+                // #50: remember the hovered external link (click unchanged).
+                .on_link_hover(|s: &mut AppState, url, _rect, _tx| s.set_link_hover(url))
+                .images(move |src| {
+                    let root = image_root.as_ref()?;
+                    let path = crate::state::assets::resolve_preview_image(root, &image_note, src)?;
+                    let image = image_cache.file(&path, PREVIEW_IMAGE_SIZE_PT, 1.0);
+                    // Errors stay with the image: Markdown then draws its missing-image
+                    // glyph instead of the picture.
+                    let _ = image.wait();
+                    Some(image)
+                })
+                .build(k)
+                .key("preview");
+            s.preview_cache.borrow_mut().insert(key, source.to_string(), el.clone());
+            el
+        }
+    };
+    let mut body = col().key("preview-body").w_full().gap(12.0);
+    if truncated {
+        let notice = preview_truncated_notice(tab.draft.len(), source.len());
+        body = body.child(
+            row()
+                .key("preview-truncated")
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .px(10.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(c.layer_02)
+                .child(
+                    text(notice)
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap()
+                        .wrap_anywhere(),
+                )
+                .child(spacer())
+                .child(
+                    Button::new("查看全文")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| {
+                            s.preview_full = true;
+                        })
+                        .build(k)
+                        .key("preview-show-all"),
+                ),
+        );
+    }
+    body = body.child(rendered);
+    col()
+        .key("preview-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .items_center()
+        .scroll(ScrollSpec::default())
+        .px(24.0)
+        .py(16.0)
+        .child(
+            col()
+                .key("preview-column")
+                .w_full()
+                .max_w(s.effective_layout().center.reading_width as f32)
+                .child(body),
+        )
 }
 
 /// In-note find bar (`⌘F`): query, `current/total`, previous/next and close on the first

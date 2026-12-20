@@ -1,7 +1,7 @@
 //! Command palette (⌘K / ⌘P) and quick switcher (⌘O) overlays.
 
 use rune::{El, TextEdit, col, row, spacer, text};
-use rune_kit::{Dialog, Kit, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, TextInput};
 
 use crate::state::{AppState, filtered_commands};
 
@@ -207,6 +207,9 @@ fn palette_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("palette-input"),
         )
+        // v0.4.0 layout commands: always visible so the three presets are discoverable
+        // without adding shortcuts that would fight ⌘1/2/3.
+        .child(layout_commands(s, k))
         .child(list);
     Dialog::new("palette", "命令面板")
         .open(s.palette_open)
@@ -219,6 +222,39 @@ fn palette_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         })
         .child(body)
         .build(k, layer);
+}
+
+/// The three built-in layout switches as palette buttons. The active one is outlined
+/// with a check; pressing switches immediately (`AppState::set_layout` persists it).
+fn layout_commands(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let mut line = row()
+        .key("palette-layouts")
+        .w_full()
+        .gap(4.0)
+        .items_center()
+        .child(text("布局").font(k.ty.small).color(c.text_faint));
+    for (name, label) in [
+        ("workbench", "默认 · 阅读工作台"),
+        ("reading", "沉浸阅读"),
+        ("studio", "创作 · AI 工作台"),
+    ] {
+        let active = s.active_layout_name() == name;
+        line = line.child(
+            Button::new(if active { format!("✓ {label}") } else { label.to_string() })
+                .variant(if active { ButtonVariant::Outline } else { ButtonVariant::Ghost })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    // Keep unsaved editor text when the center mode changes.
+                    s.flush_editor_to_tab();
+                    s.set_layout(name);
+                    s.palette_open = false;
+                })
+                .build(k)
+                .key(format!("palette-layout-{name}")),
+        );
+    }
+    line
 }
 
 pub fn run_selected_command(s: &mut AppState) {
