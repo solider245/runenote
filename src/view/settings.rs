@@ -223,7 +223,14 @@ fn general_section(s: &AppState, k: &Kit) -> El {
             })
             .build(k)
             .key("settings-editor-font"), Some(font_hint.as_str())))
-        .child(field_wrap(k, "Vault 路径", text(vault).font(k.ty.ui).color(c.text_base).wrap().wrap_anywhere().key("settings-vault-path"), None))
+        .child(field_wrap(k, "Vault 路径", row().w_full().gap(8.0).items_center()
+            .child(text(vault).font(k.ty.ui).color(c.text_base).wrap().wrap_anywhere().shrink().key("settings-vault-path"))
+            .child(Button::new("切换 Vault…")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.open_vault_switcher())
+                .build(k)
+                .key("settings-vault-switch")), None))
         .child(field_wrap(k, "自动保存", Switch::new(s.config.autosave)
             .label("停手 2 秒后自动保存（仅 dirty 时写入）")
             .control_size(ControlSize::Small)
@@ -1309,6 +1316,25 @@ mod tests {
         // The edit field is seeded from the stored config.
         s.config.search.max_hits = 42;
         assert_eq!(crate::state::SettingsEdits::from_config(&s.config).search_max_hits.text, "42");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // v0.3.8: 设置 → 通用「Vault 路径」旁的「切换 Vault…」打开 Vault 切换弹窗。
+    #[test]
+    fn settings_vault_switch_button_opens_the_vault_switcher() {
+        use rune::{Env, Runtime};
+        let (root, state) = state_with_vault("vault-switch-button");
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            s.settings_open = true;
+            s.settings_section = SettingsSection::General;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("settings-vault-switch").is_some());
+        rt.click("settings-vault-switch");
+        rt.frame(0.0);
+        assert!(rt.state.vault_switcher_open);
         let _ = std::fs::remove_dir_all(&root);
     }
 

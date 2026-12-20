@@ -14,6 +14,11 @@ fn git_command() -> Command {
 /// True only when `root` itself is the repository top level (a vault nested inside a parent
 /// repo is not treated as its own git vault, so auto-commit never touches the outer repo).
 pub fn is_git_repo(root: &Path) -> bool {
+    // Fast path: a vault without `.git` is not a repository. This also avoids spawning git.exe
+    // (a console-subsystem wrapper) on every app startup for ordinary non-git vaults.
+    if !root.join(".git").exists() {
+        return false;
+    }
     let inside = git_command()
         .arg("-C")
         .arg(root)

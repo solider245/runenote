@@ -491,6 +491,9 @@ pub struct Config {
     pub editor_line_height: f32,
     /// Vault-relative path of the note that was active when the app last ran.
     pub last_note: Option<String>,
+    /// v0.3.8: 最近使用的 Vault（规范化绝对路径，最新在前、去重、上限
+    /// [`RECENT_VAULTS_LEN`]）；旧 config.json 没有这一项时从空列表开始。
+    pub recent_vaults: Vec<String>,
 }
 
 /// Editor font presets offered in Settings → General (small, default, large, extra large).
@@ -525,6 +528,7 @@ impl Default for Config {
             editor_font_size: 13.0,
             editor_line_height: 17.5,
             last_note: None,
+            recent_vaults: Vec::new(),
         }
     }
 }
@@ -1161,6 +1165,10 @@ pub const RUNE_PINNED_REV: &str = "6751b5f0a1494b9456f996237a08401c044f8633";
 pub const QUICK_OPEN_RECENT_LEN: usize = 5;
 /// 搜索历史最多保留的最近查询数（session 级，不持久化）。
 pub const SEARCH_RECENT_LEN: usize = 5;
+/// v0.3.8: 最近使用的 Vault 最多保留的条目数（持久化在 config.json 的 `recent_vaults`）。
+pub const RECENT_VAULTS_LEN: usize = 12;
+/// v0.3.8: Vault 切换弹窗里「打开其他 Vault…」的系统文件夹选择器标题。
+pub const VAULT_PICKER_TITLE: &str = "选择 Vault 文件夹";
 /// 侧栏文件树每页最多渲染的行数（#65）；「显示更多」每次再加一页。
 pub const TREE_PAGE_SIZE: usize = 500;
 /// 首屏扫描每帧最多检查的目录项数（#69）：大库分帧走完，不卡住一帧。
@@ -1236,6 +1244,7 @@ impl TreeSort {
 pub const KEYS_HELP: &[(&str, &str)] = &[
     ("⌘K / ⌘P", "命令面板"),
     ("⌘O", "快速切换笔记"),
+    ("⌘⇧O", "切换 Vault"),
     ("⌘F", "笔记内查找"),
     ("⌘T", "新建笔记"),
     ("⌘⇧V", "从剪贴板新建"),
@@ -2084,6 +2093,10 @@ pub struct AppState {
     /// Set by `⌘⇧V` / the "从剪贴板新建笔记" command; `poll` performs the async
     /// `tx.read_clipboard` and creates the note on the next frame.
     pub clipboard_new_pending: bool,
+    /// v0.3.8: Vault 切换弹窗（侧栏顶部标题 / 设置「切换 Vault…」/ `⌘⇧O` / 命令面板）。
+    pub vault_switcher_open: bool,
+    /// v0.3.8: 「打开其他 Vault…」已点击；`poll` 调 `tx.open_folder` 弹系统文件夹选择器。
+    pub vault_picker_pending: bool,
     /// The >200KB preview warning was dismissed for the active tab ("查看全文").
     pub preview_full: bool,
     /// File-tree ordering (#8).
@@ -2358,6 +2371,8 @@ impl AppState {
             last_image_paste: None,
             clipboard_copy: None,
             clipboard_new_pending: false,
+            vault_switcher_open: false,
+            vault_picker_pending: false,
             preview_full: false,
             tree_sort: TreeSort::Name,
             vault_pending: None,
@@ -2396,6 +2411,8 @@ impl AppState {
         let vault_path = vault_override
             .or_else(|| s.config.vault_path.as_ref().map(PathBuf::from))
             .unwrap_or_else(|| default_vault_path());
+        // v0.3.8: 当前 vault 保证在最近列表里（旧 config.json 可能从没记过它）。
+        s.remember_vault(&vault_path);
         if defer_vault {
             s.vault_pending = Some(vault_path);
         } else {
@@ -2468,6 +2485,7 @@ impl AppState {
         let summary = ScanSummary { notes: notes.len(), ms };
         self.vault = Some(Vault { root: root.clone(), notes, dirs, expanded_dirs: expanded });
         self.config.vault_path = Some(root.to_string_lossy().to_string());
+        self.push_recent_vault(&root);
         self.persist_config();
         self.refresh_git_state();
         self.body_cache.clear();
@@ -2495,6 +2513,129 @@ impl AppState {
             }
         }
         true
+    }
+
+    /// v0.3.8: 记一笔最近使用的 Vault（规范化绝对路径、去重、最新在前、上限
+    /// [`RECENT_VAULTS_LEN`]）并写 config.json（有变化才写）。扫描安装 vault 与 `setup`
+    /// 加载当前 vault 时调用；切换失败时也会保留旧 vault 在列表里。
+    pub fn remember_vault(&mut self, path: &Path) {
+        if self.push_recent_vault(path) {
+            self.persist_config();
+        }
+    }
+
+    /// 只更新内存里的 `recent_vaults`（去重、最新在前、截断）；有变化返回 true。
+    fn push_recent_vault(&mut self, path: &Path) -> bool {
+        // Headless scene renders (`--scene` / `--snap`) record nothing: the machine-specific
+        // absolute path must not leak into the checked-in fixture config (same rule as the
+        // skipped scan log in `record_scan`).
+        if crate::app::headless_scene_run() {
+            return false;
+        }
+        let key = vault_path_key(path);
+        if key.is_empty() {
+            return false;
+        }
+        let list = &mut self.config.recent_vaults;
+        if list.first() == Some(&key) {
+            return false;
+        }
+        list.retain(|v| vault_path_key(Path::new(v)) != key);
+        list.insert(0, key);
+        list.truncate(RECENT_VAULTS_LEN);
+        true
+    }
+
+    /// 打开 Vault 切换弹窗：先把当前 vault 记进最近列表（列表可能在还没扫完时为空）。
+    pub fn open_vault_switcher(&mut self) {
+        if let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) {
+            self.remember_vault(&root);
+        }
+        self.vault_switcher_open = true;
+    }
+
+    pub fn close_vault_switcher(&mut self) {
+        self.vault_switcher_open = false;
+    }
+
+    /// 弹窗的「打开其他 Vault…」：先关弹窗，由 `app::poll` 调 `tx.open_folder` 弹系统
+    /// 文件夹选择器，选中的目录在下一帧的回调里交给 [`Self::switch_vault`]。
+    pub fn start_vault_picker(&mut self) {
+        self.close_vault_switcher();
+        self.vault_picker_pending = true;
+    }
+
+    /// v0.3.8: 切换到 `path` 指向的 Vault（Obsidian 式多仓库切换）。
+    ///
+    /// 先校验路径：不存在且不是默认 vault（默认 vault 允许 `open_vault` 新建）时直接返回
+    /// Err，**不碰**旧 vault、tabs 与配置。校验通过后才保存 dirty tabs、清掉与旧 vault 绑定
+    /// 的界面/缓存/搜索/AI 会话状态，再扫描安装新 vault（tabs 为空时
+    /// [`Self::step_vault_scan`] 打开欢迎/首篇笔记），最后记录 recent_vaults、写
+    /// `config.vault_path` 并关闭弹窗。刷新/清除失败不发生在校验之后，所以 Err 路径总是
+    /// 保留旧状态。
+    pub fn switch_vault(&mut self, path: &Path) -> Result<(), String> {
+        if !path.exists() && !is_default_vault_path(path) {
+            return Err(format!("vault 不存在: {}", path.display()));
+        }
+        // 先把编辑器内容与 dirty tabs 落盘：切换之后即便失败，用户已写的内容也不丢。
+        self.save_all_tabs();
+        // 默认 vault 建不出来时在这里失败：旧 vault/tabs/配置原样保留。
+        self.start_vault_scan(path)?;
+        self.reset_for_vault_switch();
+        while !self.step_vault_scan(usize::MAX) {}
+        // step_vault_scan 已更新 config.vault_path / recent_vaults 并落盘；这里补上传入的
+        //（可能是相对的）路径，并关闭弹窗。
+        self.remember_vault(path);
+        self.close_vault_switcher();
+        Ok(())
+    }
+
+    /// 切换 Vault 前清掉与旧 vault 绑定的界面/缓存/搜索/AI 会话状态（磁盘上的笔记不动）。
+    fn reset_for_vault_switch(&mut self) {
+        self.vault = None;
+        self.vault_pending = None;
+        self.tabs.clear();
+        self.active_tab = None;
+        self.editor_tab = None;
+        self.editor = TextEdit::new("");
+        self.last_edit_time = None;
+        self.recent_notes.clear();
+        self.body_cache.clear();
+        self.preview_cache.borrow_mut().clear();
+        self.backlinks.clear();
+        self.backlinks_stale = true;
+        // 搜索词/模式命中旧 vault 的笔记：保留会话内的最近搜索词，其余回到默认（无命中）。
+        let recent_searches = std::mem::take(&mut self.search.recent_searches);
+        self.search = SearchState::default();
+        self.search.recent_searches = recent_searches;
+        self.find.reset();
+        self.preview_full = false;
+        self.last_image_paste = None;
+        // 已打开的菜单/选择器都属于旧 vault 的笔记。
+        self.close_note_menu();
+        self.close_move_note();
+        self.close_tab_menu();
+        self.rename_open = false;
+        self.rename_target = None;
+        self.delete_confirm = false;
+        self.delete_target = None;
+        self.quick_open = false;
+        self.quick_query = TextEdit::new("");
+        self.quick_index = 0;
+        self.git.history_open = false;
+        self.git.history.clear();
+        // 旧 vault 的延迟自动提交不能落到新 vault 上。
+        self.git.pending = None;
+        self.config.last_note = None;
+        // AI 会话绑定在旧 vault 的笔记上：先写回，再退回无笔记键。
+        if self.ai.streaming {
+            self.stop_ai();
+            self.ai.streaming = false;
+            self.ai.task = None;
+        }
+        self.flush_ai_chat();
+        self.ai_chat_key = Some(AI_CHAT_UNBOUND_KEY.to_string());
+        self.ai.messages = self.ai_chats.get(AI_CHAT_UNBOUND_KEY).cloned().unwrap_or_default();
     }
 
     /// Remember the last scan for the UI and append the `scan N notes in M ms` log line (#61).
@@ -5277,6 +5418,7 @@ impl AppState {
             "reveal-in-folder" => self.reveal_active_in_folder(),
             "open-app-dir" => self.open_app_dir(),
             "quick-open" => self.quick_open = true,
+            "switch-vault" => self.open_vault_switcher(),
             "palette" => self.palette_open = true,
             "focus-mode" => self.toggle_focus_mode(),
             "keys-help" => self.open_keys_help(),
@@ -5354,6 +5496,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("reveal-in-folder", "在文件夹中显示当前笔记", ""),
     ("open-app-dir", "打开应用数据目录（日志/配置）", ""),
     ("quick-open", "快速切换", "⌘O"),
+    ("switch-vault", "切换 Vault…", "⌘⇧O"),
     ("palette", "命令面板", "⌘K"),
     ("focus-mode", "专注模式（隐藏左右栏）", "⌘\\"),
     ("keys-help", "快捷键一览", "⌘/"),
@@ -5388,6 +5531,21 @@ pub fn default_vault_path() -> PathBuf {
 
 fn is_default_vault_path(path: &Path) -> bool {
     path == default_vault_path()
+}
+
+/// v0.3.8: 规范化 vault 路径字符串（`Config::recent_vaults` 的去重键）：相对路径按当前
+/// 目录补成绝对路径，折叠 `.` 与重复/尾部分隔符；不解析符号链接（不会给 Windows 路径加
+/// `\\?\` 前缀）。空路径返回空串，调用方据此忽略。
+pub fn vault_path_key(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        return String::new();
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
+    };
+    abs.components().collect::<PathBuf>().to_string_lossy().to_string()
 }
 
 pub fn create_default_vault(root: &Path) -> std::io::Result<()> {
@@ -8081,5 +8239,210 @@ mod image_paste_tests {
         assert_eq!(tab.draft.matches("![pasted image]").count(), 1, "{}", tab.draft);
         let files: Vec<_> = fs::read_dir(root(&s).join("assets")).unwrap().flatten().collect();
         assert_eq!(files.len(), 1, "one asset for one paste");
+    }
+}
+
+/// v0.3.8 multi-vault switcher (L1): recent list bookkeeping, switching and failure containment.
+#[cfg(test)]
+mod vault_switcher_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("runenote-vaults-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn state_with_vault(name: &str) -> (PathBuf, AppState) {
+        let root = tmp(name);
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let s = AppState::setup(app_dir, Some(vault_dir));
+        (root, s)
+    }
+
+    fn preview_key(rel: &str, mtime: u128, width: u32, dark: bool, source: &str) -> PreviewKey {
+        PreviewKey {
+            rel: rel.to_string(),
+            mtime,
+            width,
+            theme: PreviewTheme::new(dark, 13.0, 17.5),
+            expanded: false,
+            source_hash: preview_source_hash(source),
+        }
+    }
+
+    #[test]
+    fn recent_vaults_are_deduped_newest_first_capped_and_persisted() {
+        let (root, mut s) = state_with_vault("recent-vaults");
+        let current = s.vault.as_ref().unwrap().root.clone();
+        let current_key = vault_path_key(&current);
+        assert_eq!(
+            s.config.recent_vaults.first().cloned(),
+            Some(current_key.clone()),
+            "the vault opened at setup is remembered"
+        );
+
+        // 新记的 vault 最新在前，并写进 config.json。
+        let b = root.join("b");
+        fs::create_dir_all(&b).unwrap();
+        s.remember_vault(&b);
+        let b_key = vault_path_key(&b);
+        assert_eq!(s.config.recent_vaults.first(), Some(&b_key));
+        assert_eq!(load_config(&s.app_dir).recent_vaults, s.config.recent_vaults);
+
+        // 再记一次旧 vault：去重并回到最前（不是新增一条）。
+        s.remember_vault(&current);
+        assert_eq!(s.config.recent_vaults.len(), 2, "{:?}", s.config.recent_vaults);
+        assert_eq!(s.config.recent_vaults[0], current_key);
+        assert_eq!(s.config.recent_vaults[1], b_key);
+
+        // 同一条路径的不同写法（尾随 `.`）去重到同一条。
+        s.remember_vault(&current.join("."));
+        assert_eq!(s.config.recent_vaults.len(), 2);
+        assert_eq!(s.config.recent_vaults[0], current_key);
+
+        // 上限 RECENT_VAULTS_LEN，最新在前、最旧的被挤掉。
+        for i in 0..RECENT_VAULTS_LEN + 5 {
+            let d = root.join(format!("v{i}"));
+            fs::create_dir_all(&d).unwrap();
+            s.remember_vault(&d);
+        }
+        assert_eq!(s.config.recent_vaults.len(), RECENT_VAULTS_LEN);
+        assert_eq!(
+            s.config.recent_vaults[0],
+            vault_path_key(&root.join(format!("v{}", RECENT_VAULTS_LEN + 4)))
+        );
+        assert!(!s.config.recent_vaults.contains(&current_key), "oldest entries fall off");
+        // round-trip through config.json.
+        assert_eq!(load_config(&s.app_dir).recent_vaults, s.config.recent_vaults);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // An old config.json without `recent_vaults` keeps loading (serde default).
+    #[test]
+    fn old_config_without_recent_vaults_loads_with_an_empty_list() {
+        let dir = tmp("old-config");
+        fs::write(config_path(&dir), r#"{"vault_path":"/tmp/some-vault"}"#).unwrap();
+        let cfg = load_config(&dir);
+        assert!(cfg.recent_vaults.is_empty());
+        assert_eq!(cfg.vault_path.as_deref(), Some("/tmp/some-vault"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_vault_saves_dirty_tabs_clears_old_state_and_opens_the_new_vault() {
+        let (root, mut s) = state_with_vault("switch-vault");
+        let old_root = s.vault.as_ref().unwrap().root.clone();
+        fs::write(old_root.join("a.md"), "# A\n\n紫水晶\n").unwrap();
+        fs::write(old_root.join("b.md"), "# B\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.open_note("b.md");
+        assert_eq!(s.tabs.len(), 2);
+
+        // 旧 vault 上的搜索/缓存/菜单状态先存在，切换后应被清掉。
+        s.search.mode = SearchMode::Body;
+        s.search.query = TextEdit::new("紫水晶");
+        s.refresh_search();
+        assert_eq!(s.search.body_hits.len(), 1);
+        assert!(!s.body_cache.is_empty());
+        let stale_preview = preview_key("a.md", 1, 800, true, "# A");
+        s.preview_cache.borrow_mut().insert(stale_preview.clone(), "# A".into(), rune::el());
+        // 一份未保存的改动 + 一个还开着的笔记菜单。
+        s.open_note("a.md");
+        s.editor.text = "# A changed\n".into();
+        s.flush_editor_to_tab();
+        assert!(s.tabs.iter().any(|t| t.dirty));
+        s.open_note_menu("a.md");
+        s.remember_last_note();
+
+        let other = root.join("vault2");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("欢迎.md"), "# 欢迎\n").unwrap();
+        s.switch_vault(&other).expect("an existing vault switches");
+
+        // 旧 vault 的 dirty 笔记已经落盘。
+        assert_eq!(fs::read_to_string(old_root.join("a.md")).unwrap(), "# A changed\n");
+        // 旧 vault 绑定的状态都清掉了，只剩新 vault 的欢迎笔记。
+        assert_eq!(s.vault.as_ref().unwrap().root, other);
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.active_tab().unwrap().note_path, "欢迎.md");
+        assert_eq!(s.editor.text, "# 欢迎\n");
+        assert_eq!(s.recent_notes, vec!["欢迎.md".to_string()]);
+        assert!(s.preview_cache.borrow_mut().get(&stale_preview, "# A").is_none());
+        assert!(s.preview_cache.borrow().is_empty());
+        assert!(s.body_cache.is_empty(), "{:?}", s.body_cache.keys().collect::<Vec<_>>());
+        assert!(s.search.body_hits.is_empty());
+        assert!(s.search.query.text.is_empty(), "old vault search query is cleared");
+        assert!(!s.note_menu_open && s.note_menu_target.is_none());
+        assert!(!s.move_note_open && !s.quick_open && !s.vault_switcher_open);
+        // 配置跟着新 vault 走：两个 vault 都在最近列表里，新 vault 最新在前。
+        let other_key = vault_path_key(&other);
+        assert_eq!(s.config.vault_path.as_deref(), Some(other.to_string_lossy().as_ref()));
+        assert_eq!(s.config.recent_vaults.first(), Some(&other_key));
+        assert!(s.config.recent_vaults.contains(&vault_path_key(&old_root)));
+        assert_eq!(s.config.last_note.as_deref(), Some("欢迎.md"));
+        let disk = load_config(&s.app_dir);
+        assert_eq!(disk.vault_path.as_deref(), Some(other.to_string_lossy().as_ref()));
+        assert_eq!(disk.recent_vaults, s.config.recent_vaults);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn switch_vault_to_a_missing_folder_keeps_the_old_vault_intact() {
+        let (root, mut s) = state_with_vault("switch-missing");
+        let old_root = s.vault.as_ref().unwrap().root.clone();
+        fs::write(old_root.join("a.md"), "# A\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.editor.text = "# A dirty\n".into();
+        s.flush_editor_to_tab();
+        assert!(s.tabs[0].dirty);
+        let config_before = s.config.clone();
+        let missing = root.join("no-such-vault");
+
+        let err = s.switch_vault(&missing).unwrap_err();
+        assert!(err.contains("vault 不存在"), "{err}");
+
+        // 旧 vault、tabs、编辑器草稿与配置完全没动。
+        assert_eq!(s.vault.as_ref().unwrap().root, old_root);
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.active_tab().unwrap().note_path, "a.md");
+        assert_eq!(s.editor.text, "# A dirty\n");
+        assert!(s.tabs[0].dirty);
+        assert_eq!(s.config.vault_path, config_before.vault_path);
+        assert_eq!(s.config.recent_vaults, config_before.recent_vaults);
+        assert_eq!(s.config.last_note, config_before.last_note);
+        // 磁盘上的旧笔记也没被改写，config.json 也没变。
+        assert_eq!(fs::read_to_string(old_root.join("a.md")).unwrap(), "# A\n");
+        assert_eq!(load_config(&s.app_dir).vault_path, config_before.vault_path);
+        assert_eq!(load_config(&s.app_dir).recent_vaults, config_before.recent_vaults);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn switch_vault_command_opens_the_vault_switcher() {
+        let (root, mut s) = state_with_vault("switch-cmd");
+        assert_eq!(
+            COMMANDS.iter().find(|(id, _, _)| *id == "switch-vault"),
+            Some(&("switch-vault", "切换 Vault…", "⌘⇧O"))
+        );
+        assert!(
+            filtered_commands("切换 Vault").iter().any(|c| c.0 == "switch-vault"),
+            "the palette can find switch-vault"
+        );
+        assert!(!s.vault_switcher_open);
+        s.run_command("switch-vault");
+        assert!(s.vault_switcher_open);
+        // 打开弹窗时当前 vault 一定在最近列表里。
+        let current = vault_path_key(&s.vault.as_ref().unwrap().root);
+        assert_eq!(s.config.recent_vaults.first(), Some(&current));
+        s.close_vault_switcher();
+        assert!(!s.vault_switcher_open);
+        let _ = fs::remove_dir_all(&root);
     }
 }

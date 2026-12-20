@@ -174,6 +174,8 @@ fn reset_overlays(s: &mut AppState) {
     s.note_menu_target = None;
     s.move_note_open = false;
     s.move_note_target = None;
+    s.vault_switcher_open = false;
+    s.vault_picker_pending = false;
     s.keys_help_open = false;
     s.tab_menu_open = false;
     s.tab_menu_target = None;
@@ -357,6 +359,28 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
                 Err(e) => s.set_toast(format!("从剪贴板新建失败: {e}")),
             }
         });
+        changed = true;
+    }
+
+    // 0d. Vault 切换弹窗的「打开其他 Vault…」: 异步弹系统文件夹选择器，选中的目录在下一帧
+    // 的闭包里切过去（不在这里直接调 tx，view 只置 pending）。
+    if s.vault_picker_pending {
+        s.vault_picker_pending = false;
+        tx.open_folder(
+            rune::FileDialogOptions {
+                title: crate::state::VAULT_PICKER_TITLE.into(),
+                ..Default::default()
+            },
+            |s: &mut AppState, res, _tx| match res {
+                Ok(Some(path)) => {
+                    if let Err(e) = s.switch_vault(&path) {
+                        s.set_toast(format!("切换 Vault 失败: {e}"));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => s.set_toast(format!("选择文件夹失败: {e}")),
+            },
+        );
         changed = true;
     }
 
@@ -678,6 +702,11 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.palette_index = 0;
         return true;
     }
+    // v0.3.8: ⌘⇧O 打开 Vault 切换弹窗（先于普通 ⌘O 的快速切换）。
+    if ev.is_command('o') && ev.mods.shift {
+        s.open_vault_switcher();
+        return true;
+    }
     if ev.is_command('o') {
         s.quick_open = true;
         s.quick_query = TextEdit::new("");
@@ -743,8 +772,8 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // #79: ⌘1 / ⌘2 / ⌘3 切换右侧面板（AI / 大纲 / 反向链接）。
-    // 设置面板、命令面板、快速切换打开时不生效，避免和对话框内输入冲突。
-    if !s.settings_open && !s.palette_open && !s.quick_open {
+    // 设置面板、命令面板、快速切换、Vault 切换弹窗打开时不生效，避免和对话框内输入冲突。
+    if !s.settings_open && !s.palette_open && !s.quick_open && !s.vault_switcher_open {
         if ev.is_command('1') {
             s.right_tab = RightTab::Ai;
             return true;
@@ -783,7 +812,10 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.key == Key::Escape {
         let mut hit = false;
-        if s.keys_help_open {
+        if s.vault_switcher_open {
+            s.close_vault_switcher();
+            hit = true;
+        } else if s.keys_help_open {
             s.keys_help_open = false;
             hit = true;
         } else if s.tab_menu_open {

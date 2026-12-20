@@ -76,8 +76,18 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                 .h(28.0)
                 .items_center()
                 .gap(4.0)
-                .child(text("文件").font(k.ty.ui_medium).color(c.text_base))
-                .child(text(format!("· {vault_name}")).font(k.ty.small).color(c.text_muted))
+                // v0.3.8: 当前 vault 标题是个按钮，点开 Vault 切换弹窗（像 Obsidian 的仓库列表）。
+                .child(
+                    Button::new(format!("文件 · {vault_name}"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .label_with(move |font, ink| {
+                            text(format!("文件 · {vault_name} ▾")).font(font).color(ink)
+                        })
+                        .on_press(|s: &mut AppState| s.open_vault_switcher())
+                        .build(k)
+                        .key("vault-switcher-button"),
+                )
                 .child(spacer())
                 .child(
                     Button::new("+ 笔记")
@@ -778,6 +788,24 @@ mod tests {
         assert_eq!(rt.state.active_tab().unwrap().note_path, "归档/a.md");
         assert!(!rt.state.move_note_open, "picker closes after the move");
         assert!(rt.state.vault.as_ref().unwrap().notes.iter().any(|n| n.rel == "归档/a.md"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v0.3.8: 侧栏顶部的 vault 标题变成可点按钮，点开 Vault 切换弹窗。
+    #[test]
+    fn vault_header_button_opens_the_vault_switcher() {
+        let (root, mut rt) = runtime("vault-header", false, None);
+        assert!(rt.find("vault-switcher-button").is_some());
+        // 标题变按钮后，头部其余按钮仍然可见可点（没被挤出 260px 侧栏）。
+        let before = rt.state.tree_sort;
+        rt.click("sidebar-sort");
+        rt.frame(0.0);
+        assert_ne!(rt.state.tree_sort, before, "sidebar-sort stays clickable");
+        assert!(!rt.state.vault_switcher_open);
+        rt.click("vault-switcher-button");
+        rt.frame(0.0);
+        assert!(rt.state.vault_switcher_open);
+        assert!(rt.find("vault-switcher-dialog").is_some());
         let _ = fs::remove_dir_all(&root);
     }
 }
