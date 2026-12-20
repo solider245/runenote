@@ -41,8 +41,41 @@ impl ThemePref {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+/// `ai.embedding` / `ai.vision`: the optional per-role override block (v0.4.0).
+///
+/// Empty `base_url` / `api_key` mean 「继承顶层」, an empty `model` means 「未启用」
+/// — exactly the rules [`crate::ai_config::RoleConfig`] implements. This mirror
+/// keeps plain `String` fields so the Settings form and older `config.json`
+/// files keep working without a conversion at every call site.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct AiRoleSettings {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+impl AiRoleSettings {
+    fn from_module(role: &crate::ai_config::RoleConfig) -> Self {
+        Self {
+            base_url: role.base_url.clone(),
+            api_key: role.api_key.as_str().to_string(),
+            model: role.model.clone(),
+        }
+    }
+
+    fn to_module(&self) -> crate::ai_config::RoleConfig {
+        crate::ai_config::RoleConfig::new(self.base_url.clone(), self.api_key.clone(), self.model.clone())
+    }
+}
+
+/// `config.json`'s `ai` section (v0.4.0): the chat fields from v0.3.x plus the
+/// `embedding` / `vision` slots and the pre-send confirmation switch.
+///
+/// Parsing, inheritance, redaction and validation all live in
+/// [`crate::ai_config`]; this type is the state-layer mirror that keeps the field
+/// names and types the rest of the app already uses (`api_key: String`, …).
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct AiConfig {
     pub base_url: String,
     pub api_key: String,
@@ -50,17 +83,87 @@ pub struct AiConfig {
     pub max_tokens: u32,
     /// Sampling temperature (0–2); clamped on read.
     pub temperature: f32,
+    /// Pre-send confirmation (default `true`). Turning it off never turns off the
+    /// apply-before-write diff confirmation.
+    pub confirm_before_send: bool,
+    /// Embedding slot (semantic index / related notes).
+    pub embedding: AiRoleSettings,
+    /// Vision slot (explicit 「让 AI 看这张图」 only).
+    pub vision: AiRoleSettings,
 }
 
 impl Default for AiConfig {
     fn default() -> Self {
-        Self {
-            base_url: "https://api.openai.com/v1".into(),
-            api_key: String::new(),
-            model: "gpt-4o-mini".into(),
-            max_tokens: 4096,
-            temperature: crate::ai::DEFAULT_TEMPERATURE,
+        Self::from_module(crate::ai_config::AiConfig::default())
+    }
+}
+
+impl<'de> Deserialize<'de> for AiConfig {
+    /// Tolerant: a wrong type in one field falls back to that field's safe default
+    /// instead of discarding the whole `config.json`. Unknown fields are ignored.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self::from_value(&value))
+    }
+}
+
+impl AiConfig {
+    /// The pure config view behind role resolution and validation.
+    pub fn to_module(&self) -> crate::ai_config::AiConfig {
+        crate::ai_config::AiConfig {
+            base_url: self.base_url.clone(),
+            api_key: crate::ai_config::ApiKey::new(self.api_key.clone()),
+            model: self.model.clone(),
+            max_tokens: self.max_tokens,
+            temperature: self.temperature,
+            confirm_before_send: self.confirm_before_send,
+            embedding: self.embedding.to_module(),
+            vision: self.vision.to_module(),
         }
+    }
+
+    /// Mirror a module config back into the state type.
+    pub fn from_module(cfg: crate::ai_config::AiConfig) -> Self {
+        Self {
+            base_url: cfg.base_url,
+            api_key: cfg.api_key.as_str().to_string(),
+            model: cfg.model,
+            max_tokens: cfg.max_tokens,
+            temperature: cfg.temperature,
+            confirm_before_send: cfg.confirm_before_send,
+            embedding: AiRoleSettings::from_module(&cfg.embedding),
+            vision: AiRoleSettings::from_module(&cfg.vision),
+        }
+    }
+
+    /// Tolerant parse of a JSON `ai` value (bad types → safe per-field defaults).
+    pub fn from_value(value: &serde_json::Value) -> Self {
+        Self::from_module(crate::ai_config::AiConfig::from_value(value))
+    }
+
+    /// Effective config of `role` (field inheritance applied; `model` never inherits).
+    pub fn role(&self, role: crate::ai_config::AiRole) -> crate::ai_config::ResolvedRole {
+        self.to_module().role(role)
+    }
+
+    /// Redacted summary of all three roles (never contains a key).
+    pub fn redacted_roles(&self) -> [crate::ai_config::RedactedRole; 3] {
+        self.to_module().redacted_roles()
+    }
+
+    /// Validation report (see [`crate::ai_config::validate`]).
+    pub fn validate(&self) -> crate::ai_config::ValidationReport {
+        crate::ai_config::validate(&self.to_module())
+    }
+
+    /// `max_tokens` as used by requests: 0 falls back to the default, huge values clamp.
+    pub fn effective_max_tokens(&self) -> u32 {
+        crate::ai_config::clamp_max_tokens(self.max_tokens)
+    }
+
+    /// `temperature` as used by requests: non-finite falls back, out-of-range clamps.
+    pub fn effective_temperature(&self) -> f32 {
+        crate::ai_config::clamp_temperature(self.temperature)
     }
 }
 
@@ -485,6 +588,9 @@ pub struct Config {
     /// 新建笔记自动命名：开启后，首次保存仍叫「未命名…md」的笔记时，按首行 `# 标题`
     /// 重命名为 slug + `.md`；关闭则保持旧行为（#49）。
     pub auto_rename_untitled_notes: bool,
+    /// v0.4.0: 打开「已有内容的笔记」时默认进入预览（看为主、改为辅）。关闭后所有笔记
+    /// 都以编辑模式打开（旧行为）。空笔记 / 新建 / 每日笔记始终进编辑模式。
+    pub open_existing_in_preview: bool,
     /// Editor font size in points.
     pub editor_font_size: f32,
     /// Editor line height in points.
@@ -525,6 +631,7 @@ impl Default for Config {
             right_width: 320.0,
             autosave: true,
             auto_rename_untitled_notes: false,
+            open_existing_in_preview: true,
             editor_font_size: 13.0,
             editor_line_height: 17.5,
             last_note: None,
@@ -632,10 +739,16 @@ pub fn load_config(dir: &Path) -> Config {
     // is tightened once on load. Best effort so a read-only file never blocks startup.
     tighten_private_permissions(&config_path(dir), dir);
     tighten_private_permissions(&mcp_path(dir), dir);
-    fs::read_to_string(config_path(dir))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Config>(&s).ok())
-        .unwrap_or_default()
+    let Ok(text) = fs::read_to_string(config_path(dir)) else { return Config::default() };
+    match serde_json::from_str::<Config>(&text) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            // The `ai` section parses field-by-field, so a failure here means another
+            // section has a bad type: keep the safe defaults but say so in the log.
+            crate::log::log_line(dir, &format!("config.json 解析失败（{e}），已回退默认配置"));
+            Config::default()
+        }
+    }
 }
 
 /// If `path` is group/world readable, chmod it back to 0600 and note it once in the log.
@@ -1191,7 +1304,7 @@ mod tests {
 // ---------------------------------------------------------------------------
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune::{El, TextEdit};
@@ -1218,6 +1331,10 @@ pub const VAULT_PICKER_TITLE: &str = "选择 Vault 文件夹";
 pub const TREE_PAGE_SIZE: usize = 500;
 /// 首屏扫描每帧最多检查的目录项数（#69）：大库分帧走完，不卡住一帧。
 pub const SCAN_ENTRIES_PER_FRAME: usize = 2000;
+/// v0.4.0: 一个虚拟视图最多返回的笔记数（侧栏列表上限，避免 8k 库一次塞满 UI）。
+pub const SAVED_VIEW_RESULT_LIMIT: usize = 200;
+/// v0.4.0: 语义相关笔记的余弦 top-k 候选数（合并关键词兜底前）。
+pub const SEMANTIC_RELATED_K: usize = 12;
 
 /// Set by the `on_ready` hook once the first frame is on screen, so `poll` knows it may run the
 /// deferred vault scan (#71). Headless/test runs never set it and fall back to a short delay.
@@ -1407,6 +1524,16 @@ pub struct SettingsEdits {
     pub tg_chat_id: TextEdit,
     pub ai_max_tokens: TextEdit,
     pub ai_temperature: TextEdit,
+    /// v0.4.0: 发送前确认开关（`ai.confirm_before_send`）。
+    pub ai_confirm_before_send: bool,
+    /// v0.4.0: `ai.embedding` 三个字段（空 = 继承 / 禁用）。
+    pub ai_embedding_base_url: TextEdit,
+    pub ai_embedding_api_key: TextEdit,
+    pub ai_embedding_model: TextEdit,
+    /// v0.4.0: `ai.vision` 三个字段（空 = 继承 / 禁用）。
+    pub ai_vision_base_url: TextEdit,
+    pub ai_vision_api_key: TextEdit,
+    pub ai_vision_model: TextEdit,
     pub update_url: TextEdit,
     pub git_template: TextEdit,
     pub git_debounce: TextEdit,
@@ -1434,6 +1561,13 @@ impl SettingsEdits {
             tg_chat_id: TextEdit::new(&cfg.notify.chat_id),
             ai_max_tokens: TextEdit::new(&cfg.ai.max_tokens.to_string()),
             ai_temperature: TextEdit::new(&cfg.ai.temperature.to_string()),
+            ai_confirm_before_send: cfg.ai.confirm_before_send,
+            ai_embedding_base_url: TextEdit::new(&cfg.ai.embedding.base_url),
+            ai_embedding_api_key: TextEdit::new(&cfg.ai.embedding.api_key),
+            ai_embedding_model: TextEdit::new(&cfg.ai.embedding.model),
+            ai_vision_base_url: TextEdit::new(&cfg.ai.vision.base_url),
+            ai_vision_api_key: TextEdit::new(&cfg.ai.vision.api_key),
+            ai_vision_model: TextEdit::new(&cfg.ai.vision.model),
             update_url: TextEdit::new(&cfg.update.url),
             git_template: TextEdit::new(&cfg.git.commit_template),
             git_debounce: TextEdit::new(&cfg.git.debounce_secs.to_string()),
@@ -1522,6 +1656,150 @@ impl AiState {
         self.sources_truncated = false;
         self.sources_query = None;
         self.last_related = None;
+    }
+}
+
+/// Everything the pre-send confirmation needs to replay the request the user saw
+/// but [`crate::ai_confirm::PendingAction`] does not describe.
+#[derive(Clone, Debug, Default)]
+pub struct PendingAiMeta {
+    /// Related-notes payload already computed for the request (「查笔记」 keeps the
+    /// direct path, this is here so any staged action can attach one).
+    pub related: Option<crate::ai::RelatedNotes>,
+    /// Attach the active note even when 附加当前笔记 is off (检查笔记).
+    pub force_note: bool,
+    /// Vault-relative image paths for a vision request. The bytes are only read when
+    /// the user confirms, so staging never touches the network or the disk.
+    pub images: Vec<String>,
+}
+
+/// A staged AI request waiting for the pre-send confirmation.
+#[derive(Clone, Debug)]
+pub struct PendingAi {
+    pub action: crate::ai_confirm::PendingAction,
+    pub meta: PendingAiMeta,
+}
+
+/// One AI action before it is staged (or sent): the confirmation summary plus what the
+/// request needs. Private: callers go through `stage_ai_*` / `send_ai`.
+struct AiRequest {
+    kind: crate::ai_confirm::PendingKind,
+    prompt: String,
+    target_rel: String,
+    target_title: String,
+    scope: crate::ai_confirm::PendingScope,
+    char_count: usize,
+    selection_len: Option<usize>,
+    selection_preview: Option<String>,
+    related_query: Option<String>,
+    include_note: bool,
+    meta: PendingAiMeta,
+}
+
+/// A staged write-back waiting for the apply-before-write diff confirmation.
+///
+/// Holds the pure [`crate::ai_confirm::ApplyPreview`] plus which tab it was built
+/// for, so a tab switch can never write the answer into the wrong note. The Wave 2b
+/// diff dialog renders `rel` / `message_index` next to the diff.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct ApplyPreviewState {
+    pub preview: crate::ai_confirm::ApplyPreview,
+    /// Tab id the preview was computed for.
+    pub tab_id: u64,
+    /// Vault-relative path of that tab's note.
+    pub rel: String,
+    /// Assistant message index it came from (for 「仅复制」).
+    pub message_index: Option<usize>,
+}
+
+/// Root directory (under the app data dir) holding every vault's embedding index.
+pub const EMBED_INDEX_DIR: &str = "ai-index";
+
+/// Characters of a note (title + body) offered to the embedder. Longer notes are
+/// truncated so one huge file cannot blow up a request.
+pub const EMBED_TEXT_CHAR_LIMIT: usize = 8_000;
+
+/// How many embedding requests may fail in a row before a build stops itself.
+pub const EMBED_MAX_CONSECUTIVE_FAILURES: usize = 3;
+
+/// What loading `<app_dir>/ai-index/<vault-key>/` found, in UI-friendly form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmbedIndexStatus {
+    /// No index yet and/or the embedding role is not configured. The string is the
+    /// Chinese reason shown to the user.
+    Disabled(String),
+    /// No index on disk for this vault.
+    Missing,
+    /// The index loaded and search works.
+    Ready,
+    /// The files on disk were unusable (the string is the module's explanation).
+    Damaged(String),
+}
+
+impl EmbedIndexStatus {
+    /// Short Chinese label for the AI panel / settings.
+    pub fn label(&self) -> String {
+        match self {
+            EmbedIndexStatus::Disabled(why) => format!("未启用：{why}"),
+            EmbedIndexStatus::Missing => "未建立索引".to_string(),
+            EmbedIndexStatus::Ready => "索引就绪".to_string(),
+            EmbedIndexStatus::Damaged(why) => format!("索引损坏：{why}"),
+        }
+    }
+}
+
+/// Outcome of one background embedding build, handed to `poll` through an `Arc<Mutex<_>>`.
+pub struct EmbedBuildOutcome {
+    pub report: Option<crate::embed::UpdateReport>,
+    pub error: Option<String>,
+    pub aborted: bool,
+    pub elapsed_ms: u128,
+}
+
+/// State of the local embedding index for the open vault (v0.4.0).
+pub struct EmbedIndexState {
+    /// `sha256` prefix of the vault root; the on-disk index directory name.
+    pub vault_key: Option<String>,
+    /// `app_dir/ai-index/<vault-key>/`.
+    pub dir: Option<PathBuf>,
+    /// The loaded index (`None` until [`AppState::ensure_embed_index`] ran).
+    pub index: Option<crate::embed::EmbedIndex>,
+    pub status: EmbedIndexStatus,
+    /// Last human-readable error (never contains a key).
+    pub error: Option<String>,
+    /// Model recorded by the manifest / the build.
+    pub model: String,
+    /// A background build is running.
+    pub building: bool,
+    /// Notes offered to the running build.
+    pub total: usize,
+    /// Embedding requests already issued by the running build.
+    pub processed: Arc<AtomicUsize>,
+    /// Set to abort a running build (cancel button / vault switch).
+    pub cancel: Arc<AtomicBool>,
+    /// Completion slot filled by the background thread.
+    pub task: Option<Arc<Mutex<Option<EmbedBuildOutcome>>>>,
+    /// One-line summary of the last finished build.
+    pub last_summary: Option<String>,
+}
+
+impl Default for EmbedIndexState {
+    fn default() -> Self {
+        Self {
+            vault_key: None,
+            dir: None,
+            index: None,
+            status: EmbedIndexStatus::Disabled("尚未打开笔记库".to_string()),
+            error: None,
+            model: String::new(),
+            building: false,
+            total: 0,
+            processed: Arc::new(AtomicUsize::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            task: None,
+            last_summary: None,
+        }
     }
 }
 
@@ -2091,6 +2369,30 @@ pub struct AppState {
     pub ai_test_result: Option<String>,
     /// Elapsed milliseconds of the last connection test (`AI_TEST_MS_NONE` until it finishes).
     pub ai_test_ms: Arc<AtomicU64>,
+    /// v0.4.0 发送前确认：等待用户点「发送」的 AI 请求（`None` = 没有待确认的动作）。
+    pub ai_pending: Option<PendingAi>,
+    /// v0.4.0 应用前 diff 确认：等待用户点「应用并保存」的写回（`None` = 没有待确认的写回）。
+    pub apply_preview: Option<ApplyPreviewState>,
+    /// v0.4.0: cached link graph of the open vault + the vault fingerprint it was built from.
+    /// Built lazily by [`AppState::ensure_links`], dropped on scan/save/vault switch.
+    pub link_graph: Option<crate::links::LinkGraph>,
+    pub link_graph_sig: Option<u64>,
+    /// Milliseconds of the last link-graph build (perf note in the links panel / log).
+    pub link_graph_ms: u128,
+    /// v0.4.0 embedding index (`app_dir/ai-index/<vault-key>/`) for the open vault.
+    pub embed_index: EmbedIndexState,
+    /// v0.4.0 virtual views loaded from `<vault>/.runenote/views.json`.
+    pub views_store: Option<crate::views::ViewsStore>,
+    /// Id of the saved view whose results are being shown (or `None`).
+    pub active_view_id: Option<String>,
+    /// Cached results of [`AppState::active_view_id`] (first [`SAVED_VIEW_RESULT_LIMIT`] rels).
+    pub view_results: Vec<String>,
+    /// The view id [`AppState::view_results`] belongs to.
+    pub view_results_for: Option<String>,
+    /// v0.4.0: the three built-in layouts plus `app_dir/layouts.json` overrides.
+    pub layout_config: crate::layout::LayoutConfig,
+    /// Fingerprint of `app_dir/layouts.json` at the last load (focus reload skips no-ops).
+    pub layout_sig: Option<u64>,
     pub mcp: Vec<McpServer>,
     /// Last-test summaries loaded from `mcp-state.json`; pruned to the configured servers on save.
     pub mcp_test_cache: BTreeMap<String, mcp::McpTestSummary>,
@@ -2393,6 +2695,18 @@ impl AppState {
             ai_test_slot: None,
             ai_test_result: None,
             ai_test_ms: Arc::new(AtomicU64::new(crate::ai::AI_TEST_MS_NONE)),
+            ai_pending: None,
+            apply_preview: None,
+            link_graph: None,
+            link_graph_sig: None,
+            link_graph_ms: 0,
+            embed_index: EmbedIndexState::default(),
+            views_store: None,
+            active_view_id: None,
+            view_results: Vec::new(),
+            view_results_for: None,
+            layout_config: crate::layout::LayoutConfig::builtin(),
+            layout_sig: None,
             mcp: Vec::new(),
             mcp_test_cache: BTreeMap::new(),
             mcp_form: McpForm::default(),
@@ -2467,6 +2781,21 @@ impl AppState {
             settings_reset_until: None,
             settings_reset_arm: false,
         };
+        // v0.4.0: the three built-in layouts + `app_dir/layouts.json` overrides. A missing
+        // file falls back to the built-ins, migrated from the legacy left/right widths.
+        s.layout_config = crate::layout::LayoutConfig::load(&s.app_dir);
+        if s.layout_config.notes().iter().any(|n| n.contains("未找到")) {
+            let legacy_left = (s.config.left_width - Config::default().left_width).abs() > 0.5;
+            let legacy_right = (s.config.right_width - Config::default().right_width).abs() > 0.5;
+            if legacy_left || legacy_right {
+                s.layout_config.apply_legacy_widths(
+                    legacy_left.then_some(s.config.left_width),
+                    legacy_right.then_some(s.config.right_width),
+                );
+            }
+        }
+        s.layout_sig = Some(file_signature(&crate::layout::layout_path(&s.app_dir)));
+        s.sync_layout_widths();
         s.mcp = mcp::load_mcp(&mcp_path(&s.app_dir));
         // A missing or corrupt cache is silently ignored; only test summaries are restored.
         s.mcp_test_cache = mcp::load_mcp_state(&mcp_state_path(&s.app_dir));
@@ -2570,6 +2899,11 @@ impl AppState {
         self.vault_sig = Some(scan_signature(&root));
         self.refresh_search();
         self.tree_limit = TREE_PAGE_SIZE;
+        // v0.4.0: the link graph, the saved views and the embedding index all belong to
+        // the vault that was just installed.
+        self.invalidate_links();
+        self.load_views_for_vault();
+        self.reset_embed_index_for_vault();
         self.record_scan(summary);
         if self.tabs.is_empty() {
             let welcome = {
@@ -2696,6 +3030,12 @@ impl AppState {
         self.preview_cache.borrow_mut().clear();
         self.backlinks.clear();
         self.backlinks_stale = true;
+        // v0.4.0: nothing from the old vault may survive the switch.
+        self.invalidate_links();
+        self.load_views_for_vault();
+        self.reset_embed_index_for_vault();
+        self.ai_pending = None;
+        self.apply_preview = None;
         // 搜索词/模式命中旧 vault 的笔记：保留会话内的最近搜索词，其余回到默认（无命中）。
         let recent_searches = std::mem::take(&mut self.search.recent_searches);
         self.search = SearchState::default();
@@ -2749,6 +3089,9 @@ impl AppState {
             self.git.last_commit = crate::git::last_commit_short(&root);
         }
         self.vault_sig = Some(scan_signature(&root));
+        // v0.4.0: any rescan can change a note body, so the cached link graph is dropped
+        // and rebuilt lazily the next time the links panel asks for it.
+        self.invalidate_links();
         self.refresh_backlinks();
         self.record_scan(summary);
     }
@@ -2952,6 +3295,8 @@ impl AppState {
         self.ai.duration_ms = None;
         self.ai.streaming = false;
         self.ai.task = None;
+        // A staged pre-send draft belongs to the note it was built for.
+        self.ai_pending = None;
     }
 
     /// Write the in-memory conversation into the per-note map (and the current vault's
@@ -3056,11 +3401,24 @@ impl AppState {
         let title = Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or(rel).to_string();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        self.tabs.push(Tab::new(id, rel.to_string(), title, body, fm, EditorMode::Edit));
+        // v0.4.0: an existing note opens in preview (看为主、改为辅); an empty note or a
+        // brand new one still opens straight in the editor.
+        let mode = self.default_open_mode(&body);
+        self.tabs.push(Tab::new(id, rel.to_string(), title, body, fm, mode));
         self.active_tab = Some(self.tabs.len() - 1);
         self.load_editor_for_active();
         self.register_recent_note(rel);
         self.remember_last_note();
+    }
+
+    /// v0.4.0: default mode for a note opened from disk — preview when it already has
+    /// content (and [`Config::open_existing_in_preview`] is on), edit otherwise.
+    fn default_open_mode(&self, body: &str) -> EditorMode {
+        if self.config.open_existing_in_preview && !body.trim().is_empty() {
+            EditorMode::Preview
+        } else {
+            EditorMode::Edit
+        }
     }
 
     /// 记录一次打开笔记：去重、最新在前、只保留 vault 中仍存在的 rel、上限
@@ -3279,6 +3637,8 @@ impl AppState {
                 let t = tab.id;
                 self.body_cache.remove(&rel);
                 self.preview_cache.borrow_mut().invalidate_rel(&rel);
+                // v0.4.0: a saved note changes the link graph for every note.
+                self.invalidate_links();
                 if Some(t) == self.editor_tab {
                     self.last_edit_time = None;
                 }
@@ -3994,50 +4354,11 @@ impl AppState {
         }
     }
 
-    /// Append assistant message `index` to the active tab as a Markdown section
-    /// ([`crate::ai::ai_answer_block`]), mark it dirty and save it through the normal tab
-    /// save path. Errors, empty answers and a missing note are toasted instead of panicking.
+    /// 「追加到笔记」: kept for the existing UI call site, but it **never writes** any
+    /// more — it only builds the diff preview. Call
+    /// [`Self::confirm_apply_preview`] to actually write and save.
     pub fn append_ai_message_to_note(&mut self, index: usize) -> bool {
-        let Some(message) = self.ai.messages.get(index).cloned() else {
-            self.set_toast("找不到这条 AI 回答");
-            return false;
-        };
-        if message.role != "assistant" || message.error {
-            self.set_toast("只能追加 AI 回答");
-            return false;
-        }
-        let Some(idx) = self.active_tab else {
-            self.set_toast("没有打开的笔记，无法追加");
-            return false;
-        };
-        let tab_id = self.tabs[idx].id;
-        let editing = Some(tab_id) == self.editor_tab && self.tabs[idx].mode == EditorMode::Edit;
-        // While editing, the buffer is a frame ahead of the tab draft.
-        let existing = if editing {
-            self.editor.text.clone()
-        } else {
-            self.tabs[idx].draft.clone()
-        };
-        let Some(block) = crate::ai::ai_answer_block(&existing, &message.content) else {
-            self.set_toast("AI 回答为空，无法追加");
-            return false;
-        };
-        if editing {
-            self.editor.set_caret(self.editor.text.len());
-            self.editor.insert(&block);
-            self.tabs[idx].draft = self.editor.text.clone();
-        } else {
-            self.tabs[idx].draft.push_str(&block);
-        }
-        self.tabs[idx].dirty = true;
-        let title = self.tabs[idx].title.clone();
-        let has_vault = self.vault.is_some();
-        if self.save_tab_if_dirty(idx) {
-            self.set_toast(format!("已追加到 {title}"));
-        } else if !has_vault {
-            self.set_toast(format!("已追加到 {title}（无 vault，未保存）"));
-        }
-        true
+        self.preview_append_ai_message(index)
     }
 
     /// Put selected text into the AI input as context (the user adds the question and
@@ -4765,6 +5086,7 @@ impl AppState {
                 self.config.autosave = def.autosave;
                 self.config.editor_font_size = def.editor_font_size;
                 self.config.editor_line_height = def.editor_line_height;
+                self.config.open_existing_in_preview = def.open_existing_in_preview;
                 self.config.search = def.search;
                 self.edits.search_max_hits =
                     TextEdit::new(&self.config.search.max_hits.to_string());
@@ -4778,6 +5100,13 @@ impl AppState {
                 self.edits.ai_max_tokens = TextEdit::new(&self.config.ai.max_tokens.to_string());
                 self.edits.ai_temperature =
                     TextEdit::new(&self.config.ai.temperature.to_string());
+                self.edits.ai_confirm_before_send = self.config.ai.confirm_before_send;
+                self.edits.ai_embedding_base_url = TextEdit::new(&self.config.ai.embedding.base_url);
+                self.edits.ai_embedding_api_key = TextEdit::new(&self.config.ai.embedding.api_key);
+                self.edits.ai_embedding_model = TextEdit::new(&self.config.ai.embedding.model);
+                self.edits.ai_vision_base_url = TextEdit::new(&self.config.ai.vision.base_url);
+                self.edits.ai_vision_api_key = TextEdit::new(&self.config.ai.vision.api_key);
+                self.edits.ai_vision_model = TextEdit::new(&self.config.ai.vision.model);
             }
             SettingsSection::Sync => {
                 self.config.sync = def.sync;
@@ -5479,10 +5808,29 @@ impl AppState {
         self.send_ai_inner(prompt, false, None);
     }
 
-    /// Like [`Self::send_ai`], but always attaches the active note. Used by
-    /// 「检查当前笔记」, which must see the note even when 附加当前笔记 is off.
+    /// Like [`Self::send_ai`], but always attaches the active note and goes through the
+    /// pre-send confirmation. Used by 「检查当前笔记」, which must see the note even when
+    /// 附加当前笔记 is off. Kept as a public entry point for the UI.
+    #[allow(dead_code)]
     pub fn send_ai_with_note(&mut self, prompt: String) {
-        self.send_ai_inner(prompt, true, None);
+        let (target_rel, target_title) = self
+            .active_tab()
+            .map(|t| (t.note_path.clone(), t.title.clone()))
+            .unwrap_or_default();
+        let chars = prompt.chars().count();
+        self.request_ai(AiRequest {
+            kind: crate::ai_confirm::PendingKind::Ask,
+            prompt,
+            target_rel,
+            target_title,
+            scope: crate::ai_confirm::PendingScope::CurrentNote,
+            char_count: chars,
+            selection_len: None,
+            selection_preview: None,
+            related_query: None,
+            include_note: true,
+            meta: PendingAiMeta { force_note: true, ..Default::default() },
+        });
     }
 
     /// AI panel 「查笔记」: search the vault for the keyword in the input box and ask the AI to
@@ -5527,46 +5875,388 @@ impl AppState {
         self.send_ai_inner(prompt, false, Some(bundle));
     }
 
+    /// Direct send used by the manual input box and 「查笔记」: no pre-send confirmation,
+    /// because the user already typed (or explicitly asked for) that text.
     fn send_ai_inner(
         &mut self,
         prompt: String,
         force_note: bool,
         related: Option<crate::ai::RelatedNotes>,
     ) {
+        self.send_ai_request(prompt, PendingAiMeta { related, force_note, images: Vec::new() });
+    }
+
+    /// AI panel 「检查当前笔记」: run the `check-note` rules on the active note and send
+    /// their kind + hints to the AI as a check/complete prompt. The note is always
+    /// attached so the AI can actually fill the gaps. Goes through the pre-send
+    /// confirmation when `ai.confirm_before_send` is on.
+    pub fn send_ai_check_note(&mut self) {
+        self.stage_ai_check_note();
+    }
+
+    pub fn stop_ai(&mut self) {
+        if let Some(task) = &self.ai.task {
+            crate::ai::stop_task(task);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v0.4.0 double confirmation: pre-send draft + apply-before-write diff
+// ---------------------------------------------------------------------------
+//
+// The Wave 2b UI lanes render these structures and call the confirms; every side
+// effect lives here, so dropping a draft or a preview is guaranteed to send nothing
+// and write nothing. Until the UI is wired up the entry points below have no caller
+// outside tests, hence the `allow(dead_code)` on this block.
+#[allow(dead_code)]
+impl AppState {
+    // --- v0.4.0 pre-send confirmation ----------------------------------------
+
+    /// Whether AI actions must be staged for confirmation before any request.
+    pub fn ai_confirm_before_send(&self) -> bool {
+        self.config.ai.confirm_before_send
+    }
+
+    /// The staged pre-send action, if any. The UI renders
+    /// [`crate::ai_confirm::PendingAction::summary_lines`] from it.
+    pub fn pending_ai(&self) -> Option<&PendingAi> {
+        self.ai_pending.as_ref()
+    }
+
+    /// One-string summary of the staged request (no key ever appears).
+    pub fn pending_ai_summary(&self) -> Option<String> {
+        self.ai_pending.as_ref().map(|p| p.action.summary_text())
+    }
+
+    /// The active editor's selection as ordered byte offsets, when it is non-empty.
+    pub fn editor_selection_range(&self) -> Option<(usize, usize)> {
+        if self.editor.anchor == self.editor.focus {
+            return None;
+        }
+        let (start, end) = if self.editor.anchor <= self.editor.focus {
+            (self.editor.anchor, self.editor.focus)
+        } else {
+            (self.editor.focus, self.editor.anchor)
+        };
+        let len = self.editor.text.len();
+        let (start, end) = (start.min(len), end.min(len));
+        (start < end).then_some((start, end))
+    }
+
+    /// The text an AI text action reads: the selection when there is one, else the
+    /// whole active note. `None` when there is no note text to work with.
+    fn ai_action_source(&self) -> Option<(String, crate::ai_confirm::PendingScope, Option<String>)> {
+        let idx = self.active_tab?;
+        let tab = self.tabs.get(idx)?;
+        // While editing, the live buffer is a frame ahead of the tab draft.
+        let editing = Some(tab.id) == self.editor_tab && tab.mode == EditorMode::Edit;
+        if editing {
+            if let Some((start, end)) = self.editor_selection_range() {
+                if let Some(selected) = self.editor.text.get(start..end) {
+                    if !selected.trim().is_empty() {
+                        return Some((
+                            selected.to_string(),
+                            crate::ai_confirm::PendingScope::Selection { start, end },
+                            Some(crate::ai::truncate_chars(selected, 60).to_string()),
+                        ));
+                    }
+                }
+            }
+        }
+        let body = if editing { self.editor.text.clone() } else { tab.draft.clone() };
+        if body.trim().is_empty() {
+            return None;
+        }
+        Some((body, crate::ai_confirm::PendingScope::CurrentNote, None))
+    }
+
+    /// Shared entry for an AI text action (改写 / 总结 / 翻译) over the selection or the
+    /// whole note.
+    fn ai_text_action(&mut self, kind: crate::ai_confirm::PendingKind, build: fn(&str) -> String) -> bool {
+        let Some(idx) = self.active_tab else {
+            self.set_toast("没有打开的笔记");
+            return false;
+        };
+        let rel = self.tabs[idx].note_path.clone();
+        let title = self.tabs[idx].title.clone();
+        let Some((text, scope, selection_preview)) = self.ai_action_source() else {
+            self.set_toast("当前笔记为空，没有可处理的文本");
+            return false;
+        };
+        let chars = text.chars().count();
+        let prompt = build(&text);
+        let selection_len = match scope {
+            crate::ai_confirm::PendingScope::Selection { .. } => Some(chars),
+            _ => None,
+        };
+        let include_note = self.ai.include_note;
+        self.request_ai(AiRequest {
+            kind,
+            prompt,
+            target_rel: rel,
+            target_title: title,
+            scope,
+            char_count: chars,
+            selection_len,
+            selection_preview,
+            related_query: None,
+            include_note,
+            meta: PendingAiMeta::default(),
+        })
+    }
+
+    /// 「改写」: stage (or send) a rewrite of the selection, or of the whole note.
+    pub fn stage_ai_rewrite(&mut self) -> bool {
+        self.ai_text_action(crate::ai_confirm::PendingKind::Rewrite, crate::ai::rewrite_prompt)
+    }
+
+    /// 「总结」: stage (or send) a bullet summary of the selection or the whole note.
+    pub fn stage_ai_summarize(&mut self) -> bool {
+        self.ai_text_action(crate::ai_confirm::PendingKind::Summarize, crate::ai::summarize_prompt)
+    }
+
+    /// 「翻译」: stage (or send) a translate request for the selection or the whole note.
+    pub fn stage_ai_translate(&mut self) -> bool {
+        self.ai_text_action(crate::ai_confirm::PendingKind::Translate, crate::ai::translate_prompt)
+    }
+
+    /// 「检查笔记」: run the `check-note` rules on the active note and stage (or send)
+    /// their kind + hints. The note is always attached so the AI can fill the gaps.
+    pub fn stage_ai_check_note(&mut self) -> bool {
+        let Some(idx) = self.active_tab else {
+            self.set_toast("没有打开的笔记");
+            return false;
+        };
+        let (rel, title, content) = {
+            let tab = &self.tabs[idx];
+            let editing = Some(tab.id) == self.editor_tab && tab.mode == EditorMode::Edit;
+            let content = if editing {
+                format!("{}{}", tab.frontmatter, self.editor.text)
+            } else {
+                tab.full_text()
+            };
+            (tab.note_path.clone(), tab.title.clone(), content)
+        };
+        let checked = crate::check::check_text(&rel, &content);
+        let hints: Vec<String> = checked
+            .hints
+            .iter()
+            .map(|hint| format!("{} [{}]", hint.message, hint.rule))
+            .collect();
+        let prompt = crate::ai::check_note_prompt(&checked.kind, &hints);
+        let chars = content.chars().count();
+        self.request_ai(AiRequest {
+            kind: crate::ai_confirm::PendingKind::CheckNote,
+            prompt,
+            target_rel: rel,
+            target_title: title,
+            scope: crate::ai_confirm::PendingScope::CurrentNote,
+            char_count: chars,
+            selection_len: None,
+            selection_preview: None,
+            related_query: None,
+            include_note: true,
+            meta: PendingAiMeta { force_note: true, ..Default::default() },
+        })
+    }
+
+    /// 「让 AI 看这张图」: stage (or send) a vision request for a vault image. The image
+    /// bytes are only read when the request is actually sent.
+    pub fn ask_ai_view_image(&mut self, image_rel: &str) -> bool {
+        let rel = image_rel.trim();
+        if rel.is_empty() {
+            self.set_toast("请先选择一张图片");
+            return false;
+        }
+        let vision = self.config.ai.role(crate::ai_config::AiRole::Vision);
+        if !vision.is_enabled() {
+            let why = vision.disabled_reason().map(|r| r.message().to_string()).unwrap_or_default();
+            let msg = format!("vision {why}：不会发送请求");
+            self.ui_log(&format!("vision 请求未发送: {msg}"));
+            self.set_toast(msg);
+            return false;
+        }
+        let (target_rel, target_title) = self
+            .active_tab()
+            .map(|t| (t.note_path.clone(), t.title.clone()))
+            .unwrap_or_default();
+        let prompt = format!("请看这张图片并描述内容；如果图中有文字，请一并提取：{rel}");
+        let chars = prompt.chars().count();
+        self.request_ai(AiRequest {
+            kind: crate::ai_confirm::PendingKind::ViewImage,
+            prompt,
+            target_rel,
+            target_title,
+            scope: crate::ai_confirm::PendingScope::None,
+            char_count: chars,
+            selection_len: None,
+            selection_preview: None,
+            related_query: None,
+            include_note: false,
+            meta: PendingAiMeta { images: vec![rel.to_string()], ..Default::default() },
+        })
+    }
+
+    /// 「发送」: send the staged request (exactly one request, no re-staging).
+    pub fn confirm_pending_ai(&mut self) -> bool {
+        let Some(pending) = self.ai_pending.take() else {
+            self.set_toast("没有待发送的 AI 动作");
+            return false;
+        };
+        self.send_ai_request(pending.action.prompt.clone(), pending.meta)
+    }
+
+    /// 「本次不发送」/ 取消: drop the staged request. Zero side effects — no request, no
+    /// message, no file change.
+    pub fn cancel_pending_ai(&mut self) {
+        self.ai_pending = None;
+    }
+
+    /// Stage for confirmation or send right away, depending on `ai.confirm_before_send`.
+    fn request_ai(&mut self, req: AiRequest) -> bool {
+        let prompt = req.prompt.trim().to_string();
+        if prompt.is_empty() {
+            self.set_toast("没有可发送的内容");
+            return false;
+        }
+        if self.ai.streaming {
+            self.set_toast("AI 正在回复中…");
+            return false;
+        }
+        let meta = PendingAiMeta {
+            related: req.meta.related,
+            force_note: req.meta.force_note,
+            images: req.meta.images,
+        };
+        if !self.config.ai.confirm_before_send {
+            return self.send_ai_request(prompt, meta);
+        }
+        let vision = !meta.images.is_empty();
+        let role_kind = if vision {
+            crate::ai_config::AiRole::Vision
+        } else {
+            crate::ai_config::AiRole::Chat
+        };
+        let resolved = self.config.ai.role(role_kind);
+        let kind_label = req.kind.label().to_string();
+        let action = crate::ai_confirm::PendingAction {
+            kind: req.kind,
+            target_rel: req.target_rel,
+            target_title: req.target_title,
+            scope: req.scope,
+            char_count: req.char_count,
+            role: role_kind.as_str().to_string(),
+            model: resolved.model().to_string(),
+            base_url_host: crate::ai_confirm::sanitize_base_url(resolved.base_url()),
+            include_note: req.include_note || meta.force_note,
+            prompt,
+            selection_len: req.selection_len,
+            selection_preview: req.selection_preview,
+            related_query: req.related_query,
+        };
+        if let Err(e) = action.validate() {
+            self.set_toast(e);
+            return false;
+        }
+        self.ai_pending = Some(PendingAi { action, meta });
+        self.set_toast(format!("AI {kind_label} 待确认：点「发送」才会发出请求"));
+        true
+    }
+
+    /// The one place that sends an AI request. Resolves the role (chat or vision) from
+    /// `config.ai` inheritance so a disabled slot never reaches the network.
+    fn send_ai_request(&mut self, prompt: String, meta: PendingAiMeta) -> bool {
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() || self.ai.streaming {
-            return;
+            return false;
         }
+        let vision = !meta.images.is_empty();
+        let role_kind = if vision {
+            crate::ai_config::AiRole::Vision
+        } else {
+            crate::ai_config::AiRole::Chat
+        };
+        let resolved = self.config.ai.role(role_kind);
+        if !resolved.is_enabled() {
+            let why = resolved.disabled_reason().map(|r| r.message().to_string()).unwrap_or_default();
+            let msg = format!("{} 模型未配置（{why}），未发送请求", role_kind.label());
+            self.ui_log(&format!("AI 请求未发送: role={} reason={}", role_kind.as_str(), why));
+            self.ai.last_error = Some(msg.clone());
+            self.ai.messages.push(AiMessage::error(msg.clone()));
+            self.notify_event(crate::notify::NotifyEvent::AiError, msg);
+            self.flush_ai_chat();
+            return false;
+        }
+        // Vision: read the images only now, right before sending.
+        let images = if vision {
+            let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+                self.set_toast("没有打开的 vault，无法读取图片");
+                return false;
+            };
+            let rels: Vec<&str> = meta.images.iter().map(String::as_str).collect();
+            match crate::ai_vision::load_images(&root, &rels) {
+                Ok(images) => images,
+                Err(e) => {
+                    let msg = format!("无法读取图片：{e}");
+                    self.ui_log(&format!("vision 图片读取失败: {e}"));
+                    self.set_toast(msg);
+                    return false;
+                }
+            }
+        } else {
+            Vec::new()
+        };
         // Expansion state is index-based; drop entries that no longer point at a message.
         self.ai.reasoning_open.retain(|&i| i < self.ai.messages.len());
         self.ai.messages.push(AiMessage::user(prompt.clone()));
         self.ai.last_prompt = Some(prompt.clone());
         // 来源属于这一次提问：先清掉上一轮的，再由 `related` 重新填上（重试同样走这里）。
         self.ai.clear_sources();
-        if let Some(r) = &related {
+        if let Some(r) = &meta.related {
             self.ai.sources = r.notes.clone();
             self.ai.sources_truncated = r.truncated;
             self.ai.sources_query = Some(r.query.clone());
             self.ai.last_related = Some(r.clone());
         }
-        let note = if force_note || self.ai.include_note { Some(self.active_body()) } else { None };
+        let note = if meta.force_note || self.ai.include_note {
+            Some(self.active_body())
+        } else {
+            None
+        };
         if note.as_deref().is_some_and(crate::ai::note_truncated) {
             self.set_toast(format!(
                 "当前笔记超过 {} 字符，已截断后附加",
                 crate::ai::NOTE_CHAR_LIMIT
             ));
         }
-        let system = self.ai_system_prompt_with_related(note.as_deref(), related.as_ref());
+        let system = self.ai_system_prompt_with_related(note.as_deref(), meta.related.as_ref());
         let history: Vec<AiMessage> = self.ai.messages[..self.ai.messages.len() - 1].to_vec();
-        let body = crate::ai::build_request(
-            &self.config.ai.model,
+        let mut body = crate::ai::build_request(
+            resolved.model(),
             &system,
             &history,
             &prompt,
-            self.config.ai.max_tokens,
-            self.config.ai.temperature,
+            self.config.ai.effective_max_tokens(),
+            self.config.ai.effective_temperature(),
         );
-        let task = crate::ai::spawn_chat(self.config.ai.base_url.clone(), self.config.ai.api_key.clone(), body);
+        if !images.is_empty() {
+            // The last user turn carries the images as OpenAI-style content parts; the
+            // stored chat message keeps the plain text so history stays readable.
+            let parts = crate::ai_vision::content_parts(&prompt, &images);
+            if let Ok(value) = serde_json::to_value(&parts) {
+                if let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                    if let Some(last) = messages.last_mut() {
+                        last["content"] = value;
+                    }
+                }
+            }
+        }
+        let task = crate::ai::spawn_chat(
+            resolved.base_url().to_string(),
+            resolved.api_key().to_string(),
+            body,
+        );
         let empty_msg = {
             let task_guard = task.lock().unwrap();
             task_guard.error.is_some() && task_guard.done
@@ -5577,7 +6267,7 @@ impl AppState {
             self.ai.messages.push(AiMessage::error(err.clone()));
             self.notify_event(crate::notify::NotifyEvent::AiError, err);
             self.flush_ai_chat();
-            return;
+            return false;
         }
         self.ai.messages.push(AiMessage::assistant(""));
         self.ai.streaming = true;
@@ -5587,45 +6277,188 @@ impl AppState {
         self.ai.usage = None;
         self.ai.duration_ms = None;
         self.flush_ai_chat();
+        true
     }
 
-    /// AI panel 「检查当前笔记」: run the `check-note` rules on the active note and send
-    /// their kind + hints to the AI as a check/complete prompt. The note is always
-    /// attached so the AI can actually fill the gaps; a missing note only toasts and a
-    /// missing AI config goes through the normal error path in [`Self::send_ai`].
-    pub fn send_ai_check_note(&mut self) {
-        let Some(idx) = self.active_tab else {
-            self.set_toast("没有打开的笔记");
-            return;
-        };
-        let (rel, content) = {
-            let tab = &self.tabs[idx];
-            // While editing, the live buffer is a frame ahead of the tab draft.
-            let editing =
-                Some(tab.id) == self.editor_tab && tab.mode == EditorMode::Edit;
-            let content = if editing {
-                format!("{}{}", tab.frontmatter, self.editor.text)
-            } else {
-                tab.full_text()
-            };
-            (tab.note_path.clone(), content)
-        };
-        let checked = crate::check::check_text(&rel, &content);
-        let hints: Vec<String> = checked
-            .hints
-            .iter()
-            .map(|hint| format!("{} [{}]", hint.message, hint.rule))
-            .collect();
-        let prompt = crate::ai::check_note_prompt(&checked.kind, &hints);
-        self.send_ai_with_note(prompt);
+    // --- v0.4.0 apply-before-write diff confirmation --------------------------
+
+    /// The staged write-back, if any (UI renders `preview.diff_text()` / `summary_line()`).
+    pub fn pending_apply(&self) -> Option<&ApplyPreviewState> {
+        self.apply_preview.as_ref()
     }
 
-    pub fn stop_ai(&mut self) {
-        if let Some(task) = &self.ai.task {
-            crate::ai::stop_task(task);
+    /// Snapshot of the text a write-back would change: (tab id, rel, original text).
+    fn apply_target(&self) -> Option<(u64, String, String)> {
+        let idx = self.active_tab?;
+        let tab = self.tabs.get(idx)?;
+        let editing = Some(tab.id) == self.editor_tab && tab.mode == EditorMode::Edit;
+        let text = if editing { self.editor.text.clone() } else { tab.draft.clone() };
+        Some((tab.id, tab.note_path.clone(), text))
+    }
+
+    fn store_apply_preview(
+        &mut self,
+        preview: Result<crate::ai_confirm::ApplyPreview, String>,
+        tab_id: u64,
+        rel: &str,
+        message_index: Option<usize>,
+    ) -> bool {
+        match preview {
+            Ok(preview) => {
+                self.set_toast(format!("已生成 diff 预览：{}", preview.summary_line()));
+                self.apply_preview =
+                    Some(ApplyPreviewState { preview, tab_id, rel: rel.to_string(), message_index });
+                true
+            }
+            Err(e) => {
+                self.set_toast(e);
+                false
+            }
         }
     }
 
+    /// 「追加到笔记」: build the diff preview for appending AI reply `index`. Nothing is
+    /// written — the caller must call [`Self::confirm_apply_preview`].
+    pub fn preview_append_ai_message(&mut self, index: usize) -> bool {
+        let Some(message) = self.ai.messages.get(index).cloned() else {
+            self.set_toast("找不到这条 AI 回答");
+            return false;
+        };
+        if message.role != "assistant" || message.error {
+            self.set_toast("只能追加 AI 回答");
+            return false;
+        }
+        let Some((tab_id, rel, original)) = self.apply_target() else {
+            self.set_toast("没有打开的笔记，无法追加");
+            return false;
+        };
+        let preview = crate::ai_confirm::ApplyPreview::from_message(
+            &original,
+            rel.clone(),
+            crate::ai_confirm::ApplyKind::AppendToNote,
+            &message,
+        );
+        self.store_apply_preview(preview, tab_id, &rel, Some(index))
+    }
+
+    /// 「替换选区」/「追加到末尾」for 改写 / 翻译: build the diff preview that replaces the
+    /// half-open byte range `start..end` of the active note with AI reply `index`.
+    pub fn preview_replace_ai_message(&mut self, index: usize, start: usize, end: usize) -> bool {
+        let Some(message) = self.ai.messages.get(index).cloned() else {
+            self.set_toast("找不到这条 AI 回答");
+            return false;
+        };
+        if message.role != "assistant" || message.error {
+            self.set_toast("只能应用 AI 回答");
+            return false;
+        }
+        let Some((tab_id, rel, original)) = self.apply_target() else {
+            self.set_toast("没有打开的笔记，无法替换选区");
+            return false;
+        };
+        let (start, end) = if start <= end { (start, end) } else { (end, start) };
+        let preview = crate::ai_confirm::ApplyPreview::from_message(
+            &original,
+            rel.clone(),
+            crate::ai_confirm::ApplyKind::ReplaceSelection { start, end },
+            &message,
+        );
+        self.store_apply_preview(preview, tab_id, &rel, Some(index))
+    }
+
+    /// 「替换选区」: [`Self::preview_replace_ai_message`] using the active editor
+    /// selection as the range. Toasts when nothing is selected.
+    pub fn preview_replace_selection_ai_message(&mut self, index: usize) -> bool {
+        let Some((start, end)) = self.editor_selection_range() else {
+            self.set_toast("请先选中要替换的文本");
+            return false;
+        };
+        self.preview_replace_ai_message(index, start, end)
+    }
+
+    /// 「转为链接」/「插入链接」: replace `start..end` with `[[target]]` through the same
+    /// diff confirmation. The target note is never created here.
+    pub fn preview_insert_link(&mut self, target: &str, start: usize, end: usize) -> bool {
+        let Some((tab_id, rel, original)) = self.apply_target() else {
+            self.set_toast("没有打开的笔记，无法插入链接");
+            return false;
+        };
+        let (start, end) = if start <= end { (start, end) } else { (end, start) };
+        let preview = crate::ai_confirm::ApplyPreview::new(
+            &original,
+            rel.clone(),
+            crate::ai_confirm::ApplyKind::InsertLink { start, end, target: target.trim().to_string() },
+            "",
+        );
+        self.store_apply_preview(preview, tab_id, &rel, None)
+    }
+
+    /// 「应用并保存」: verify the note still matches the preview, then write it through the
+    /// normal tab save path (dirty flag, atomic write, link invalidation).
+    pub fn confirm_apply_preview(&mut self) -> bool {
+        let Some(state) = self.apply_preview.take() else {
+            self.set_toast("没有待应用的修改");
+            return false;
+        };
+        let Some(idx) = self.active_tab else {
+            self.set_toast("没有打开的笔记，已取消应用");
+            return false;
+        };
+        if self.tabs[idx].id != state.tab_id {
+            self.set_toast("笔记已切换，已取消应用（请重新生成预览）");
+            return false;
+        }
+        let editing = Some(state.tab_id) == self.editor_tab && self.tabs[idx].mode == EditorMode::Edit;
+        let original = if editing { self.editor.text.clone() } else { self.tabs[idx].draft.clone() };
+        let applied = match state.preview.apply_to(&original) {
+            Ok(applied) => applied,
+            Err(e) => {
+                self.set_toast(e);
+                return false;
+            }
+        };
+        if editing {
+            self.editor.text = applied.text.clone();
+        }
+        self.tabs[idx].draft = applied.text;
+        self.tabs[idx].dirty = true;
+        let title = self.tabs[idx].title.clone();
+        let rel = state.rel.clone();
+        let has_vault = self.vault.is_some();
+        self.invalidate_links();
+        if self.save_tab_if_dirty(idx) {
+            self.set_toast(format!(
+                "已应用到 {title}（{rel}）并保存（+{} / -{} 行）",
+                applied.added_lines, applied.removed_lines
+            ));
+            true
+        } else if !has_vault {
+            self.set_toast(format!("已应用到 {title}（无 vault，未保存）"));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 「取消」: drop the preview. Zero writes — the note file stays byte-identical.
+    pub fn cancel_apply_preview(&mut self) {
+        if self.apply_preview.take().is_some() {
+            self.set_toast("已取消应用，笔记未修改");
+        }
+    }
+
+    /// 「仅复制」: queue the proposed text for the clipboard without writing the note.
+    pub fn copy_apply_preview_text(&mut self) -> bool {
+        let Some(state) = self.apply_preview.as_ref() else {
+            return false;
+        };
+        self.clipboard_copy = Some(state.preview.proposed().to_string());
+        self.set_toast("已复制预览文本（未写入笔记）");
+        true
+    }
+}
+
+impl AppState {
     pub fn run_command(&mut self, cmd: &str) {
         match cmd {
             "new-note" => {
@@ -5828,6 +6661,716 @@ pub fn vault_path_key(path: &Path) -> String {
         std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
     };
     abs.components().collect::<PathBuf>().to_string_lossy().to_string()
+}
+
+/// v0.4.0: stable, path-free key for the embedding index directory. Derived from the
+/// canonical vault path so two vaults never share an index, while the digest keeps the
+/// absolute path out of logs, docs and the index directory name.
+pub fn vault_index_key(root: &Path) -> String {
+    let key = vault_path_key(root);
+    let digest = crate::sync::sha256_hex(key.as_bytes());
+    digest.chars().take(16).collect()
+}
+
+/// v0.4.0: `app_dir/ai-index/<vault-key>/` — where one vault's embedding index lives.
+/// Outside the vault (never synced, rebuildable at will).
+pub fn embed_index_dir(app_dir: &Path, vault_root: &Path) -> PathBuf {
+    app_dir.join(EMBED_INDEX_DIR).join(vault_index_key(vault_root))
+}
+
+/// Cheap content fingerprint of one file (mtime + size), used to detect external edits
+/// to `layouts.json` on focus without re-parsing it every time.
+fn file_signature(path: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let meta = fs::metadata(path).ok();
+    let mtime = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    mtime.hash(&mut hasher);
+    len.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// v0.4.0: one functional line for the embedding index state, never containing a key.
+pub fn describe_embed_status(status: &EmbedIndexStatus, processed: usize, total: usize, building: bool) -> String {
+    let base = status.label();
+    if building {
+        format!("{base} · 构建中 {processed}/{total}")
+    } else {
+        base
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v0.4.0 state layer: layouts, links, embedding index, virtual views
+// ---------------------------------------------------------------------------
+//
+// The Wave 2b UI lanes read these; several accessors therefore have no caller in
+// this wave yet, hence the `allow(dead_code)` on this block.
+#[allow(dead_code)]
+impl AppState {
+    /// Write a UI-facing log line unless this is a headless scene render (those must
+    /// leave no files behind in the app dir).
+    fn ui_log(&self, message: &str) {
+        if !crate::app::headless_scene_run() {
+            crate::log::log_line(&self.app_dir, message);
+        }
+    }
+
+    // --- AI 设置表单 ---------------------------------------------------------
+
+    /// v0.4.0: copy the AI edit fields (chat + embedding + vision + 发送前确认) into
+    /// `config.ai` and persist. The Settings form can call this instead of writing the
+    /// AI fields by hand; `view::settings::apply_settings` keeps covering the other
+    /// sections. Keys are stored as typed but never logged.
+    pub fn apply_ai_settings_from_edits(&mut self) {
+        let before = self.config.ai.embedding.clone();
+        let e = &self.edits;
+        let role = |base: &str, key: &str, model: &str| AiRoleSettings {
+            base_url: base.trim().to_string(),
+            api_key: key.trim().to_string(),
+            model: model.trim().to_string(),
+        };
+        self.config.ai = AiConfig {
+            base_url: e.ai_base_url.text.trim().to_string(),
+            api_key: e.ai_api_key.text.trim().to_string(),
+            model: e.ai_model.text.trim().to_string(),
+            max_tokens: e
+                .ai_max_tokens
+                .text
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|v| *v > 0)
+                .unwrap_or(crate::ai_config::DEFAULT_MAX_TOKENS),
+            temperature: crate::ai_config::clamp_temperature(
+                e.ai_temperature
+                    .text
+                    .trim()
+                    .parse::<f32>()
+                    .unwrap_or(crate::ai_config::DEFAULT_TEMPERATURE),
+            ),
+            confirm_before_send: e.ai_confirm_before_send,
+            embedding: role(
+                &e.ai_embedding_base_url.text,
+                &e.ai_embedding_api_key.text,
+                &e.ai_embedding_model.text,
+            ),
+            vision: role(&e.ai_vision_base_url.text, &e.ai_vision_api_key.text, &e.ai_vision_model.text),
+        };
+        self.persist_config();
+        // A changed embedding slot invalidates the loaded index state (status/model).
+        if before != self.config.ai.embedding {
+            self.embed_index.vault_key = None;
+            self.embed_index.index = None;
+            self.embed_index.cancel.store(true, Ordering::Relaxed);
+            self.embed_index.task = None;
+            self.embed_index.building = false;
+        }
+    }
+
+    // --- 三套布局 -------------------------------------------------------------
+
+    /// The layout that is currently in effect (resolves to a real preset).
+    pub fn effective_layout(&self) -> &crate::layout::LayoutPreset {
+        self.layout_config.effective_preset()
+    }
+
+    /// Name of the active layout (`workbench` / `reading` / `studio` / a custom one).
+    pub fn active_layout_name(&self) -> &str {
+        self.layout_config.active_name()
+    }
+
+    /// Every selectable layout name, built-ins first then custom ones.
+    pub fn layout_preset_names(&self) -> Vec<String> {
+        self.layout_config.preset_names().into_iter().map(str::to_string).collect()
+    }
+
+    /// Diagnostics of the last `layouts.json` load (empty for a clean file).
+    pub fn layout_diagnostics(&self) -> &[String] {
+        self.layout_config.notes()
+    }
+
+    /// Keep the sidebar/right-panel widths the view reads in sync with the active preset.
+    fn sync_layout_widths(&mut self) {
+        let preset = self.effective_layout();
+        let (left, right) = (preset.left.width as f32, preset.right.width as f32);
+        self.left_width = left;
+        self.right_width = right;
+    }
+
+    /// Switch the active layout: saves `layouts.json`, logs, toasts and re-syncs the
+    /// panel widths. An unknown name returns `false` and changes nothing.
+    pub fn set_layout(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if !self.layout_config.set_active(name) {
+            self.set_toast(format!("没有名为 {name} 的布局"));
+            return false;
+        }
+        self.sync_layout_widths();
+        let path = crate::layout::layout_path(&self.app_dir);
+        if let Err(e) = self.layout_config.save(&self.app_dir) {
+            self.set_toast(format!("保存布局失败：{e}"));
+            self.ui_log(&format!("布局切换为 {name}，但写入 layouts.json 失败：{e}"));
+        } else {
+            self.set_toast(format!("布局：{}", self.effective_layout().label));
+            self.ui_log(&format!("布局切换 -> {name}"));
+        }
+        self.layout_sig = Some(file_signature(&path));
+        true
+    }
+
+    /// Re-read `app_dir/layouts.json`. Returns `true` when the file changed (or the first
+    /// load) and the layout in effect may differ. Called on focus, so an external edit
+    /// applies without a restart.
+    pub fn reload_layout_config(&mut self) -> bool {
+        let path = crate::layout::layout_path(&self.app_dir);
+        let sig = file_signature(&path);
+        if self.layout_sig == Some(sig) {
+            return false;
+        }
+        self.layout_config = crate::layout::LayoutConfig::load(&self.app_dir);
+        self.layout_sig = Some(sig);
+        self.sync_layout_widths();
+        let notes: Vec<String> = self.layout_config.notes().to_vec();
+        for note in &notes {
+            self.ui_log(&format!("layouts.json: {note}"));
+        }
+        true
+    }
+
+    // --- 自动链接（出链 / 反链 / 未提及 / 相关） ------------------------------
+
+    /// Drop the cached link graph: the next [`Self::ensure_links`] rebuilds it.
+    pub fn invalidate_links(&mut self) {
+        self.link_graph = None;
+        self.link_graph_sig = None;
+    }
+
+    /// True when the cached link graph no longer matches the open vault.
+    pub fn links_stale(&self) -> bool {
+        if self.vault.is_none() {
+            return false;
+        }
+        self.link_graph.is_none() || self.link_graph_sig != self.vault_sig
+    }
+
+    /// Build the link graph for the open vault if it is missing or stale. Returns
+    /// `true` when a rebuild happened. Never touches the network or writes anything.
+    pub fn ensure_links(&mut self) -> bool {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            self.invalidate_links();
+            return false;
+        };
+        let sig = self.vault_sig.unwrap_or_else(|| scan_signature(&root));
+        if self.link_graph.is_some() && self.link_graph_sig == Some(sig) {
+            return false;
+        }
+        let started = std::time::Instant::now();
+        let bodies = self.cached_bodies();
+        let notes = self.vault.as_ref().map(|v| v.notes.clone()).unwrap_or_default();
+        self.link_graph = Some(crate::links::LinkGraph::build(&notes, &bodies));
+        self.link_graph_sig = Some(sig);
+        self.link_graph_ms = started.elapsed().as_millis();
+        let notes_len = self.link_graph.as_ref().map(|g| g.len()).unwrap_or(0);
+        self.ui_log(&format!(
+            "链接图重建: notes={} bodies={} ms={}",
+            notes_len,
+            bodies.len(),
+            self.link_graph_ms
+        ));
+        true
+    }
+
+    /// Force a rebuild now (the links panel's 「刷新」).
+    pub fn refresh_links(&mut self) -> bool {
+        self.invalidate_links();
+        self.ensure_links()
+    }
+
+    /// 出链 / 反链 / 未链接提及 of the active note (empty without a note or vault).
+    pub fn current_links(&mut self) -> crate::links::CurrentLinks {
+        self.ensure_links();
+        let Some(rel) = self.active_tab().map(|t| t.note_path.clone()) else {
+            return crate::links::CurrentLinks::default();
+        };
+        self.link_graph
+            .as_ref()
+            .map(|g| g.links_for_current(&rel))
+            .unwrap_or_default()
+    }
+
+    /// 相关笔记 of the active note: semantic hits from the local embedding index when
+    /// the note has a vector, merged with the keyword/link fallback. No network.
+    pub fn related_notes_current(&mut self, limit: usize) -> Vec<crate::links::RelatedNote> {
+        let Some(rel) = self.active_tab().map(|t| t.note_path.clone()) else {
+            return Vec::new();
+        };
+        self.ensure_links();
+        let semantic = self.semantic_related(&rel);
+        let Some(graph) = self.link_graph.as_ref() else { return Vec::new() };
+        graph.related_for_current(&rel, &semantic, limit)
+    }
+
+    /// Semantic candidates for `rel` from the cached embedding index. Uses the note's
+    /// own stored vector as the query, so this never sends a request; a note without
+    /// a vector yields nothing and the caller falls back to keyword related.
+    fn semantic_related(&mut self, rel: &str) -> Vec<crate::links::RelatedNote> {
+        if self.vault.is_none() {
+            return Vec::new();
+        }
+        self.ensure_embed_index();
+        let hits: Vec<(String, f32)> = match self.embed_index.index.as_ref() {
+            Some(index) => match index.entry(rel) {
+                Some(entry) if !entry.vector.is_empty() => index
+                    .search_top_k(&entry.vector, SEMANTIC_RELATED_K + 1)
+                    .into_iter()
+                    .filter(|hit| hit.rel != rel)
+                    .take(SEMANTIC_RELATED_K)
+                    .map(|hit| (hit.rel, hit.score))
+                    .collect(),
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        if hits.is_empty() {
+            return Vec::new();
+        }
+        let titles: std::collections::HashMap<String, String> = self
+            .vault
+            .as_ref()
+            .map(|v| v.notes.iter().map(|n| (n.rel.clone(), n.title.clone())).collect())
+            .unwrap_or_default();
+        hits.into_iter()
+            .map(|(rel, score)| {
+                let title = titles.get(&rel).cloned().unwrap_or_else(|| note_title(&rel));
+                crate::links::RelatedNote::semantic(rel, title, score)
+            })
+            .collect()
+    }
+
+    // --- Embedding 索引 -------------------------------------------------------
+
+    /// Load `<app_dir>/ai-index/<vault-key>/` into memory once per vault. Returns
+    /// `true` when an index was actually (re)loaded.
+    pub fn ensure_embed_index(&mut self) -> bool {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            self.embed_index.index = None;
+            self.embed_index.dir = None;
+            self.embed_index.vault_key = None;
+            self.embed_index.status = EmbedIndexStatus::Disabled("尚未打开笔记库".to_string());
+            return false;
+        };
+        let key = vault_index_key(&root);
+        if self.embed_index.index.is_some() && self.embed_index.vault_key.as_deref() == Some(key.as_str()) {
+            return false;
+        }
+        let index = crate::embed::EmbedIndex::open(embed_index_dir(&self.app_dir, &root));
+        let status = match index.status() {
+            crate::embed::IndexStatus::Loaded => EmbedIndexStatus::Ready,
+            crate::embed::IndexStatus::Missing => EmbedIndexStatus::Missing,
+            crate::embed::IndexStatus::Damaged(why) => EmbedIndexStatus::Damaged(why.clone()),
+        };
+        self.embed_index.model = index.model().to_string();
+        self.embed_index.status = status;
+        self.embed_index.vault_key = Some(key);
+        self.embed_index.dir = Some(index.dir().to_path_buf());
+        // A disabled role is reported as 「未启用」 unless vectors are already on disk:
+        // stored vectors still power 相关笔记 without any request.
+        if !self.embedding_role_enabled() && index.is_empty() {
+            self.embed_index.status = EmbedIndexStatus::Disabled(self.embedding_disabled_hint());
+            self.embed_index.model = self.config.ai.embedding.model.trim().to_string();
+        }
+        self.embed_index.index = Some(index);
+        true
+    }
+
+    /// Drop the embedding index state of the vault that just closed: cancel a running
+    /// build and forget the loaded index, so the next vault loads its own.
+    fn reset_embed_index_for_vault(&mut self) {
+        self.embed_index.cancel.store(true, Ordering::Relaxed);
+        self.embed_index.task = None;
+        self.embed_index.building = false;
+        self.embed_index.index = None;
+        self.embed_index.dir = None;
+        self.embed_index.vault_key = None;
+        self.embed_index.model.clear();
+        self.embed_index.total = 0;
+        self.embed_index.error = None;
+        self.embed_index.last_summary = None;
+        self.embed_index.processed = Arc::new(AtomicUsize::new(0));
+        self.embed_index.cancel = Arc::new(AtomicBool::new(false));
+        self.embed_index.status = EmbedIndexStatus::Disabled("尚未打开笔记库".to_string());
+    }
+
+    /// Whether the embedding role resolves to a usable model + address.
+    pub fn embedding_role_enabled(&self) -> bool {
+        self.config.ai.role(crate::ai_config::AiRole::Embedding).is_enabled()
+    }
+
+    /// Chinese reason the embedding slot is unusable (never contains a key).
+    fn embedding_disabled_hint(&self) -> String {
+        let role = self.config.ai.role(crate::ai_config::AiRole::Embedding);
+        match role.disabled_reason() {
+            Some(reason) => format!("embedding {}", reason.message()),
+            None => "未配置 embedding 模型".to_string(),
+        }
+    }
+
+    /// One-line Chinese status of the embedding index for the AI panel / Settings.
+    pub fn embedding_status_label(&self) -> String {
+        let processed = self.embed_index.processed.load(Ordering::Relaxed);
+        describe_embed_status(
+            &self.embed_index.status,
+            processed,
+            self.embed_index.total,
+            self.embed_index.building,
+        )
+    }
+
+    /// Number of embedded notes currently in the loaded index.
+    pub fn embedding_index_len(&self) -> usize {
+        self.embed_index.index.as_ref().map(|i| i.len()).unwrap_or(0)
+    }
+
+    /// Start the background embedding build for the open vault. Read-only on the vault:
+    /// only `app_dir/ai-index/<vault-key>/` is written. Returns `false` (with a Chinese
+    /// toast + log, and no request) when there is no vault, the role is disabled or a
+    /// build is already running.
+    pub fn start_embedding_index_build(&mut self) -> bool {
+        if self.embed_index.building {
+            self.set_toast("embedding 索引正在构建中…");
+            return false;
+        }
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            self.set_toast("没有打开的 vault，无法建立 embedding 索引");
+            return false;
+        };
+        let role = self.config.ai.role(crate::ai_config::AiRole::Embedding);
+        if !role.is_enabled() {
+            let why = self.embedding_disabled_hint();
+            let msg = format!("{why}：不会发送请求");
+            self.embed_index.status = EmbedIndexStatus::Disabled(why);
+            self.embed_index.error = Some(msg.clone());
+            self.ui_log(&format!("embedding 索引未构建：{msg}"));
+            self.set_toast(msg);
+            return false;
+        }
+        let dir = embed_index_dir(&self.app_dir, &root);
+        let model = role.model().to_string();
+        // Note text = title + body, read through the mtime-validated body cache.
+        let unreadable = self.ensure_body_cache();
+        let notes = self.vault.as_ref().map(|v| v.notes.clone()).unwrap_or_default();
+        let mut texts: Vec<crate::embed::NoteText> = Vec::with_capacity(notes.len());
+        for note in &notes {
+            if unreadable.contains(&note.rel) {
+                continue;
+            }
+            let Some(entry) = self.body_cache.get(note.rel.as_str()) else { continue };
+            let text = format!("{}: {}", note.title, entry.body);
+            let text = crate::ai::truncate_chars(&text, EMBED_TEXT_CHAR_LIMIT).to_string();
+            let sha = crate::sync::sha256_hex(text.as_bytes());
+            texts.push(crate::embed::NoteText::new(note.rel.clone(), sha, text));
+        }
+        let total = texts.len();
+        let processed = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.embed_index.processed = Arc::clone(&processed);
+        self.embed_index.cancel = Arc::clone(&cancel);
+        self.embed_index.total = total;
+        self.embed_index.building = true;
+        self.embed_index.error = None;
+        let slot: Arc<Mutex<Option<EmbedBuildOutcome>>> = Arc::new(Mutex::new(None));
+        self.embed_index.task = Some(Arc::clone(&slot));
+        let client = crate::embed::EmbeddingClient::new(role.base_url(), role.api_key(), role.model());
+        self.ui_log(&format!(
+            "embedding 索引构建开始: notes={} model={} dir={}",
+            total,
+            model,
+            vault_index_key(&root)
+        ));
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            // Re-open the directory so an existing index is updated incrementally.
+            let mut index = crate::embed::EmbedIndex::open(&dir);
+            index.ensure_model(&model);
+            let mut failures_in_a_row = 0usize;
+            let mut aborted = false;
+            let report = index.update(&texts, &mut |text| {
+                if aborted || cancel.load(Ordering::Relaxed) {
+                    aborted = true;
+                    return Err("已取消或连续失败，停止请求".to_string());
+                }
+                processed.fetch_add(1, Ordering::Relaxed);
+                match client.embed(text) {
+                    Ok(vector) => {
+                        failures_in_a_row = 0;
+                        Ok(vector)
+                    }
+                    Err(e) => {
+                        failures_in_a_row += 1;
+                        if failures_in_a_row >= EMBED_MAX_CONSECUTIVE_FAILURES {
+                            aborted = true;
+                        }
+                        Err(e)
+                    }
+                }
+            });
+            let save = index.save();
+            let outcome = EmbedBuildOutcome {
+                report: Some(report),
+                error: save.err().map(|e| format!("保存 embedding 索引失败：{e}")),
+                aborted,
+                elapsed_ms: started.elapsed().as_millis(),
+            };
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(outcome);
+            }
+        });
+        self.set_toast(format!("正在建立 embedding 索引（{total} 篇）…"));
+        true
+    }
+
+    /// v0.4.0 「重建索引」: drop every stored vector for the open vault so the next build
+    /// starts from zero. Only `app_dir/ai-index/<vault-key>/` is touched — the vault
+    /// itself is never written.
+    pub fn reset_embedding_index(&mut self) -> bool {
+        if self.embed_index.building {
+            self.set_toast("embedding 索引正在构建中…");
+            return false;
+        }
+        if self.vault.is_none() {
+            self.set_toast("没有打开的 vault");
+            return false;
+        }
+        self.ensure_embed_index();
+        let Some(index) = self.embed_index.index.as_mut() else { return false };
+        index.reset();
+        match index.save() {
+            Ok(()) => {
+                self.embed_index.status = EmbedIndexStatus::Missing;
+                self.embed_index.last_summary = None;
+                self.ui_log("embedding 索引已清空（等待重建）");
+                self.set_toast("已清空 embedding 索引，可重新构建");
+                true
+            }
+            Err(e) => {
+                let msg = format!("清空 embedding 索引失败：{e}");
+                self.embed_index.error = Some(msg.clone());
+                self.set_toast(msg);
+                false
+            }
+        }
+    }
+
+    /// Abort a running embedding build. The already-embedded notes are still saved.
+    pub fn cancel_embedding_index_build(&mut self) {
+        if !self.embed_index.building {
+            return;
+        }
+        self.embed_index.cancel.store(true, Ordering::Relaxed);
+        self.set_toast("正在取消 embedding 索引构建…");
+    }
+
+    /// Collect a finished background embedding build. Returns `true` when something
+    /// changed (so the caller repaints). Driven by `app::poll`.
+    pub fn poll_embedding_index(&mut self) -> bool {
+        let Some(task) = self.embed_index.task.clone() else { return false };
+        let taken = task.lock().ok().and_then(|mut g| g.take());
+        let Some(outcome) = taken else { return false };
+        self.embed_index.task = None;
+        self.embed_index.building = false;
+        let processed = self.embed_index.processed.load(Ordering::Relaxed);
+        self.embed_index.total = self.embed_index.total.max(processed);
+        let mut summary = match &outcome.report {
+            Some(report) => report.summary(),
+            None => "embedding 索引构建结束".to_string(),
+        };
+        if outcome.aborted {
+            summary.push_str("（已提前停止）");
+        }
+        self.ui_log(&format!(
+            "embedding 索引构建结束: {} ms={} processed={}",
+            summary, outcome.elapsed_ms, processed
+        ));
+        if let Some(report) = &outcome.report {
+            for failure in report.failures.iter().take(EMBED_MAX_CONSECUTIVE_FAILURES) {
+                self.ui_log(&format!("embedding 失败 {}: {}", failure.rel, failure.error));
+            }
+        }
+        self.embed_index.last_summary = Some(summary.clone());
+        self.embed_index.error = outcome.error.clone();
+        // Reload the on-disk index so 相关笔记 sees the fresh vectors.
+        self.embed_index.index = None;
+        self.embed_index.vault_key = None;
+        self.ensure_embed_index();
+        if let Some(err) = &outcome.error {
+            // The vectors could not be persisted: report it instead of claiming 「就绪」.
+            self.embed_index.status = EmbedIndexStatus::Damaged(err.clone());
+        }
+        self.invalidate_links();
+        self.set_toast(match &outcome.error {
+            Some(err) => format!("embedding 索引：{err}"),
+            None => summary,
+        });
+        true
+    }
+
+    // --- 虚拟视图（保存的搜索） ----------------------------------------------
+
+    /// (Re)load `<vault>/.runenote/views.json` for the open vault. Called on vault
+    /// install and vault switch, so two vaults never see each other's views.
+    pub fn load_views_for_vault(&mut self) {
+        self.active_view_id = None;
+        self.view_results.clear();
+        self.view_results_for = None;
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            self.views_store = None;
+            return;
+        };
+        let store = crate::views::ViewsStore::load(&root)
+            .unwrap_or_else(|_| crate::views::ViewsStore::new(&root));
+        self.views_store = Some(store);
+    }
+
+    /// The saved views of the open vault (empty without a vault).
+    pub fn saved_views(&self) -> &[crate::views::View] {
+        self.views_store.as_ref().map(|s| s.views()).unwrap_or(&[])
+    }
+
+    /// The view whose results are on screen, if any.
+    pub fn active_view(&self) -> Option<&crate::views::View> {
+        let id = self.active_view_id.as_deref()?;
+        self.views_store.as_ref()?.find_by_id(id)
+    }
+
+    /// Results of saved view `id` (`SAVED_VIEW_RESULT_LIMIT` rels, newest first). The
+    /// active view's results are cached; anything else is computed on demand.
+    pub fn view_results(&mut self, id: &str) -> Vec<String> {
+        if self.view_results_for.as_deref() == Some(id) {
+            return self.view_results.clone();
+        }
+        let Some(view) = self.views_store.as_ref().and_then(|s| s.find_by_id(id)).cloned() else {
+            return Vec::new();
+        };
+        let results = self.compute_view_results(&view);
+        if self.active_view_id.as_deref() == Some(id) {
+            self.view_results = results.clone();
+            self.view_results_for = Some(id.to_string());
+        }
+        results
+    }
+
+    /// Apply one saved view to the open vault's notes. Read-only.
+    fn compute_view_results(&mut self, view: &crate::views::View) -> Vec<String> {
+        if self.vault.is_none() {
+            return Vec::new();
+        }
+        let needs_body = !view.query.trim().is_empty() || view.tags.as_ref().is_some_and(|t| !t.is_empty());
+        let bodies: Vec<(String, String)> = if needs_body { self.cached_bodies() } else { Vec::new() };
+        let spec = crate::views::ViewSpec::User(view.clone());
+        let Some(v) = self.vault.as_ref() else { return Vec::new() };
+        crate::views::apply_view(&spec, &v.notes, &bodies, SAVED_VIEW_RESULT_LIMIT)
+    }
+
+    /// Open a saved view: it becomes the active one and its results are computed now.
+    pub fn open_saved_view(&mut self, id: &str) -> bool {
+        let Some(view) = self.views_store.as_ref().and_then(|s| s.find_by_id(id)).cloned() else {
+            self.set_toast("视图不存在");
+            return false;
+        };
+        self.active_view_id = Some(id.to_string());
+        self.view_results_for = None;
+        self.view_results.clear();
+        let results = self.view_results(id);
+        self.set_toast(format!("视图「{}」：{} 篇", view.name, results.len()));
+        true
+    }
+
+    /// Stop filtering by a saved view (results are dropped, the store is untouched).
+    pub fn clear_active_view(&mut self) {
+        self.active_view_id = None;
+        self.view_results.clear();
+        self.view_results_for = None;
+    }
+
+    /// Add a saved view and persist `views.json` (0600, atomic). Returns its new id.
+    pub fn add_saved_view(
+        &mut self,
+        name: &str,
+        query: &str,
+        folder: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> Result<String, String> {
+        let Some(store) = self.views_store.as_mut() else {
+            return Err("没有打开的 vault".into());
+        };
+        let view = crate::views::View {
+            id: String::new(),
+            name: name.to_string(),
+            query: query.to_string(),
+            folder,
+            tags,
+        };
+        store.add(view).map_err(|e| match e {
+            crate::views::AddError::EmptyName => "视图名称不能为空".to_string(),
+            crate::views::AddError::DuplicateName => "已有同名视图".to_string(),
+        })?;
+        let id = store.find_by_name(name.trim()).map(|v| v.id.clone()).unwrap_or_default();
+        store.save().map_err(|e| format!("保存视图失败：{e}"))?;
+        self.set_toast(format!("已保存视图「{}」", name.trim()));
+        Ok(id)
+    }
+
+    /// Replace a saved view and persist. The stored id stays stable.
+    pub fn update_saved_view(&mut self, id: &str, view: crate::views::View) -> Result<(), String> {
+        let Some(store) = self.views_store.as_mut() else {
+            return Err("没有打开的 vault".into());
+        };
+        store.update(id, view).map_err(|e| match e {
+            crate::views::UpdateError::NotFound => "视图不存在".to_string(),
+            crate::views::UpdateError::EmptyName => "视图名称不能为空".to_string(),
+            crate::views::UpdateError::DuplicateName => "已有同名视图".to_string(),
+        })?;
+        store.save().map_err(|e| format!("保存视图失败：{e}"))?;
+        self.view_results_for = None;
+        self.view_results.clear();
+        if self.active_view_id.as_deref() == Some(id) {
+            let results = self.view_results(id);
+            self.set_toast(format!("视图已更新：{} 篇", results.len()));
+        }
+        Ok(())
+    }
+
+    /// Delete a saved view and persist. The active view is cleared when it was this one.
+    pub fn remove_saved_view(&mut self, id: &str) -> bool {
+        let Some(store) = self.views_store.as_mut() else { return false };
+        let removed = store.remove(id);
+        if removed.is_none() {
+            return false;
+        }
+        if let Err(e) = store.save() {
+            self.set_toast(format!("保存视图失败：{e}"));
+            return false;
+        }
+        if self.active_view_id.as_deref() == Some(id) {
+            self.clear_active_view();
+        }
+        self.view_results_for = None;
+        self.set_toast("已删除视图");
+        true
+    }
+}
+
+/// File stem of a vault-relative note path (fallback title for a note the vault
+/// snapshot does not know about).
+fn note_title(rel: &str) -> String {
+    Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or(rel).to_string()
 }
 
 pub fn create_default_vault(root: &Path) -> std::io::Result<()> {
@@ -6401,6 +7944,7 @@ mod ui_robust_tests {
         fs::write(vault_dir.join("草稿.md"), "# 草稿\n").unwrap();
         s.refresh_vault();
         s.open_note("草稿.md");
+        s.set_mode(EditorMode::Edit);
         s.editor.text = "# 草稿\n未保存的内容\n".into();
         s.flush_editor_to_tab();
         assert!(s.active_tab().unwrap().dirty);
@@ -6434,6 +7978,7 @@ mod ui_robust_tests {
 
         // A dirty tab blocks the refresh so unsaved edits survive.
         s.open_note("外部.md");
+        s.set_mode(EditorMode::Edit);
         s.editor.text = "unsaved".into();
         s.flush_editor_to_tab();
         fs::write(vault_dir.join("外部2.md"), "# 外部2\n").unwrap();
@@ -6693,6 +8238,7 @@ mod ui_robust_tests {
         fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
         s.refresh_vault();
         s.open_note("a.md");
+        s.set_mode(EditorMode::Edit);
         s.editor.text = "# A changed\n".into();
         s.flush_editor_to_tab();
 
@@ -7671,18 +9217,35 @@ mod ui_robust_tests {
         s.refresh_vault();
         s.open_note("a.md");
         s.ai.messages = vec![AiMessage::user("问"), AiMessage::assistant("## 回答\n\n- 一")];
+        // v0.4.0: 「追加到笔记」 only builds a diff preview — the file stays byte-identical
+        // until 「应用并保存」.
         assert!(s.append_ai_message_to_note(1));
-        let tab = s.active_tab().unwrap();
-        assert!(tab.draft.starts_with("# A\n\n原文\n\n## AI 回答\n\n"), "{}", tab.draft);
-        assert!(tab.draft.ends_with("- 一\n"));
-        assert!(!tab.dirty, "append goes through the normal save path");
-        assert!(s.toast.as_deref().unwrap_or("").contains("已追加"));
-        let on_disk = fs::read_to_string(vault_dir.join("a.md")).unwrap();
-        assert_eq!(on_disk, tab.draft);
+        assert_eq!(
+            fs::read_to_string(vault_dir.join("a.md")).unwrap(),
+            "# A\n\n原文\n",
+            "the preview must not touch the note"
+        );
+        assert_eq!(s.tabs[0].draft, "# A\n\n原文\n");
+        let preview = s.pending_apply().expect("diff preview is staged").preview.clone();
+        assert!(preview.summary_line().contains("追加到末尾"), "{}", preview.summary_line());
+        assert_eq!(preview.removed_lines, 0, "nothing is removed: {}", preview.diff_text());
+        assert!(preview.added_lines >= 3, "diff shows the added block: {}", preview.diff_text());
+        assert!(preview.diff_text().contains("+## AI 回答"));
+
+        // 「应用并保存」 writes through the normal save path.
+        assert!(s.confirm_apply_preview());
+        assert!(s.apply_preview.is_none(), "the preview is consumed");
+        assert_eq!(s.tabs[0].draft, preview.proposed());
+        assert!(s.tabs[0].draft.starts_with("# A\n\n原文\n\n## AI 回答\n\n"), "{}", s.tabs[0].draft);
+        assert!(s.tabs[0].draft.ends_with("- 一\n"));
+        assert!(!s.tabs[0].dirty, "apply goes through the normal save path");
+        assert!(s.toast.as_deref().unwrap_or("").contains("已应用到"));
+        assert_eq!(fs::read_to_string(vault_dir.join("a.md")).unwrap(), s.tabs[0].draft);
 
         // A second append keeps the original text and the first answer.
         s.ai.messages.push(AiMessage::assistant("第二条"));
         assert!(s.append_ai_message_to_note(2));
+        assert!(s.confirm_apply_preview());
         let draft = &s.tabs[0].draft;
         assert!(draft.contains("原文"));
         assert!(draft.contains("- 一"));
@@ -7746,12 +9309,24 @@ mod ui_robust_tests {
         fs::write(vault_dir.join("r.md"), "---\nkind: report\n---\n# R\n").unwrap();
         s.refresh_vault();
         s.open_note("r.md");
+        // v0.4.0: with 发送前确认 on (the default) the action is only staged: no message,
+        // no request.
         s.send_ai_check_note();
+        assert!(s.ai.messages.is_empty(), "confirm before send: nothing may be sent yet");
+        let pending = s.pending_ai().expect("check-note is staged").action.clone();
+        assert_eq!(pending.kind, crate::ai_confirm::PendingKind::CheckNote);
+        assert!(pending.include_note, "检查笔记 always attaches the note");
+        assert!(pending.prompt.contains("kind: report"), "{}", pending.prompt);
+        assert!(pending.prompt.contains("一句话结论"), "{}", pending.prompt);
+        assert!(pending.prompt.contains("report.evidence"), "{}", pending.prompt);
+        assert!(pending.summary_text().contains("检查笔记"), "{}", pending.summary_text());
+
+        // 「发送」 really sends; a missing AI config keeps the existing error path.
+        s.confirm_pending_ai();
+        assert!(s.ai_pending.is_none());
         let sent = &s.ai.messages[0];
         assert_eq!(sent.role, "user");
         assert!(sent.content.contains("kind: report"), "{}", sent.content);
-        assert!(sent.content.contains("一句话结论"), "{}", sent.content);
-        assert!(sent.content.contains("report.evidence"), "{}", sent.content);
         assert!(
             s.ai.messages.iter().any(|m| m.error && m.content.contains("API Key")),
             "empty AI config keeps the existing error path: {:?}",
@@ -8814,6 +10389,8 @@ mod image_paste_tests {
         fs::write(&path, body).unwrap();
         s.refresh_vault();
         s.open_note(rel);
+        // v0.4.0: an existing note opens in preview; these tests drive the editor buffer.
+        s.set_mode(EditorMode::Edit);
         s
     }
 
@@ -9055,6 +10632,7 @@ mod vault_switcher_tests {
         s.preview_cache.borrow_mut().insert(stale_preview.clone(), "# A".into(), rune::el());
         // 一份未保存的改动 + 一个还开着的笔记菜单。
         s.open_note("a.md");
+        s.set_mode(EditorMode::Edit);
         s.editor.text = "# A changed\n".into();
         s.flush_editor_to_tab();
         assert!(s.tabs.iter().any(|t| t.dirty));
@@ -9100,6 +10678,7 @@ mod vault_switcher_tests {
         fs::write(old_root.join("a.md"), "# A\n").unwrap();
         s.refresh_vault();
         s.open_note("a.md");
+        s.set_mode(EditorMode::Edit);
         s.editor.text = "# A dirty\n".into();
         s.flush_editor_to_tab();
         assert!(s.tabs[0].dirty);
@@ -9144,6 +10723,627 @@ mod vault_switcher_tests {
         assert_eq!(s.config.recent_vaults.first(), Some(&current));
         s.close_vault_switcher();
         assert!(!s.vault_switcher_open);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// v0.4.0 state-layer tests: three AI slots, double confirmation, links, the embedding
+/// index, virtual views and layouts. HTTP-level proofs live in `acceptance_tests`.
+#[cfg(test)]
+mod v040_state_tests {
+    use super::*;
+    use crate::ai_config::{AiRole, DEFAULT_BASE_URL, DEFAULT_MAX_TOKENS, DEFAULT_TEMPERATURE};
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("runenote-v040-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn state_with_vault(name: &str) -> (PathBuf, AppState) {
+        let root = tmp(name);
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let s = AppState::setup(app_dir, Some(vault_dir));
+        (root, s)
+    }
+
+    // --- 1. AI 三槽位配置 ----------------------------------------------------
+
+    #[test]
+    fn legacy_ai_config_without_new_fields_keeps_old_behaviour() {
+        let dir = tmp("legacy-ai");
+        fs::write(
+            config_path(&dir),
+            r#"{"ai":{"base_url":"http://127.0.0.1:3435/v1","api_key":"local","model":"gemini-2.5-flash-lite","max_tokens":2048,"temperature":0.2}}"#,
+        )
+        .unwrap();
+        let cfg = load_config(&dir);
+        assert_eq!(cfg.ai.base_url, "http://127.0.0.1:3435/v1");
+        assert_eq!(cfg.ai.api_key, "local");
+        assert_eq!(cfg.ai.model, "gemini-2.5-flash-lite");
+        assert_eq!(cfg.ai.max_tokens, 2048);
+        assert!((cfg.ai.temperature - 0.2).abs() < 1e-6, "{}", cfg.ai.temperature);
+        // v0.4.0 defaults: 发送前确认默认开启，embedding / vision 空对象（禁用）。
+        assert!(cfg.ai.confirm_before_send, "旧配置缺 confirm_before_send → 默认 true");
+        assert!(cfg.ai.embedding.model.is_empty() && cfg.ai.embedding.base_url.is_empty());
+        assert!(cfg.ai.vision.model.is_empty() && cfg.ai.vision.api_key.is_empty());
+
+        let chat = cfg.ai.role(AiRole::Chat);
+        assert!(chat.is_enabled());
+        assert_eq!(chat.model(), "gemini-2.5-flash-lite");
+        assert_eq!(chat.base_url(), "http://127.0.0.1:3435/v1");
+        let embedding = cfg.ai.role(AiRole::Embedding);
+        assert!(!embedding.is_enabled(), "空 model → 角色禁用");
+        assert_eq!(embedding.model(), "");
+        assert_eq!(embedding.base_url(), "http://127.0.0.1:3435/v1", "空 base_url 继承顶层");
+        assert_eq!(embedding.api_key(), "local", "空 api_key 继承顶层");
+        // Old configs still write the new fields back without breaking.
+        save_config(&dir, &cfg).unwrap();
+        assert_eq!(load_config(&dir), cfg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_ai_field_types_fall_back_per_field() {
+        let dir = tmp("bad-ai");
+        fs::write(
+            config_path(&dir),
+            r#"{
+              "theme": "dark",
+              "ai": {
+                "base_url": 123,
+                "api_key": ["nope"],
+                "model": "chat-x",
+                "max_tokens": "lots",
+                "temperature": "warm",
+                "confirm_before_send": "yes",
+                "embedding": "nope",
+                "vision": { "base_url": 5, "api_key": false, "model": "vision-x" }
+              }
+            }"#,
+        )
+        .unwrap();
+        let cfg = load_config(&dir);
+        assert_eq!(cfg.theme, ThemePref::Dark, "other sections still load");
+        assert_eq!(cfg.ai.base_url, DEFAULT_BASE_URL, "坏地址回退默认");
+        assert!(cfg.ai.api_key.is_empty());
+        assert_eq!(cfg.ai.model, "chat-x", "好字段保留");
+        assert_eq!(cfg.ai.max_tokens, DEFAULT_MAX_TOKENS);
+        assert!((cfg.ai.temperature - DEFAULT_TEMPERATURE).abs() < 1e-6);
+        assert!(cfg.ai.confirm_before_send, "坏布尔回退到安全默认（开启）");
+        assert!(cfg.ai.embedding.model.is_empty(), "非对象的角色对象 → 未配置");
+        assert_eq!(cfg.ai.vision.model, "vision-x");
+        assert!(cfg.ai.vision.base_url.is_empty() && cfg.ai.vision.api_key.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_roles_resolve_one_address_three_addresses_and_mixed() {
+        let parse = |text: &str| -> AiConfig {
+            AiConfig::from_value(&serde_json::from_str(text).unwrap())
+        };
+
+        // 1. One address + one key: roles only set a model and inherit address/key.
+        let cfg = parse(crate::ai_config::ONE_ADDRESS_EXAMPLE);
+        let emb = cfg.role(AiRole::Embedding);
+        assert!(emb.is_enabled());
+        assert_eq!(emb.base_url(), "http://127.0.0.1:3435/v1");
+        assert_eq!(emb.api_key(), "local");
+        assert_eq!(emb.model(), "qwen3-embedding-8b");
+        assert_eq!(cfg.role(AiRole::Vision).model(), "gemini-2.5-flash-lite");
+        assert!(cfg.validate().is_ok());
+
+        // 2. Three addresses + three keys: every role uses its own.
+        let cfg = parse(crate::ai_config::THREE_ADDRESSES_EXAMPLE);
+        assert_eq!(cfg.role(AiRole::Chat).base_url(), "http://127.0.0.1:3435/v1");
+        assert_eq!(cfg.role(AiRole::Chat).api_key(), "local-chat");
+        assert_eq!(cfg.role(AiRole::Embedding).base_url(), "http://127.0.0.1:3436/v1");
+        assert_eq!(cfg.role(AiRole::Embedding).api_key(), "local-embedding");
+        assert_eq!(cfg.role(AiRole::Vision).base_url(), "http://127.0.0.1:3437/v1");
+        assert_eq!(cfg.role(AiRole::Vision).api_key(), "local-vision");
+        // Redacted summaries never carry a key.
+        let json = serde_json::to_string(&cfg.redacted_roles()).unwrap();
+        for secret in ["local-chat", "local-embedding", "local-vision"] {
+            assert!(!json.contains(secret), "{secret} leaked into {json}");
+            assert!(!format!("{}", cfg.role(AiRole::Embedding)).contains(secret));
+        }
+
+        // 3. Mixed: shared address with its own embedding key, vision its own address.
+        let cfg = parse(crate::ai_config::MIXED_EXAMPLE);
+        let emb = cfg.role(AiRole::Embedding);
+        assert_eq!(emb.base_url(), "https://gateway.example.com/v1");
+        assert_eq!(emb.api_key(), "YOUR_EMBEDDING_KEY");
+        let vis = cfg.role(AiRole::Vision);
+        assert_eq!(vis.base_url(), "https://vision.example.com/v1");
+        assert_eq!(vis.api_key(), "YOUR_GATEWAY_KEY", "空 api_key 继承顶层");
+        assert!(!format!("{}", cfg.validate()).contains("YOUR_GATEWAY_KEY"));
+    }
+
+    #[test]
+    fn ai_settings_edits_round_trip_roles_and_confirm_switch() {
+        let (root, mut s) = state_with_vault("ai-edits");
+        s.edits.ai_base_url = TextEdit::new("http://127.0.0.1:3435/v1");
+        s.edits.ai_api_key = TextEdit::new("chat-key");
+        s.edits.ai_model = TextEdit::new("chat-model");
+        s.edits.ai_max_tokens = TextEdit::new("2048");
+        s.edits.ai_temperature = TextEdit::new("0.25");
+        s.edits.ai_confirm_before_send = false;
+        s.edits.ai_embedding_model = TextEdit::new("embed-model");
+        s.edits.ai_embedding_api_key = TextEdit::new("embed-key");
+        s.edits.ai_vision_base_url = TextEdit::new("http://127.0.0.1:3437/v1");
+        s.edits.ai_vision_model = TextEdit::new("vision-model");
+        s.apply_ai_settings_from_edits();
+
+        let disk = load_config(&s.app_dir);
+        assert_eq!(disk.ai.model, "chat-model");
+        assert_eq!(disk.ai.api_key, "chat-key");
+        assert_eq!(disk.ai.max_tokens, 2048);
+        assert!(!disk.ai.confirm_before_send);
+        assert_eq!(disk.ai.embedding.model, "embed-model");
+        assert_eq!(disk.ai.embedding.api_key, "embed-key");
+        assert!(disk.ai.embedding.base_url.is_empty(), "空 → 继承");
+        assert_eq!(disk.ai.role(AiRole::Embedding).base_url(), "http://127.0.0.1:3435/v1");
+        assert_eq!(disk.ai.role(AiRole::Embedding).api_key(), "embed-key");
+        assert_eq!(disk.ai.vision.base_url, "http://127.0.0.1:3437/v1");
+        assert_eq!(disk.ai.role(AiRole::Vision).api_key(), "chat-key", "vision key 继承顶层");
+
+        // The edits round-trip back from config (no key is dropped on reload).
+        let edits = SettingsEdits::from_config(&disk);
+        assert_eq!(edits.ai_embedding_api_key.text, "embed-key");
+        assert_eq!(edits.ai_vision_model.text, "vision-model");
+        assert!(!edits.ai_confirm_before_send);
+        // Resetting the AI section restores every new field.
+        s.reset_settings_section(SettingsSection::Ai);
+        assert_eq!(s.edits.ai_embedding_model.text, "");
+        assert!(s.edits.ai_confirm_before_send, "重置后回到默认开启");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // --- 2. 发送前确认（无网络部分） ------------------------------------------
+
+    #[test]
+    fn staged_ai_actions_wait_for_confirmation_and_cancel_is_side_effect_free() {
+        let (root, mut s) = state_with_vault("stage-ai");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n\n原文\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.set_mode(EditorMode::Edit);
+        assert!(s.ai_confirm_before_send(), "默认开启发送前确认");
+
+        // 改写: only a draft is produced.
+        assert!(s.stage_ai_rewrite());
+        let pending = s.pending_ai().expect("改写已暂存").action.clone();
+        assert_eq!(pending.kind, crate::ai_confirm::PendingKind::Rewrite);
+        assert_eq!(pending.role, "chat");
+        assert_eq!(pending.model, s.config.ai.model);
+        assert_eq!(pending.target_rel, "a.md");
+        assert!(pending.prompt.contains("原文"), "{}", pending.prompt);
+        assert!(pending.summary_text().contains("改写"), "{}", pending.summary_text());
+        assert!(s.ai.messages.is_empty(), "确认前不得改消息");
+        assert!(!s.ai.streaming);
+
+        // 取消: nothing was sent, nothing changed.
+        s.cancel_pending_ai();
+        assert!(s.ai_pending.is_none());
+        assert!(s.ai.messages.is_empty());
+        assert!(!s.ai.streaming);
+
+        // A selection is what gets summarized, with its byte range and char count.
+        s.editor.set_selection(5, 11); // "原文" = 6 bytes, 2 chars
+        assert!(s.stage_ai_summarize());
+        let pending = s.pending_ai().unwrap().action.clone();
+        assert_eq!(pending.kind, crate::ai_confirm::PendingKind::Summarize);
+        assert_eq!(pending.scope, crate::ai_confirm::PendingScope::Selection { start: 5, end: 11 });
+        assert_eq!(pending.selection_len, Some(2));
+        assert_eq!(pending.char_count, 2);
+        s.cancel_pending_ai();
+
+        // With 发送前确认 off the action goes straight to the request path.
+        s.config.ai.confirm_before_send = false;
+        s.stage_ai_translate();
+        assert!(s.ai_pending.is_none(), "关闭确认后不产生草稿");
+        assert_eq!(s.ai.messages[0].role, "user");
+        assert!(s.ai.messages[0].content.contains("翻译"), "{}", s.ai.messages[0].content);
+        // The default config has no chat key: the existing local error path stays.
+        assert!(
+            s.ai.messages.iter().any(|m| m.error && m.content.contains("API Key")),
+            "{:?}",
+            s.ai.messages
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disabled_roles_never_send_and_explain_in_chinese() {
+        let (root, mut s) = state_with_vault("disabled-roles");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        // Vision slot unset: 「让 AI 看这张图」 refuses with a Chinese hint.
+        assert!(!s.ask_ai_view_image("assets/x.png"));
+        let msg = s.toast.clone().unwrap_or_default();
+        assert!(msg.contains("vision"), "{msg}");
+        assert!(msg.contains("禁用"), "{msg}");
+        assert!(s.ai_pending.is_none());
+        assert!(s.ai.messages.is_empty(), "no request, no message");
+
+        // Embedding slot unset: the index build refuses and sends nothing.
+        s.embed_index.error = None;
+        assert!(!s.start_embedding_index_build());
+        let err = s.embed_index.error.clone().unwrap_or_default();
+        assert!(err.contains("embedding"), "{err}");
+        assert!(err.contains("不会发送请求"), "{err}");
+        assert!(!s.embed_index.building);
+        assert_eq!(s.embedding_status_label(), "未启用：embedding model 未配置：该能力禁用，不会发送请求");
+
+        // A chat model cleared to "" disables chat instead of sending a blank model.
+        s.config.ai.model = String::new();
+        s.config.ai.confirm_before_send = false;
+        s.send_ai("hi".into());
+        assert!(s.ai.messages.iter().any(|m| m.error && m.content.contains("未配置")), "{:?}", s.ai.messages);
+        assert!(!s.ai.streaming);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // --- 3. 应用前 diff 确认 --------------------------------------------------
+
+    #[test]
+    fn apply_preview_cancel_keeps_the_file_byte_identical_and_confirm_matches_the_diff() {
+        let (root, mut s) = state_with_vault("apply-preview");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        let original = "# A\n\n原文一行\n";
+        fs::write(vault_dir.join("a.md"), original).unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.ai.messages = vec![AiMessage::user("问"), AiMessage::assistant("## 回答\n\n- 一")];
+
+        // Cancel: the preview is dropped and the file bytes never change.
+        assert!(s.append_ai_message_to_note(1));
+        assert!(s.pending_apply().is_some(), "diff 预览已生成");
+        assert_eq!(s.tabs[0].draft, original, "预览阶段草稿不变");
+        s.cancel_apply_preview();
+        assert!(s.apply_preview.is_none());
+        assert_eq!(fs::read(vault_dir.join("a.md")).unwrap(), original.as_bytes());
+        assert!(!s.tabs[0].dirty);
+
+        // Confirm: the file becomes exactly the text the preview proposed.
+        assert!(s.append_ai_message_to_note(1));
+        let proposed = s.pending_apply().unwrap().preview.proposed().to_string();
+        let diff = s.pending_apply().unwrap().preview.diff_text();
+        assert!(diff.contains("+## AI 回答"), "{diff}");
+        assert!(s.confirm_apply_preview());
+        assert_eq!(fs::read_to_string(vault_dir.join("a.md")).unwrap(), proposed);
+        assert_eq!(s.tabs[0].draft, proposed);
+        assert!(!s.tabs[0].dirty, "应用后已保存");
+
+        // Replace a selection through the same layer, and refuse a stale preview.
+        fs::write(vault_dir.join("b.md"), "第一行\n第二行\n").unwrap();
+        s.refresh_vault();
+        s.open_note("b.md");
+        s.set_mode(EditorMode::Edit);
+        s.ai.messages.push(AiMessage::assistant("替换后"));
+        let idx = s.ai.messages.len() - 1;
+        let start = s.editor.text.find("第二行").unwrap();
+        let end = s.editor.text.len();
+        assert!(s.preview_replace_ai_message(idx, start, end));
+        s.editor.text.push_str("外部改动\n");
+        assert!(!s.confirm_apply_preview(), "笔记在预览后变了 → 拒绝应用");
+        assert_eq!(fs::read_to_string(vault_dir.join("b.md")).unwrap(), "第一行\n第二行\n");
+        assert!(s.apply_preview.is_none(), "过期预览已被丢弃");
+
+        // Re-preview against the current text using the editor selection helper, then confirm.
+        let start = s.editor.text.find("第二行").unwrap();
+        let end = s.editor.text.len();
+        s.editor.set_selection(end, end);
+        assert!(!s.preview_replace_selection_ai_message(idx), "没有选区时只 toast");
+        s.editor.set_selection(start, end);
+        assert!(s.preview_replace_selection_ai_message(idx));
+        assert!(s.confirm_apply_preview());
+        assert_eq!(fs::read_to_string(vault_dir.join("b.md")).unwrap(), "第一行\n替换后");
+        // A staged pre-send draft does not survive a note switch.
+        s.config.ai.confirm_before_send = true;
+        assert!(s.stage_ai_summarize());
+        assert!(s.ai_pending.is_some());
+        s.open_note("a.md");
+        assert!(s.ai_pending.is_none(), "换笔记后草稿作废");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_preview_refuses_error_empty_and_missing_target() {
+        let (root, mut s) = state_with_vault("apply-reject");
+        s.ai.messages = vec![AiMessage::assistant("答")];
+        assert!(!s.append_ai_message_to_note(0), "没有打开的笔记");
+        assert!(s.apply_preview.is_none());
+
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.ai.messages = vec![AiMessage::error("boom"), AiMessage::assistant("   ")];
+        assert!(!s.append_ai_message_to_note(0), "错误气泡不能应用");
+        assert!(s.apply_preview.is_none());
+        assert!(!s.append_ai_message_to_note(1), "空回答不能应用");
+        assert!(s.apply_preview.is_none());
+        assert!(!s.append_ai_message_to_note(99), "越界索引");
+        assert!(s.apply_preview.is_none());
+        s.ai.messages = vec![AiMessage::assistant("答")];
+        assert!(!s.preview_replace_ai_message(0, 0, 9999), "越界选区");
+        assert!(s.apply_preview.is_none());
+        assert!(
+            s.preview_replace_ai_message(0, 4, 1),
+            "反向选区按大小归一化后仍可预览: {}",
+            s.toast.clone().unwrap_or_default()
+        );
+        s.apply_preview = None;
+        assert!(!s.confirm_apply_preview(), "没有预览时 confirm 无副作用");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // --- 4. 默认预览 / 新建编辑 ------------------------------------------------
+
+    #[test]
+    fn existing_notes_open_in_preview_and_new_notes_in_edit() {
+        let (root, mut s) = state_with_vault("default-preview");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("已有.md"), "# 已有\n\n正文\n").unwrap();
+        fs::write(vault_dir.join("空.md"), "").unwrap();
+        fs::write(vault_dir.join("另外.md"), "# 另外\n\n内容\n").unwrap();
+        s.refresh_vault();
+
+        s.open_note("已有.md");
+        assert_eq!(s.active_tab().unwrap().mode, EditorMode::Preview, "已有笔记默认预览");
+        s.open_note("空.md");
+        assert_eq!(s.active_tab().unwrap().mode, EditorMode::Edit, "空笔记进编辑模式");
+
+        let rel = s.new_note().expect("new note");
+        assert_eq!(s.active_tab().unwrap().note_path, rel);
+        assert_eq!(s.active_tab().unwrap().mode, EditorMode::Edit, "新建笔记进编辑模式");
+
+        s.open_daily();
+        assert_eq!(s.active_tab().unwrap().mode, EditorMode::Edit, "每日笔记进编辑模式");
+
+        // ⌘E still toggles both ways.
+        s.toggle_mode();
+        assert_eq!(s.active_tab().unwrap().mode, EditorMode::Preview);
+        s.toggle_mode();
+        assert_eq!(s.active_tab().unwrap().mode, EditorMode::Edit);
+
+        // The setting turns the default back into edit for existing notes.
+        s.config.open_existing_in_preview = false;
+        s.open_note("另外.md");
+        assert_eq!(s.active_tab().unwrap().mode, EditorMode::Edit);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // --- 5. 自动链接 / 6. embedding 状态 / 7. 视图 / 8. 布局 -------------------
+
+    #[test]
+    fn links_graph_is_cached_and_exposes_outgoing_backlinks_mentions_and_related() {
+        let (root, mut s) = state_with_vault("links");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("甲笔记.md"), "# 甲笔记\n\n见 [[乙笔记]]。\n").unwrap();
+        fs::write(vault_dir.join("乙笔记.md"), "# 乙笔记\n\n提到甲笔记但没有链接。\n").unwrap();
+        fs::write(vault_dir.join("丙笔记.md"), "# 丙笔记\n\n见 [[甲笔记]] 和 [[不是笔记]]。\n").unwrap();
+        s.refresh_vault();
+        assert!(s.links_stale(), "新建后需要重建链接图");
+        s.open_note("甲笔记.md");
+        let links = s.current_links();
+        assert_eq!(links.rel, "甲笔记.md");
+        assert_eq!(links.outgoing.len(), 1);
+        assert_eq!(links.outgoing[0].target, "乙笔记");
+        assert_eq!(links.backlinks.iter().map(|b| b.rel.as_str()).collect::<Vec<_>>(), vec!["丙笔记.md"]);
+        assert!(
+            links.unlinked_mentions.iter().any(|m| m.rel == "乙笔记.md"),
+            "未链接提及: {:?}",
+            links.unlinked_mentions
+        );
+        assert!(!s.links_stale(), "缓存热了");
+
+        // Cached: a second query does not rebuild.
+        assert!(!s.ensure_links());
+        // Related falls back to keywords (no embedding index) and never writes anything.
+        let related = s.related_notes_current(5);
+        assert!(related.iter().all(|r| r.rel != "甲笔记.md"), "{related:?}");
+        assert!(related.iter().any(|r| r.rel == "丙笔记.md"), "{related:?}");
+        // Saving a note drops the cache so the next query sees the new text.
+        fs::write(vault_dir.join("甲笔记.md"), "# 甲笔记\n\n现在链接 [[丙笔记]]。\n").unwrap();
+        s.set_mode(EditorMode::Edit);
+        s.editor.text = "# 甲笔记\n\n现在链接 [[丙笔记]]。\n".into();
+        s.flush_editor_to_tab();
+        assert!(s.save_active());
+        assert!(s.links_stale(), "保存后链接图失效");
+        let links = s.current_links();
+        assert_eq!(
+            links.outgoing.iter().map(|l| l.target.as_str()).collect::<Vec<_>>(),
+            vec!["丙笔记"]
+        );
+        // A missing wikilink target is reported, never created.
+        assert!(links.outgoing.iter().all(|l| l.is_missing() || l.resolved.is_some()));
+        assert!(!vault_dir.join("不是笔记.md").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn embedding_index_key_is_path_free_and_state_reports_missing_damaged_ready() {
+        let (root, mut s) = state_with_vault("embed-state");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n\n正文\n").unwrap();
+        s.refresh_vault();
+
+        // The directory key is a digest, not the vault path.
+        let key = vault_index_key(&vault_dir);
+        assert_eq!(key.len(), 16);
+        assert!(key.chars().all(|c| c.is_ascii_hexdigit()), "{key}");
+        assert!(!key.contains("vault"), "key must not leak the path: {key}");
+        let dir = embed_index_dir(&s.app_dir, &vault_dir);
+        assert!(dir.starts_with(s.app_dir.join(EMBED_INDEX_DIR)));
+
+        // No index on disk + no embedding model: disabled with a Chinese reason.
+        assert!(!s.embedding_role_enabled());
+        assert_eq!(s.embedding_index_len(), 0);
+        assert!(s.embedding_status_label().starts_with("未启用"));
+
+        // Enable the role: the status becomes 「未建立索引」 (still no request).
+        s.config.ai.embedding.model = "embed-x".into();
+        assert!(s.embedding_role_enabled());
+        s.ensure_embed_index();
+        assert_eq!(s.embed_index.status, EmbedIndexStatus::Missing);
+        assert_eq!(s.embedding_status_label(), "未建立索引");
+
+        // A ready index on disk is loaded.
+        let mut index = crate::embed::EmbedIndex::open(&dir);
+        index.ensure_model("embed-x");
+        index
+            .update(
+                &[crate::embed::NoteText::new("a.md", "sha-a", "A: 正文")],
+                &mut |_| Ok(vec![0.5, 0.5, 0.5]),
+            );
+        index.save().unwrap();
+        s.embed_index.vault_key = None;
+        s.embed_index.index = None;
+        s.ensure_embed_index();
+        assert_eq!(s.embed_index.status, EmbedIndexStatus::Ready);
+        assert_eq!(s.embedding_index_len(), 1);
+        assert_eq!(s.embedding_status_label(), "索引就绪");
+
+        // 「重建索引」 clears the stored vectors; the note itself is untouched.
+        assert!(s.reset_embedding_index());
+        assert_eq!(s.embedding_index_len(), 0);
+        assert_eq!(s.embed_index.status, EmbedIndexStatus::Missing);
+        assert_eq!(fs::read_to_string(vault_dir.join("a.md")).unwrap(), "# A\n\n正文\n");
+
+        // A damaged index degrades to an empty one with a Chinese hint, never a panic.
+        fs::write(dir.join(crate::embed::MANIFEST_FILE), "{ not json").unwrap();
+        s.embed_index.vault_key = None;
+        s.embed_index.index = None;
+        s.ensure_embed_index();
+        assert!(matches!(s.embed_index.status, EmbedIndexStatus::Damaged(_)), "{:?}", s.embed_index.status);
+        assert_eq!(s.embedding_index_len(), 0);
+        assert!(s.embedding_status_label().contains("索引损坏"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saved_views_load_persist_and_stay_isolated_per_vault() {
+        let (root, mut s) = state_with_vault("views");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::create_dir_all(vault_dir.join("项目")).unwrap();
+        fs::write(vault_dir.join("项目/a.md"), "# A\n\n紫水晶 项目\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "# B\n\nother\n").unwrap();
+        s.refresh_vault();
+        assert!(s.saved_views().is_empty(), "还没有 views.json");
+
+        let id = s.add_saved_view("紫水晶", "紫水晶", None, None).expect("added");
+        assert_eq!(s.saved_views().len(), 1);
+        let path = vault_dir.join(".runenote/views.json");
+        assert!(path.exists(), "views.json 写在 vault 的隐藏目录里");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "views.json 只给 owner");
+        }
+        assert!(
+            s.vault.as_ref().unwrap().notes.iter().all(|n| !n.rel.starts_with(".runenote/")),
+            "隐藏目录不参与扫描"
+        );
+
+        assert!(s.open_saved_view(&id));
+        assert_eq!(s.active_view_id.as_deref(), Some(id.as_str()));
+        assert_eq!(s.view_results(&id), vec!["项目/a.md".to_string()]);
+        assert!(s.active_view().is_some());
+
+        // Validation: duplicate / empty names are refused and leave the store alone.
+        assert!(s.add_saved_view("紫水晶", "x", None, None).is_err());
+        assert!(s.add_saved_view("   ", "x", None, None).is_err());
+        assert_eq!(s.saved_views().len(), 1);
+
+        // Update in place keeps the id and re-runs the query.
+        let mut view = s.saved_views()[0].clone();
+        view.query = "other".into();
+        s.update_saved_view(&id, view).expect("updated");
+        assert_eq!(s.view_results(&id), vec!["b.md".to_string()]);
+
+        // Switching vault: no views, no results, nothing leaks over.
+        let other = root.join("vault2");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("x.md"), "# X\n").unwrap();
+        s.switch_vault(&other).expect("switched");
+        assert!(s.saved_views().is_empty(), "视图属于各自的 vault");
+        assert!(s.active_view_id.is_none());
+        assert!(s.view_results.is_empty());
+
+        // Switching back reloads the first vault's views from disk.
+        s.switch_vault(&vault_dir).expect("switched back");
+        assert_eq!(s.saved_views().len(), 1);
+        let id = s.saved_views()[0].id.clone();
+        assert!(s.remove_saved_view(&id));
+        assert!(s.saved_views().is_empty());
+        assert!(crate::views::ViewsStore::load(&vault_dir).unwrap().views().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn layouts_load_switch_save_and_reject_unknown_names() {
+        let (root, mut s) = state_with_vault("layouts");
+        assert_eq!(s.active_layout_name(), "workbench", "默认布局");
+        assert_eq!(s.effective_layout().label, "默认 · 阅读工作台");
+        assert_eq!(s.left_width, 240.0, "宽度跟着布局预设");
+        assert_eq!(s.right_width, 320.0);
+
+        // Switch: written to app_dir/layouts.json and the panel widths follow.
+        assert!(s.set_layout("studio"));
+        assert_eq!(s.active_layout_name(), "studio");
+        assert_eq!(s.left_width, 220.0);
+        assert_eq!(s.right_width, 380.0);
+        let path = crate::layout::layout_path(&s.app_dir);
+        assert!(path.exists(), "layouts.json 已写入");
+        assert_eq!(crate::layout::LayoutConfig::load_path(&path).active_name(), "studio");
+        assert!(s.layout_preset_names().iter().any(|n| n == "reading"));
+
+        // Unknown name: false, nothing changes.
+        assert!(!s.set_layout("nope"));
+        assert_eq!(s.active_layout_name(), "studio");
+        assert_eq!(s.left_width, 220.0);
+
+        // An external edit is picked up by the focus reload (and only then).
+        fs::write(&path, r#"{"version":1,"active":"reading"}"#).unwrap();
+        assert!(s.reload_layout_config(), "文件变了 → 重新加载");
+        assert_eq!(s.active_layout_name(), "reading");
+        assert_eq!(s.left_width, 220.0);
+        assert_eq!(s.right_width, 360.0);
+        assert!(!s.reload_layout_config(), "文件没变 → 空操作");
+
+        // Bad JSON falls back to the built-ins with a diagnostic note.
+        fs::write(&path, "{ not json").unwrap();
+        assert!(s.reload_layout_config());
+        assert_eq!(s.active_layout_name(), "workbench");
+        assert!(!s.layout_diagnostics().is_empty(), "坏 JSON 留下诊断信息");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_widths_migrate_into_the_workbench_preset() {
+        let root = tmp("legacy-widths");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.left_width = 300.0;
+        cfg.right_width = 400.0;
+        save_config(&app_dir, &cfg).unwrap();
+        let s = AppState::setup(app_dir, Some(vault_dir));
+        assert_eq!(s.left_width, 300.0, "旧 left_width 迁移进 workbench");
+        assert_eq!(s.right_width, 400.0, "旧 right_width 迁移进 workbench");
+        assert_eq!(s.active_layout_name(), "workbench");
         let _ = fs::remove_dir_all(&root);
     }
 }

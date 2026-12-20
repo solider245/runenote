@@ -181,6 +181,9 @@ fn vault_compat_frontmatter_wikilinks_and_obsidian_untouched() {
 
     // Edit and save; frontmatter must stay byte-exact and .obsidian untouched.
     s.open_note("欢迎.md");
+    // v0.4.0: an existing note opens in preview; ⌘E (set_mode) goes to the editor.
+    assert_eq!(s.active_tab().unwrap().mode, EditorMode::Preview);
+    s.set_mode(EditorMode::Edit);
     s.editor.text.push_str("\n新增一行\n");
     s.flush_editor_to_tab();
     assert!(s.save_active());
@@ -212,6 +215,7 @@ fn edits_persist_on_save_and_tab_switch_and_autosave() {
     fs::create_dir_all(&app_dir).unwrap();
     let mut s = app_state(&app_dir, &vault, &Config::default());
     s.open_note("a.md");
+    s.set_mode(EditorMode::Edit);
     s.editor.text = "aaa changed\n".into();
     s.flush_editor_to_tab();
     // Tab switch saves the dirty tab.
@@ -225,6 +229,8 @@ fn edits_persist_on_save_and_tab_switch_and_autosave() {
     assert_eq!(fs::metadata(vault.join("b.md")).unwrap().modified().unwrap(), b_mtime);
 
     // Autosave: dirty only, after 2 seconds of idle (edit simulated in the live editor buffer).
+    s.open_note("b.md");
+    s.set_mode(EditorMode::Edit);
     s.editor.text = "bbb autosaved\n".into();
     let rt_state = s;
     let mut rt = Runtime::new(rt_state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
@@ -1107,7 +1113,9 @@ fn headless_palette_quick_switch_and_daily_note() {
     let mut rt = runtime_for(&app_dir, &vault, &cfg);
     assert!(rt.find("app").is_some());
     assert!(rt.find("sidebar").is_some());
-    assert!(rt.find("editor").is_some());
+    // v0.4.0: the startup note already has content, so it opens in preview (⌘E edits).
+    assert!(rt.find("preview").is_some(), "an existing note opens in preview");
+    assert_eq!(rt.state.active_tab().unwrap().mode, EditorMode::Preview);
     assert!(rt.find("right-panel").is_some());
 
     // Negative assertions in state.
@@ -1166,7 +1174,12 @@ fn headless_palette_quick_switch_and_daily_note() {
     rt.frame(0.0);
     assert_eq!(rt.state.active_tab().unwrap().note_path, "欢迎.md");
 
-    // Cmd+E toggles preview.
+    // Cmd+E toggles: preview -> editor -> preview.
+    assert_eq!(rt.state.active_tab().unwrap().mode, EditorMode::Preview);
+    rt.key(cmd_key('e'));
+    rt.frame(0.0);
+    assert_eq!(rt.state.active_tab().unwrap().mode, EditorMode::Edit);
+    assert!(rt.find("editor").is_some(), "⌘E reaches the editor");
     rt.key(cmd_key('e'));
     rt.frame(0.0);
     assert_eq!(rt.state.active_tab().unwrap().mode, EditorMode::Preview);
@@ -1418,6 +1431,7 @@ fn git_auto_commit_on_fixture_vault_git() {
     assert!(rt.state.git.auto_commit);
     rt.update(|s, _| {
         s.open_note("欢迎.md");
+        s.set_mode(EditorMode::Edit);
         s.editor.text.push_str("\n自动提交测试行\n");
         s.flush_editor_to_tab();
         s.save_active();
@@ -1445,6 +1459,7 @@ fn git_auto_commit_on_fixture_vault_git() {
     assert!(!s.git.is_repo);
     assert!(!s.git.auto_commit);
     s.open_note("n.md");
+    s.set_mode(EditorMode::Edit);
     s.editor.text = "n changed\n".into();
     s.flush_editor_to_tab();
     assert!(s.save_active());
@@ -1680,6 +1695,7 @@ fn word_and_char_counts_refresh_on_save_not_on_edit() {
     assert_eq!(s.active_counts(), (3, 13));
 
     // Typing only updates the draft: the cached counts stay until the save.
+    s.set_mode(EditorMode::Edit);
     s.editor.text = "one two three four five".to_string();
     s.flush_editor_to_tab();
     assert!(s.active_tab().unwrap().dirty);
@@ -1997,6 +2013,7 @@ fn git_l4_init_template_debounce_history_and_missing_identity() {
     // #66 + #69: the template and the 0.5s debounce are both honoured.
     rt.update(|s, _| {
         s.open_note("a.md");
+        s.set_mode(EditorMode::Edit);
         s.editor.text = "A edited\n".into();
         s.flush_editor_to_tab();
         s.save_active();
@@ -2259,5 +2276,321 @@ fn ai_chats_are_vault_scoped_isolated_and_hidden_from_scan() {
 
     s.switch_vault(&v1).unwrap();
     assert_eq!(s.ai.messages, vec![AiMessage::user("vault1 问")]);
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
+// v0.4.0: pre-send confirmation, apply diff, embedding index build
+// ---------------------------------------------------------------------------
+
+/// Minimal in-process `POST /v1/embeddings` server. Written in Rust so the integration
+/// lane needs no new fixture script under `tests/`; it counts requests, which is what
+/// proves that a disabled embedding role sends nothing.
+struct EmbedMock {
+    port: u16,
+    requests: std::sync::Arc<AtomicUsize>,
+    /// `Authorization` headers seen, so a test can prove which key was used.
+    auth: std::sync::Arc<Mutex<Vec<String>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EmbedMock {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let auth = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r2 = std::sync::Arc::clone(&requests);
+        let a2 = std::sync::Arc::clone(&auth);
+        let s2 = std::sync::Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !s2.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let r = std::sync::Arc::clone(&r2);
+                        let a = std::sync::Arc::clone(&a2);
+                        std::thread::spawn(move || serve_embedding(stream, r, a));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { port, requests, auth, stop, handle: Some(handle) }
+    }
+
+    fn base(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn count(&self) -> usize {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    fn authorizations(&self) -> Vec<String> {
+        self.auth.lock().unwrap().clone()
+    }
+}
+
+impl Drop for EmbedMock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn serve_embedding(
+    mut stream: TcpStream,
+    requests: std::sync::Arc<AtomicUsize>,
+    auth: std::sync::Arc<Mutex<Vec<String>>>,
+) {
+    use std::io::{Read, Write};
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return,
+        }
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            return;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    if let Some(h) = head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
+    }) {
+        auth.lock().unwrap().push(h);
+    }
+    let len: usize = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.eq_ignore_ascii_case("content-length") { v.trim().parse().ok() } else { None }
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + len {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    let body = String::from_utf8_lossy(&buf[header_end..buf.len().min(header_end + len)]).to_string();
+    requests.fetch_add(1, Ordering::SeqCst);
+    // A deterministic, non-zero 4-dim vector per input so two notes differ.
+    let seed = body.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b)));
+    let vector: Vec<f32> = (0..4).map(|i| ((seed >> (i * 4)) & 0xF) as f32 / 15.0 + 0.1).collect();
+    let payload = serde_json::json!({ "data": [{ "embedding": vector }] }).to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let _ = stream.write_all(response.as_bytes());
+}
+
+fn mock_requests(base: &str) -> Vec<serde_json::Value> {
+    let raw = http_get(&format!("{base}/__mock/requests"));
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    v["requests"].as_array().cloned().unwrap_or_default()
+}
+
+// v0.4.0 发送前确认：取消零请求、零消息；「发送」才真的走 chat role 的 base/model/key；
+// 手动输入（send_ai）仍然直接发送。
+#[test]
+fn ai_confirm_cancel_sends_no_http_and_confirm_uses_the_chat_role() {
+    let mock = MockServer::start("tests/mock_sse.py");
+    let root = tmp_dir("ai-confirm");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("note.md"), "# Note\n\n原文一句\n").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.ai.base_url = format!("{}/v1", mock.base());
+    cfg.ai.api_key = "sk-chat-role-key".into();
+    cfg.ai.model = "mock-model".into();
+    let mut rt = runtime_for(&app_dir, &vault, &cfg);
+    http_post(&format!("{}/__mock/reset", mock.base()), "{}");
+
+    // 发送前确认默认开启：改写只生成草稿。
+    rt.update(|s, _| {
+        s.open_note("note.md");
+        s.set_mode(EditorMode::Edit);
+        assert!(s.ai_confirm_before_send());
+        assert!(s.stage_ai_rewrite());
+        assert!(s.pending_ai_summary().unwrap_or_default().contains("改写"));
+    });
+    rt.frame(0.0);
+
+    // 取消：零请求、零消息、零流式状态。
+    rt.update(|s, _| s.cancel_pending_ai());
+    rt.frame(0.05);
+    assert!(rt.state.ai_pending.is_none());
+    assert!(rt.state.ai.messages.is_empty(), "取消不改消息");
+    assert!(!rt.state.ai.streaming);
+    assert_eq!(mock_requests(&mock.base()).len(), 0, "取消不得发任何 HTTP 请求");
+
+    // 「发送」：真正发出，带上 chat role 解析出的 base/model/key。
+    rt.update(|s, _| {
+        assert!(s.stage_ai_rewrite());
+        assert!(s.confirm_pending_ai());
+        assert!(s.ai_pending.is_none(), "确认后草稿被消费");
+    });
+    let mut done = false;
+    for _ in 0..250 {
+        rt.frame(0.02);
+        if !rt.state.ai.streaming
+            && rt.state
+                .ai
+                .messages
+                .last()
+                .is_some_and(|m| m.role == "assistant" && !m.content.is_empty() && !m.error)
+        {
+            done = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(done, "assistant reply not completed; messages={:?}", rt.state.ai.messages);
+    let reqs = mock_requests(&mock.base());
+    assert_eq!(reqs.len(), 1, "确认后只发一次请求");
+    assert_eq!(reqs[0]["authorization"], "Bearer sk-chat-role-key");
+    assert_eq!(reqs[0]["body"]["model"], "mock-model");
+    assert_eq!(
+        reqs[0]["body"]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("原文一句"),
+        true,
+        "改写 prompt 带上选区/正文: {}",
+        reqs[0]["body"]["messages"]
+    );
+
+    // 手动输入的问题保持直接发送（不弹确认）。
+    http_post(&format!("{}/__mock/reset", mock.base()), "{}");
+    rt.update(|s, _| s.send_ai("直接提问".into()));
+    assert!(rt.state.ai_pending.is_none(), "手动输入不进入 pending");
+    let mut done = false;
+    for _ in 0..250 {
+        rt.frame(0.02);
+        if !rt.state.ai.streaming
+            && rt.state.ai.messages.last().is_some_and(|m| m.role == "assistant" && !m.content.is_empty())
+        {
+            done = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(done, "manual send still streams: {:?}", rt.state.ai.messages);
+    assert_eq!(mock_requests(&mock.base()).len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+// v0.4.0 embedding 索引：禁用角色零请求；启用后在后台构建（增量、只写 app_dir），
+// poll 收集结果并更新状态，日志不含 key。
+#[test]
+fn embedding_index_builds_from_the_embedding_role_and_is_incremental() {
+    let mock = EmbedMock::start();
+    let root = tmp_dir("embed-build");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("a.md"), "# A\n\n紫水晶\n").unwrap();
+    fs::write(vault.join("b.md"), "# B\n\n其他内容\n").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.ai.base_url = "http://127.0.0.1:9/v1".into(); // chat gateway is never contacted
+    cfg.ai.api_key = "sk-chat-role-key".into();
+    cfg.ai.model = "chat-model".into();
+    cfg.ai.embedding = crate::state::AiRoleSettings {
+        // Its own address and key: the chat gateway above is never contacted.
+        base_url: format!("{}/v1", mock.base()),
+        api_key: "sk-embed-role-key".into(),
+        model: "embed-model".into(),
+    };
+    let mut rt = runtime_for(&app_dir, &vault, &cfg);
+
+    // Role disabled: a Chinese hint, no request at all.
+    rt.update(|s, _| {
+        s.config.ai.embedding.model.clear();
+        assert!(!s.start_embedding_index_build());
+    });
+    assert_eq!(mock.count(), 0, "未配置 embedding 模型时不得发请求");
+    assert!(rt.state.embedding_status_label().starts_with("未启用"), "{}", rt.state.embedding_status_label());
+    assert!(rt.state.embed_index.error.as_deref().unwrap_or("").contains("不会发送请求"));
+
+    // Role enabled: the build runs off the UI thread; a second start is refused.
+    rt.update(|s, _| {
+        s.config.ai.embedding.model = "embed-model".into();
+        assert!(s.start_embedding_index_build());
+        assert!(s.embed_index.building);
+        assert!(!s.start_embedding_index_build(), "构建中不得重入");
+    });
+    let mut done = false;
+    for _ in 0..300 {
+        rt.frame(0.05);
+        if !rt.state.embed_index.building {
+            done = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(done, "embedding build did not finish");
+    assert_eq!(mock.count(), 2, "one request per note");
+    assert_eq!(
+        mock.authorizations(),
+        vec!["Bearer sk-embed-role-key".to_string(), "Bearer sk-embed-role-key".to_string()],
+        "the embedding role's own key is used"
+    );
+    assert_eq!(rt.state.embedding_status_label(), "索引就绪");
+    assert_eq!(rt.state.embedding_index_len(), 2);
+    assert_eq!(rt.state.embed_index.model, "embed-model");
+
+    // Files land under app_dir/ai-index/<vault-key>/ — never inside the vault.
+    let dir = crate::state::embed_index_dir(&rt.state.app_dir, &vault);
+    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    assert!(manifest.contains("embed-model"), "{manifest}");
+    assert!(!manifest.contains("sk-embed-role-key"), "key must not reach the index");
+    assert!(dir.join("vectors.bin").exists());
+    assert!(!vault.join(".runenote").exists(), "the vault must stay untouched");
+
+    // The log records progress without the key.
+    let log = fs::read_to_string(crate::log::log_path(&rt.state.app_dir)).unwrap_or_default();
+    assert!(log.contains("embedding 索引构建结束"), "{log}");
+    assert!(!log.contains("sk-embed-role-key"), "key leaked into the log: {log}");
+
+    // A second build is incremental: unchanged notes send no request.
+    rt.update(|s, _| assert!(s.start_embedding_index_build()));
+    let mut done = false;
+    for _ in 0..200 {
+        rt.frame(0.05);
+        if !rt.state.embed_index.building {
+            done = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(done, "second build did not finish");
+    assert_eq!(mock.count(), 2, "unchanged notes are skipped");
+    assert_eq!(rt.state.embedding_index_len(), 2);
     let _ = fs::remove_dir_all(&root);
 }

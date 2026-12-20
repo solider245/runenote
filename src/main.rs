@@ -44,9 +44,9 @@ mod winproc;
 fn help_text() -> String {
     format!(
         "RuneNote {ver} — local-first Markdown notes with AI, MCP and skills\n\n\
-USAGE:\n  runenote [--vault <path>]\n  runenote sync [--vault <path>] [--json]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n  runenote capture [--vault <dir>] [--file <rel>] [--json] [--clipboard] [text...]\n  runenote check-note [--vault <dir>] [--json] [--all | <rel>...]\n  runenote conflicts [--vault <dir>] [--json]\n\n\
+USAGE:\n  runenote [--vault <path>]\n  runenote sync [--vault <path>] [--json]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n  runenote capture [--vault <dir>] [--file <rel>] [--json] [--clipboard] [text...]\n  runenote check-note [--vault <dir>] [--json] [--all | <rel>...]\n  runenote conflicts [--vault <dir>] [--json]\n  runenote ai-config [--json] [--check]\n  runenote layout [--list] [--use <name>] [--json]\n\n\
 OPTIONS:\n  --vault <path>   open a vault directory (created only if it is the default vault)\n  -V, --version    print version and exit\n  -h, --help       print this help and exit\n\n\
-SUBCOMMANDS:\n  sync             run one sync now (Hub/S3, no window); see `runenote sync --help`\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  capture          quick-capture text (or --clipboard) into a vault note (no window); see `runenote capture --help`\n  check-note       按 kind 检查笔记的 AI-first 协议提示（只提示不阻止，no window）\n  conflicts        只读列出本地同步冲突副本（不删除，no window）；see `runenote conflicts --help`\n  init             prepare the vault + app dir (idempotent, no secrets); see `runenote init --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / add / remove / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
+SUBCOMMANDS:\n  sync             run one sync now (Hub/S3, no window); see `runenote sync --help`\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  capture          quick-capture text (or --clipboard) into a vault note (no window); see `runenote capture --help`\n  check-note       按 kind 检查笔记的 AI-first 协议提示（只提示不阻止，no window）\n  conflicts        只读列出本地同步冲突副本（不删除，no window）；see `runenote conflicts --help`\n  ai-config        查看 / 校验 AI 三槽位（chat / embedding / vision）配置，永不输出 key\n  layout           列出 / 切换布局（app_dir/layouts.json），不打开窗口\n  init             prepare the vault + app dir (idempotent, no secrets); see `runenote init --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / add / remove / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
 ENVIRONMENT:\n  RUNENOTE_APP_DIR  app data directory (config.json / mcp.json / skills / bin)\n  RUNENOTE_VAULT    default vault path when --vault is not given\n  RUNENOTE_HUB_TOKEN / RUNENOTE_HUB_DATA  defaults for `runenote serve` and Hub sync\n\n\
 DEV:\n  --scene <name> --snap <png>   render a headless scene (debug builds)\n",
         ver = state::APP_VERSION
@@ -100,6 +100,158 @@ fn check_cli_requested(args: &[String]) -> bool {
 /// True when the first argument is `conflicts` (after [`normalize_global_vault`]).
 fn conflicts_cli_requested(args: &[String]) -> bool {
     args.first().map(String::as_str) == Some("conflicts")
+}
+
+/// True when the first argument is `ai-config` (after [`normalize_global_vault`]).
+fn ai_config_cli_requested(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("ai-config")
+}
+
+/// True when the first argument is `layout` (after [`normalize_global_vault`]).
+fn layout_cli_requested(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("layout")
+}
+
+/// `runenote ai-config [--json|--check]`: the three AI roles (chat / embedding / vision)
+/// with their effective base_url / model / source and whether a key is configured.
+/// **Never prints a key.** `--check` exits non-zero when the config has an error.
+fn ai_config_cli(args: &[String], app_dir: &std::path::Path) -> i32 {
+    let check = args.iter().any(|a| a == "--check");
+    let ok = state::load_config(app_dir).ai.validate().is_ok();
+    if args.iter().any(|a| a == "--json") {
+        match ai_config_json(app_dir) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("{e}");
+                return 2;
+            }
+        }
+    } else {
+        print!("{}", ai_config_text(app_dir));
+    }
+    if check && !ok { 1 } else { 0 }
+}
+
+/// Machine-readable AI role summary for `ai-config --json`. Keys appear only as
+/// `{"configured": bool, "len": n}`.
+fn ai_config_json(app_dir: &std::path::Path) -> Result<String, String> {
+    let cfg = state::load_config(app_dir);
+    let report = cfg.ai.validate();
+    let payload = serde_json::json!({
+        "config": state::config_path(app_dir).display().to_string(),
+        "confirm_before_send": cfg.ai.confirm_before_send,
+        "roles": cfg.ai.redacted_roles().to_vec(),
+        "ok": report.is_ok(),
+        "issues": report.issues(),
+    });
+    serde_json::to_string_pretty(&payload).map_err(|e| format!("无法序列化 AI 配置摘要：{e}"))
+}
+
+/// Human-readable AI role summary for `ai-config`. Redacted: no key content.
+fn ai_config_text(app_dir: &std::path::Path) -> String {
+    let cfg = state::load_config(app_dir);
+    let report = cfg.ai.validate();
+    let mut out = format!("AI 配置：{}\n", state::config_path(app_dir).display());
+    for role in cfg.ai.redacted_roles() {
+        let key = if role.api_key.configured {
+            format!("已配置（{} 字符）", role.api_key.len)
+        } else {
+            "未配置".to_string()
+        };
+        out.push_str(&format!(
+            "  {:<9} 模型={} 地址={} 来源=地址:{} / key:{} / 模型:{} key={} {}\n",
+            role.role.as_str(),
+            if role.model.is_empty() { "（未设置，禁用）" } else { role.model.as_str() },
+            if role.base_url.is_empty() { "（未设置）" } else { role.base_url.as_str() },
+            role.base_url_source.as_str(),
+            role.api_key_source.as_str(),
+            role.model_source.as_str(),
+            key,
+            match role.disabled_reason {
+                Some(reason) => format!("[{}]", reason.message()),
+                None => String::new(),
+            }
+        ));
+    }
+    out.push_str(&format!(
+        "发送前确认：{}（应用前 diff 确认始终开启）\n",
+        if cfg.ai.confirm_before_send { "开" } else { "关" }
+    ));
+    if !report.is_empty() {
+        out.push_str(&format!("{report}\n"));
+    }
+    out
+}
+
+/// `runenote layout [--list|--use NAME|--json]`: list the layouts in `app_dir/layouts.json`
+/// (creating nothing), switch the active one, or dump the effective layout as JSON.
+fn layout_cli(args: &[String], app_dir: &std::path::Path) -> i32 {
+    let mut config = layout::LayoutConfig::load(app_dir);
+    if let Some(pos) = args.iter().position(|a| a == "--use") {
+        let Some(name) = args.get(pos + 1).map(String::as_str).map(str::trim) else {
+            eprintln!("--use 需要一个布局名：{}", layout_names(&config));
+            return 2;
+        };
+        if !config.set_active(name) {
+            eprintln!("没有名为 {name} 的布局：{}", layout_names(&config));
+            return 1;
+        }
+        if let Err(e) = config.save(app_dir) {
+            eprintln!("写入 layouts.json 失败：{e}");
+            return 1;
+        }
+        println!("布局已切换为 {name}（{}）", config.effective_preset().label);
+        return 0;
+    }
+    if args.iter().any(|a| a == "--json") {
+        let preset = config.effective_preset();
+        let payload = serde_json::json!({
+            "path": layout::layout_path(app_dir).display().to_string(),
+            "active": config.active_name(),
+            "names": config.preset_names(),
+            "preset": {
+                "label": preset.label,
+                "ribbon": preset.ribbon,
+                "tabs": preset.tabs,
+                "left": { "visible": preset.left.visible, "width": preset.left.width,
+                          "saved_views": preset.left.saved_views },
+                "center": { "mode": preset.center.mode.as_str(),
+                            "reading_width": preset.center.reading_width,
+                            "split_ratio": preset.center.split_ratio },
+                "right": { "visible": preset.right.visible, "width": preset.right.width,
+                           "tabs": preset.right.tabs.iter().map(|t| t.as_str()).collect::<Vec<_>>(),
+                           "active_tab": preset.right.active_tab.as_str() },
+            },
+            "notes": config.notes(),
+        });
+        match serde_json::to_string_pretty(&payload) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("无法序列化布局摘要：{e}");
+                return 2;
+            }
+        }
+        return 0;
+    }
+    println!(
+        "布局（{}）：当前 {}",
+        layout::layout_path(app_dir).display(),
+        config.active_name()
+    );
+    for name in config.preset_names() {
+        let label = config.preset(name).map(|p| p.label.clone()).unwrap_or_default();
+        let marker = if name == config.active_name() { "*" } else { " " };
+        println!(" {marker} {name:<12} {label}");
+    }
+    for note in config.notes() {
+        println!("  ! {note}");
+    }
+    0
+}
+
+/// One-line list of the available layout names, for CLI error messages.
+fn layout_names(config: &layout::LayoutConfig) -> String {
+    config.preset_names().join(" / ")
 }
 
 /// Move leading global `--vault <path>` / `--vault=<path>` flags behind the
@@ -190,6 +342,14 @@ fn main() {
     if conflicts_cli_requested(&args) {
         std::process::exit(conflicts::cli(&args[1..], &state::app_dir()));
     }
+    // `ai-config …` / `layout …`: read (and for `layout --use`, write) app_dir config
+    // only — no window, no vault, no single-instance lock.
+    if ai_config_cli_requested(&args) {
+        std::process::exit(ai_config_cli(&args[1..], &state::app_dir()));
+    }
+    if layout_cli_requested(&args) {
+        std::process::exit(layout_cli(&args[1..], &state::app_dir()));
+    }
     if handle_cli_meta(&args) {
         return;
     }
@@ -248,6 +408,8 @@ fn main() {
                 s.reload_plugins();
                 // MCP servers / skills edited on disk are picked up without a restart (#32).
                 s.reload_mcp_skills_if_changed();
+                // v0.4.0: `layouts.json` edited outside the app applies on the next focus.
+                s.reload_layout_config();
             }
         })
         .on_close_request(|s: &mut state::AppState, _| {
@@ -278,6 +440,92 @@ mod tests {
             assert!(names.contains(&expected), "missing scene {expected}");
         }
         assert_eq!(names.len(), 15);
+    }
+
+    fn tmp_app_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("runenote-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // v0.4.0: `ai-config` prints the three roles (source + key status) and never a key.
+    #[test]
+    fn ai_config_cli_redacts_keys_and_checks_the_config() {
+        let dir = tmp_app_dir("ai-config");
+        std::fs::write(
+            crate::state::config_path(&dir),
+            r#"{
+              "ai": {
+                "base_url": "http://127.0.0.1:3435/v1",
+                "api_key": "sk-real-chat-secret-12345",
+                "model": "gemini-2.5-flash-lite",
+                "embedding": { "base_url": "", "api_key": "sk-real-embed-secret", "model": "qwen3-embedding-8b" }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let json = crate::ai_config_json(&dir).expect("json summary");
+        for secret in ["sk-real-chat-secret-12345", "sk-real-embed-secret"] {
+            assert!(!json.contains(secret), "{secret} leaked into {json}");
+        }
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["confirm_before_send"], true);
+        let roles = value["roles"].as_array().unwrap();
+        assert_eq!(roles.len(), 3);
+        assert_eq!(roles[0]["role"], "chat");
+        assert_eq!(roles[0]["api_key"]["configured"], true);
+        assert_eq!(roles[1]["role"], "embedding");
+        assert_eq!(roles[1]["api_key_source"], "role", "密钥来自角色对象");
+        assert_eq!(roles[1]["base_url_source"], "top_level", "地址继承顶层");
+        assert_eq!(roles[2]["role"], "vision");
+        assert_eq!(roles[2]["enabled"], false, "未配置 model → 禁用");
+        assert_eq!(value["ok"], true);
+
+        let text = crate::ai_config_text(&dir);
+        for secret in ["sk-real-chat-secret-12345", "sk-real-embed-secret"] {
+            assert!(!text.contains(secret), "{secret} leaked into {text}");
+        }
+        assert!(text.contains("已配置"), "{text}");
+        assert!(text.contains("qwen3-embedding-8b"), "{text}");
+
+        // A valid config passes `--check`; an invalid one exits non-zero.
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert_eq!(crate::ai_config_cli(&args(&["--check"]), &dir), 0);
+        std::fs::write(
+            crate::state::config_path(&dir),
+            r#"{"ai":{"base_url":"not-a-url","model":"m"}}"#,
+        )
+        .unwrap();
+        assert_eq!(crate::ai_config_cli(&args(&["--check"]), &dir), 1);
+        assert_eq!(crate::ai_config_cli(&args(&["--json"]), &dir), 0, "--json alone still exits 0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // v0.4.0: `layout --list/--use/--json` reads and writes app_dir/layouts.json only.
+    #[test]
+    fn layout_cli_lists_switches_and_rejects_unknown_names() {
+        let dir = tmp_app_dir("layout");
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let path = crate::layout::layout_path(&dir);
+
+        // Listing never creates the file.
+        assert_eq!(crate::layout_cli(&args(&["--list"]), &dir), 0);
+        assert!(!path.exists(), "--list must not write layouts.json");
+
+        // Switching persists the choice.
+        assert_eq!(crate::layout_cli(&args(&["--use", "reading"]), &dir), 0);
+        assert_eq!(crate::layout::LayoutConfig::load(&dir).active_name(), "reading");
+
+        // An unknown name is rejected and leaves the file alone.
+        assert_eq!(crate::layout_cli(&args(&["--use", "nope"]), &dir), 1);
+        assert_eq!(crate::layout::LayoutConfig::load(&dir).active_name(), "reading");
+        assert_eq!(crate::layout_cli(&args(&["--use"]), &dir), 2, "missing name");
+
+        // `--json` reports the effective layout.
+        assert_eq!(crate::layout_cli(&args(&["--json"]), &dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -362,6 +610,11 @@ mod tests {
             "--clipboard",
         ]));
         assert!(crate::capture_cli_requested(&normalized));
+
+        let normalized = crate::normalize_global_vault(&args(&["--vault", "/tmp/v", "ai-config", "--json"]));
+        assert!(crate::ai_config_cli_requested(&normalized));
+        let normalized = crate::normalize_global_vault(&args(&["--vault", "/tmp/v", "layout", "--list"]));
+        assert!(crate::layout_cli_requested(&normalized));
 
         // A bare vault flag is not a subcommand request.
         let normalized = crate::normalize_global_vault(&args(&["--vault", "/tmp/v"]));
