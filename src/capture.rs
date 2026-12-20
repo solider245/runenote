@@ -1,20 +1,30 @@
 //! `runenote capture`: headless quick capture into the vault (no window, no GUI).
 //!
 //! ```text
-//! runenote capture [--vault <dir>] [--file <rel>] [--json] [--help] [text...]
+//! runenote capture [--vault <dir>] [--file <rel>] [--json] [--clipboard] [text...]
 //! ```
 //!
-//! Text arguments are joined with spaces; without them stdin is read to EOF.
-//! The default target is `Inbox/YYYY-MM-DD.md` (local date). Each capture appends
-//! `- HH:MM text` as a Markdown list item, creating the note (with an `# Inbox`
-//! heading) when needed. Writes go through [`crate::vault::write_file_atomic`].
+//! Text arguments are joined with spaces. Without them `--clipboard` reads the
+//! current plain-text clipboard, otherwise stdin is read to EOF. Priority is
+//! explicit text > `--clipboard` > stdin. The default target is
+//! `Inbox/YYYY-MM-DD.md` (local date). Each capture appends `- HH:MM text` as a
+//! Markdown list item, creating the note (with an `# Inbox` heading) when needed.
+//! Writes go through [`crate::vault::write_file_atomic`].
 
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use crate::state;
 use crate::vault;
+
+/// How long a clipboard command may run before it is killed.
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(5);
+/// Clipboard child-process poll interval.
+const CLIPBOARD_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Debug, Default)]
 struct CaptureOptions {
@@ -22,6 +32,9 @@ struct CaptureOptions {
     file: Option<String>,
     json: bool,
     help: bool,
+    clipboard: bool,
+    /// Overrides how the clipboard is read (mainly for tests); implies `--clipboard`.
+    clipboard_command: Option<String>,
     text: Vec<String>,
 }
 
@@ -37,18 +50,25 @@ struct CaptureOutcome {
 
 fn capture_cli_help() -> String {
     format!(
-        "用法：runenote capture [--vault <dir>] [--file <rel>] [--json] [--help] [text...]\n\n\
+        "用法：runenote capture [--vault <dir>] [--file <rel>] [--json] [--clipboard] [text...]\n\n\
 无窗口快捷记录：把一行文本追加到 vault 里的 Markdown 笔记（不开 GUI，不抢单实例锁）。\n\
-  - text 参数用空格连接；没有 text 时从 stdin 读到 EOF（空或纯空白报错）\n\
+  - 内容优先级：text 参数 > --clipboard > stdin\n\
+  - text 参数用空格连接；没有 text 时从剪贴板或 stdin 读取（空或纯空白报错）\n\
   - 默认目标：Inbox/YYYY-MM-DD.md（本地日期），时间为本地 HH:MM\n\
   - 新建：`# Inbox YYYY-MM-DD`、空行、再写 `- HH:MM text`\n\
   - 追加：确保前文以换行结尾后追加 `- HH:MM text`；多行文本的后续行缩进两个空格\n\n\
 选项：\n\
-  --vault <dir>    指定 vault（优先于 config.json 的 vault_path）\n\
-  --file <rel>     vault 相对路径（必须是 .md，不能是绝对路径或包含 ..）\n\
-  --json           输出机器可读 JSON（成功时：\
+  --vault <dir>          指定 vault（优先于 config.json 的 vault_path）\n\
+  --file <rel>           vault 相对路径（必须是 .md，不能是绝对路径或包含 ..）\n\
+  --clipboard            读取当前纯文本剪贴板（macOS pbpaste / Linux wl-paste、xclip、xsel / \
+Windows PowerShell）\n\
+  --clipboard-command <cmd>  用自定义 shell 命令读取剪贴板（主要测试用；隐含 --clipboard）\n\
+  --json                 输出机器可读 JSON（成功时：\
 {{\"ok\":true,\"path\":\"...\",\"rel\":\"...\",\"created\":true,\"bytes\":N}}）\n\
-  -h, --help       显示本帮助\n\n\
+  -h, --help             显示本帮助\n\n\
+剪贴板环境变量：\n\
+  RUNENOTE_CLIPBOARD_CMD         非空时执行该 shell 命令，读 stdout 作为剪贴板文本\n\
+  RUNENOTE_CLIPBOARD_TIMEOUT_MS   读取超时毫秒数（默认 5000）\n\n\
 配置目录：RUNENOTE_APP_DIR（默认 {}）\n",
         crate::state::app_dir().display()
     )
@@ -71,6 +91,25 @@ fn parse_args(args: &[String]) -> Result<CaptureOptions, String> {
             i += 1;
         } else if arg == "--help" || arg == "-h" {
             options.help = true;
+            i += 1;
+        } else if arg == "--clipboard" {
+            options.clipboard = true;
+            i += 1;
+        } else if arg == "--clipboard-command" {
+            match args.get(i + 1) {
+                Some(value) if !value.trim().is_empty() => {
+                    options.clipboard_command = Some(value.clone());
+                    options.clipboard = true;
+                    i += 2;
+                }
+                _ => return Err("--clipboard-command 需要一个命令".to_string()),
+            }
+        } else if let Some(value) = arg.strip_prefix("--clipboard-command=") {
+            if value.trim().is_empty() {
+                return Err("--clipboard-command 需要一个命令".to_string());
+            }
+            options.clipboard_command = Some(value.to_string());
+            options.clipboard = true;
             i += 1;
         } else if arg == "--vault" {
             match args.get(i + 1) {
@@ -110,21 +149,175 @@ fn parse_args(args: &[String]) -> Result<CaptureOptions, String> {
     Ok(options)
 }
 
-/// Join text arguments, or read stdin to EOF when there are none. Empty/blank input is
-/// an error: capturing nothing would only write an empty bullet.
-fn read_text(args: &[String], stdin: &mut dyn Read) -> Result<String, String> {
-    let raw = if args.is_empty() {
-        let mut buffer = String::new();
-        stdin.read_to_string(&mut buffer).map_err(|e| format!("读取 stdin 失败: {e}"))?;
-        buffer
+/// Join text arguments; otherwise read `--clipboard` or stdin. Empty/blank input is an
+/// error: capturing nothing would only write an empty bullet.
+fn read_text(options: &CaptureOptions, stdin: &mut dyn Read) -> Result<String, String> {
+    let raw = if !options.text.is_empty() {
+        options.text.join(" ")
+    } else if options.clipboard {
+        read_clipboard(options.clipboard_command.as_deref())?
     } else {
-        args.join(" ")
+        let mut buffer = String::new();
+        stdin
+            .read_to_string(&mut buffer)
+            .map_err(|e| format!("读取 stdin 失败: {e}"))?;
+        buffer
     };
     let text = raw.trim();
     if text.is_empty() {
-        return Err("没有要记录的内容：传入 text 参数或从 stdin 提供非空文本".to_string());
+        return Err(
+            "没有要记录的内容：传入 text 参数、--clipboard 或从 stdin 提供非空文本".to_string(),
+        );
     }
     Ok(text.to_string())
+}
+
+/// Read the clipboard as plain text: `explicit` command > `RUNENOTE_CLIPBOARD_CMD` >
+/// platform default. The result is trimmed and must not be empty.
+fn read_clipboard(explicit: Option<&str>) -> Result<String, String> {
+    let command = match explicit.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(command) => command.to_string(),
+        None => match std::env::var("RUNENOTE_CLIPBOARD_CMD") {
+            Ok(command) if !command.trim().is_empty() => command.trim().to_string(),
+            _ => default_clipboard_command()?,
+        },
+    };
+    let raw = run_clipboard_command(&command, clipboard_timeout())?;
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("剪贴板为空：没有可记录的纯文本内容".to_string());
+    }
+    Ok(text.to_string())
+}
+
+/// Clipboard read timeout in milliseconds (`RUNENOTE_CLIPBOARD_TIMEOUT_MS`, default 5s).
+fn clipboard_timeout() -> Duration {
+    std::env::var("RUNENOTE_CLIPBOARD_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(CLIPBOARD_TIMEOUT)
+}
+
+/// The platform's clipboard tool, as a shell command string.
+fn default_clipboard_command() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok("pbpaste".to_string())
+    }
+    #[cfg(windows)]
+    {
+        Ok("powershell -NoProfile -Command \"[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw\"".to_string())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+        let has_wl = command_exists("wl-paste");
+        if has_wl && (wayland || !command_exists("xclip") && !command_exists("xsel")) {
+            return Ok("wl-paste --no-newline".to_string());
+        }
+        if command_exists("xclip") {
+            return Ok("xclip -selection clipboard -o".to_string());
+        }
+        if command_exists("xsel") {
+            return Ok("xsel --clipboard --output".to_string());
+        }
+        if has_wl {
+            return Ok("wl-paste --no-newline".to_string());
+        }
+        Err("找不到剪贴板工具：Wayland 请安装 wl-clipboard，X11 请安装 xclip 或 xsel；也可以设置 RUNENOTE_CLIPBOARD_CMD".to_string())
+    }
+}
+
+/// True when `name` is an executable file on `PATH` (Linux clipboard-tool probe).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn command_exists(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| {
+            let candidate = dir.join(name);
+            candidate.is_file()
+        })
+    })
+}
+
+/// Run `command` through the platform shell (`sh -c`, or `cmd /C` on Windows).
+fn shell_command(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", command]);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", command]);
+        cmd
+    }
+}
+
+/// Read a pipe on a helper thread so a chatty clipboard command can never fill the
+/// pipe buffer and deadlock while we wait for it to exit.
+fn spawn_reader<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = reader.read_to_end(&mut buffer);
+        let _ = tx.send(buffer);
+    });
+    rx
+}
+
+fn collect_reader(reader: Option<mpsc::Receiver<Vec<u8>>>) -> Vec<u8> {
+    reader
+        .and_then(|rx| rx.recv_timeout(Duration::from_millis(500)).ok())
+        .unwrap_or_default()
+}
+
+/// Run a clipboard command with a hard timeout: poll `try_wait`, kill on timeout, and
+/// never block on the output pipes (std only, no unsafe).
+fn run_clipboard_command(command: &str, timeout: Duration) -> Result<String, String> {
+    let mut child = shell_command(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法启动剪贴板命令 `{command}`: {e}"))?;
+    let stdout = child.stdout.take().map(spawn_reader);
+    let stderr = child.stderr.take().map(spawn_reader);
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "读取剪贴板超时（{} ms）：`{command}`",
+                    timeout.as_millis()
+                ));
+            }
+            Ok(None) => std::thread::sleep(CLIPBOARD_POLL.min(timeout)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("读取剪贴板失败：`{command}`: {error}"));
+            }
+        }
+    };
+    let out = collect_reader(stdout);
+    let err = collect_reader(stderr);
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&err);
+        let detail = detail.trim();
+        return Err(if detail.is_empty() {
+            format!("读取剪贴板失败：`{command}` 退出状态 {status}")
+        } else {
+            format!("读取剪贴板失败：`{command}` 退出状态 {status}: {detail}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn resolve_vault(explicit: Option<&Path>, config: &state::Config) -> Result<PathBuf, String> {
@@ -248,7 +441,7 @@ fn run_capture(
     app_dir: &Path,
     stdin: &mut dyn Read,
 ) -> Result<CaptureOutcome, String> {
-    let text = read_text(&options.text, stdin)?;
+    let text = read_text(&options, stdin)?;
     let config = state::load_config(app_dir);
     let vault = resolve_vault(options.vault.as_deref(), &config)?;
     let (date, time) = now_parts();
@@ -564,6 +757,7 @@ mod tests {
         assert!(err.is_empty());
         assert!(out.contains("用法：runenote capture"));
         assert!(out.contains("--file <rel>"));
+        assert!(out.contains("--clipboard"));
         assert!(out.contains("--json"));
         assert!(!root.join("Inbox").exists());
         let _ = fs::remove_dir_all(&root);
@@ -582,5 +776,157 @@ mod tests {
         assert_eq!(code, 1);
         assert!(err.contains("--vault"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // Clipboard tests pass an explicit command and timeout, so they never mutate
+    // process-global environment variables (edition 2024 makes `set_var` unsafe).
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_command_reads_multiline_text() {
+        let text =
+            run_clipboard_command("printf 'first line\\nsecond line\\n'", Duration::from_secs(5))
+                .unwrap();
+        assert_eq!(text.trim(), "first line\nsecond line");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_command_empty_is_rejected() {
+        let raw = run_clipboard_command("printf '  \\n\\t'", Duration::from_secs(5)).unwrap();
+        assert!(raw.trim().is_empty());
+
+        let root = tmp("clip-empty");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let (code, out, err) = run_cli(
+            &args(&[
+                "--vault",
+                vault.to_str().unwrap(),
+                "--clipboard",
+                "--clipboard-command",
+                "printf '  \\n'",
+            ]),
+            &root,
+            "stdin is not read when --clipboard is given",
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("剪贴板为空"), "stderr: {err}");
+        assert!(!vault.join("Inbox").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_command_failure_reports_status_and_stderr() {
+        let error = run_clipboard_command(
+            "printf 'no clipboard here' >&2; exit 3",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(error.contains("退出状态"), "{error}");
+        assert!(error.contains("no clipboard here"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_command_timeout_kills_the_child() {
+        let started = Instant::now();
+        // `exec` makes the shell become `sleep`, so the kill also ends the sleeper.
+        let error = run_clipboard_command("exec sleep 999", Duration::from_millis(200)).unwrap_err();
+        assert!(error.contains("超时"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_clipboard_writes_note_and_text_wins() {
+        let root = tmp("clipboard");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let v = vault.to_str().unwrap();
+
+        let (code, out, err) = run_cli(
+            &args(&[
+                "--vault",
+                v,
+                "--clipboard",
+                "--clipboard-command",
+                "printf 'from clipboard\\nsecond line\\n'",
+            ]),
+            &root,
+            "stdin must not win",
+        );
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.contains("Inbox/"), "{out}");
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let content = fs::read_to_string(vault.join(format!("Inbox/{date}.md"))).unwrap();
+        assert!(content.contains(" from clipboard\n  second line\n"), "{content}");
+        assert!(!content.contains("stdin must not win"));
+
+        // Explicit text wins: the failing clipboard command is never run.
+        let (code, _, err) = run_cli(
+            &args(&[
+                "--vault",
+                v,
+                "--clipboard",
+                "--clipboard-command",
+                "exit 7",
+                "explicit",
+                "text",
+            ]),
+            &root,
+            "",
+        );
+        assert_eq!(code, 0, "stderr: {err}");
+        let content = fs::read_to_string(vault.join(format!("Inbox/{date}.md"))).unwrap();
+        assert!(content.ends_with(" explicit text\n"), "{content}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_clipboard_json_output_matches_existing_shape() {
+        let root = tmp("clipboard-json");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let (code, out, err) = run_cli(
+            &args(&[
+                "--vault",
+                vault.to_str().unwrap(),
+                "--json",
+                "--clipboard",
+                "--clipboard-command",
+                "printf 'json clip'",
+            ]),
+            &root,
+            "",
+        );
+        assert_eq!(code, 0, "stderr: {err}");
+        let value: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["created"], true);
+        let path = value["path"].as_str().unwrap();
+        assert!(fs::read_to_string(path).unwrap().ends_with(" json clip\n"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn capture_clipboard_flags_parse_and_validate() {
+        let options = parse_args(&args(&["--clipboard", "x"])).unwrap();
+        assert!(options.clipboard);
+        assert_eq!(options.clipboard_command, None);
+        let options = parse_args(&args(&["--clipboard-command=printf hi"])).unwrap();
+        assert!(options.clipboard, "--clipboard-command implies --clipboard");
+        assert_eq!(options.clipboard_command.as_deref(), Some("printf hi"));
+        let error = parse_args(&args(&["--clipboard-command"])).unwrap_err();
+        assert!(error.contains("--clipboard-command"), "{error}");
+        let error = parse_args(&args(&["--clipboard-command="])).unwrap_err();
+        assert!(error.contains("--clipboard-command"), "{error}");
     }
 }

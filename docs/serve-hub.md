@@ -23,7 +23,8 @@ runenote serve --help
 ```
 <data>/<rel>.md                     普通 Markdown 文件（vault 内相对路径）
 <data>/assets/<rel>                 图片附件（png/jpg/jpeg/gif/webp，≤ 8 MiB，二进制原样）
-<data>/.runenote/state.json         权威状态：{ seq, files: { path: {seq,mtime,deleted,sha256,size} } }
+<data>/.runenote/state.json         状态快照：{ seq, files: { path: {seq,mtime,deleted,sha256,size} } }
+<data>/.runenote/journal.log         每个 PUT/DELETE 追加一行并 flush；重启/快照时重放折叠
 <data>/.runenote/history/<seq>/<rel>  该 seq 写入的快照（DELETE 存被删前的最后内容，可回滚）
 <data>/.runenote/history/<seq>/event.json  {seq, path, deleted, mtime}
 ```
@@ -31,7 +32,7 @@ runenote serve --help
 `.md` 与 `assets/**` 附件共用同一套 seq/state/history：附件写入同样原子落盘、推进 seq、保留历史快照。
 
 - `seq` 单调递增，只有 `PUT` / `DELETE` 会推进；`DELETE` 已经墓碑化或不存在的路径是幂等 no-op（不推进 seq）。
-- `state.json` 原子写（同目录临时文件 + rename），进程重启后 seq 与墓碑不丢。
+- `state.json` 原子写（同目录临时文件 + rename）；每次 PUT/DELETE 先追加并 flush `journal.log` 再返回，重启时重放 journal；每 256 条/正常关闭折叠为快照。已确认写入的 seq 与墓碑在进程崩溃/重启后不丢。
 - 历史快照只保留最近 200 个 seq 目录（`HISTORY_KEEP`），更旧的自动清理。
 - 只有通过 API 写入的文件才会被追踪；直接丢进数据目录的文件不会出现在 `/api/notes` 里。
 

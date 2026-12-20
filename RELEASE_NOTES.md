@@ -1,18 +1,18 @@
-# RuneNote v0.3.4
+# RuneNote v0.3.5
 
-真实使用 / 规模 / 插件实战批：AI-first 协议接入 AI 面板、插件安装与真实发布、大 vault 基准、R2 图片镜像脚本、备份/恢复自动化。
+性能 / 规模收口 + 插件生命周期：搜索内存、Hub 大 vault 写入、sync 增量哈希、插件 remove、capture 剪贴板与冲突清单。
 
 ## 重点
 
-- **AI 面板按 kind 提示**：当前笔记 frontmatter `kind` 自动注入对应指令；新增「检查笔记」（复用 check-note 规则并给 AI 补全提示）与「导出对话」（普通 Markdown `AI对话/<stem>.md`，可同步可带走）。
-- **插件实战**：`runenote plugins add <dir> [--dry-run] [--enable] [--force] [--json]` 安全安装插件；`edgeever-publish` 0.2.0 真实发布验证通过（EdgeEver `05-模型与网关`，同标题幂等）。
-- **规模基准**：8,000 篇合成 vault 实测（scan/search/CLI/本地 Hub sync），报告 `docs/BENCH-v0.3.4.md`；发现搜索内存与 Hub state.json 重写超线性下轮优化候选。
-- **图片远程镜像**：`scripts/deploy/assets-mirror.py` 标准库 SigV4 push/pull/dry-run + 34 测试，方案见 `docs/ASSETS-REMOTE.md`。
-- **运维自动化**：`hub-offsite.sh` 每日 03:40 把最新 Hub 备份同步 R2 并回读 sha；`hub-restore-drill.sh` 全量 sha 对比 + 临时端口 health 演练（65 文件一致）。
+- **搜索内存**：8,000 篇 search 峰值 RSS **361MB → 281MB（−22%）**；语义不变，耗时在噪声内未宣称加速。
+- **Hub 扩展**：500 篇首推 **31.6s → 6.5–7.0s**，2,000 篇 **200.8s → 24.7–30.9s**；append-only journal + 周期快照，崩溃/重启可重放，协议兼容旧客户端。
+- **sync 增量哈希**：500 篇无变更轮 **1.8–2.4s → 58–95ms（−96–97%）**；保守校验 size+mtime_ns，损坏/旧 manifest 安全回退。
+- **插件 remove**：`runenote plugins remove <id> [--dry-run] [--purge-data] [--json]`；默认保留 plugin-data，symlink 不越界。
+- **快捷记录/冲突清单**：`capture --clipboard` 跨平台默认 + 注入/超时安全；`runenote conflicts [--vault] [--json]` 只读列出冲突副本。
 
 ## 验证
 
-- `cargo test --bin runenote`：**609 passed / 3 ignored**
+- `cargo test --bin runenote`：**670 passed / 4 ignored**（+61 新测试）
 - `cargo check --bin runenote`：0 warnings
-- `scripts/run-acceptance.sh`：15 场景 + 插件冒烟 + secret scan 全绿
-- EdgeEver 真实发布：成功 + 重复幂等跳过；备份 R2 回读 sha 一致；恢复演练 65 文件 sha 一致
+- `scripts/run-acceptance.sh`：全绿
+- 性能实测报告：`docs/PERF-v0.3.5-{search,hub,sync}.md`

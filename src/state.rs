@@ -2540,11 +2540,27 @@ impl AppState {
             self.search.body_hits.clear();
             return;
         }
-        let bodies = self.cached_bodies();
+        let unreadable = self.ensure_body_cache();
         let max_hits = self.config.search.effective_max_hits();
-        if let Some(v) = &self.vault {
-            self.search.body_hits = search::search_body(&v.notes, &bodies, &q, max_hits);
-        }
+        // Borrow bodies straight out of the cache instead of cloning the whole vault into
+        // a temporary map (v0.3.5: that copy doubled the peak RSS of an 8k-note search).
+        let hits = match &self.vault {
+            Some(v) => {
+                let bodies: Vec<(&str, &str)> = v
+                    .notes
+                    .iter()
+                    .filter(|n| !unreadable.contains(&n.rel))
+                    .filter_map(|n| {
+                        self.body_cache
+                            .get(n.rel.as_str())
+                            .map(|e| (n.rel.as_str(), e.body.as_str()))
+                    })
+                    .collect();
+                search::search_body(&v.notes, &bodies, &q, max_hits)
+            }
+            None => Vec::new(),
+        };
+        self.search.body_hits = hits;
     }
 
     /// Schedule a body search refresh after a 150ms typing debounce (poll handles the timer).
@@ -2554,18 +2570,19 @@ impl AppState {
         }
     }
 
-    /// Read (or reuse cached) parsed note bodies. Cache entries are keyed by rel path and
-    /// validated against file mtime + size, so only changed notes hit disk.
-    fn cached_bodies(&mut self) -> Vec<(String, String)> {
-        let Some(v) = &self.vault else { return Vec::new() };
+    /// Refresh [`Self::body_cache`] in place for the current vault: re-read notes whose
+    /// (mtime, size) changed or that are new, and drop entries for notes that no longer
+    /// exist (#70). Returns the rels whose stale body could not be re-read this round;
+    /// their old cache entry is kept (existing clean-up rules) but must not be served.
+    fn ensure_body_cache(&mut self) -> std::collections::HashSet<String> {
+        let mut unreadable = std::collections::HashSet::new();
+        let Some(v) = &self.vault else { return unreadable };
         let root = v.root.clone();
-        let rels: Vec<String> = v.notes.iter().map(|n| n.rel.clone()).collect();
-        let mut cache = std::mem::take(&mut self.body_cache);
-        let mut out = Vec::with_capacity(rels.len());
-        let mut seen = std::collections::HashSet::with_capacity(rels.len());
-        for rel in rels {
-            seen.insert(rel.clone());
-            let meta = std::fs::metadata(root.join(&rel)).ok();
+        let seen: std::collections::HashSet<&str> = v.notes.iter().map(|n| n.rel.as_str()).collect();
+        let cache = &mut self.body_cache;
+        for note in &v.notes {
+            let rel = note.rel.as_str();
+            let meta = std::fs::metadata(root.join(rel)).ok();
             let mtime_ns = meta
                 .as_ref()
                 .and_then(|m| m.modified().ok())
@@ -2573,22 +2590,36 @@ impl AppState {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let body = match cache.get(&rel) {
-                Some(e) if e.mtime_ns == mtime_ns && e.len == len => e.body.clone(),
-                _ => match vault::read_note(&root, &rel) {
-                    Ok(c) => {
-                        let body = vault::split_frontmatter(&c).1.to_string();
-                        cache.insert(rel.clone(), BodyCacheEntry { mtime_ns, len, body: body.clone() });
-                        body
-                    }
-                    Err(_) => continue,
-                },
-            };
-            out.push((rel, body));
+            if cache.get(rel).is_some_and(|e| e.mtime_ns == mtime_ns && e.len == len) {
+                continue;
+            }
+            match vault::read_note(&root, rel) {
+                Ok(c) => {
+                    let body = vault::split_frontmatter(&c).1.to_string();
+                    cache.insert(rel.to_string(), BodyCacheEntry { mtime_ns, len, body });
+                }
+                Err(_) => {
+                    unreadable.insert(rel.to_string());
+                }
+            }
         }
-        cache.retain(|k, _| seen.contains(k));
-        self.body_cache = cache;
-        out
+        cache.retain(|rel, _| seen.contains(rel.as_str()));
+        unreadable
+    }
+
+    /// Read (or reuse cached) parsed note bodies as owned pairs. Cache entries are keyed
+    /// by rel path and validated against file mtime + size, so only changed notes hit disk.
+    /// Search borrows the cache directly via [`Self::ensure_body_cache`]; this owned form
+    /// is kept for callers that need `&[(String, String)]` (backlinks).
+    fn cached_bodies(&mut self) -> Vec<(String, String)> {
+        let unreadable = self.ensure_body_cache();
+        let Some(v) = &self.vault else { return Vec::new() };
+        let cache = &self.body_cache;
+        v.notes
+            .iter()
+            .filter(|n| !unreadable.contains(&n.rel))
+            .filter_map(|n| cache.get(n.rel.as_str()).map(|e| (n.rel.clone(), e.body.clone())))
+            .collect()
     }
 
     pub fn flush_editor_to_tab(&mut self) {
@@ -6015,6 +6046,91 @@ mod ui_robust_tests {
         s.refresh_vault();
         assert!(!s.body_cache.contains_key("a.md"), "deleted note must leave the cache");
         assert!(s.body_cache.contains_key("b.md"), "existing note stays cached");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v0.3.5 L1: search reuses body_cache in place; results must equal the old
+    // clone-everything path for Chinese, multi-word, empty, capped and oversized bodies.
+    #[test]
+    fn body_search_matches_old_clone_based_helper() {
+        let (root, mut s) = state_with_vault("search-parity");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(
+            vault_dir.join("中文.md"),
+            "---\ntitle: 中文\n---\n第一行 紫水晶\n第二行 紫水晶 项目\n第三行 普通\n",
+        )
+        .unwrap();
+        fs::write(vault_dir.join("mixed.md"), "Alpha beta\nbeta only\nALPHA BETA 一起\n").unwrap();
+        fs::write(
+            vault_dir.join("big.md"),
+            format!("needle\n{}", "x".repeat(crate::search::MAX_BODY_SEARCH_BYTES)),
+        )
+        .unwrap();
+        fs::write(vault_dir.join("empty.md"), "").unwrap();
+        s.refresh_vault();
+
+        // Independent copy of the pre-optimization logic: read every note and hand
+        // owned (String, String) pairs to search_body.
+        let old_logic = |s: &AppState, q: &str, max_hits: usize| {
+            let v = s.vault.as_ref().unwrap();
+            let mut bodies = Vec::new();
+            for n in &v.notes {
+                let Ok(c) = vault::read_note(&v.root, &n.rel) else { continue };
+                bodies.push((n.rel.clone(), vault::split_frontmatter(&c).1.to_string()));
+            }
+            crate::search::search_body(&v.notes, &bodies, q, max_hits)
+        };
+
+        for (q, max_hits) in
+            [("紫水晶", 100), ("紫水晶 项目", 100), ("alpha beta", 1), ("alpha beta", 0), ("", 100), ("nomatch", 100)]
+        {
+            s.search.mode = SearchMode::Body;
+            s.search.query = TextEdit::new(q);
+            s.config.search.max_hits = max_hits;
+            s.refresh_search();
+            assert_eq!(
+                s.search.body_hits,
+                old_logic(&s, q, s.config.search.effective_max_hits()),
+                "query {q:?} max_hits {max_hits}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn body_search_cache_refreshes_changed_notes_and_keeps_unchanged() {
+        let (root, mut s) = state_with_vault("search-cache-refresh");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "alpha old\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "beta\n").unwrap();
+        s.refresh_vault();
+        s.search.mode = SearchMode::Body;
+        s.search.query = TextEdit::new("alpha");
+        s.refresh_search();
+        assert_eq!(s.search.body_hits.len(), 1);
+        assert_eq!(s.body_cache.len(), 2);
+
+        // Same query again: cached bodies are reused, nothing is dropped.
+        s.refresh_search();
+        assert_eq!(s.body_cache.len(), 2);
+        assert_eq!(s.search.body_hits.len(), 1);
+
+        // Switching query keeps both cache entries (only refresh_vault prunes).
+        s.search.query = TextEdit::new("beta");
+        s.refresh_search();
+        assert_eq!(s.search.body_hits.len(), 1);
+        assert_eq!(s.body_cache.len(), 2);
+
+        // A rewritten note invalidates its entry (size changed) and the stale body is
+        // never served again.
+        fs::write(vault_dir.join("a.md"), "gamma new content\n").unwrap();
+        s.search.query = TextEdit::new("gamma");
+        s.refresh_search();
+        assert_eq!(s.search.body_hits.len(), 1);
+        assert_eq!(s.search.body_hits[0].rel, "a.md");
+        s.search.query = TextEdit::new("alpha");
+        s.refresh_search();
+        assert!(s.search.body_hits.is_empty(), "stale body must not be served");
         let _ = fs::remove_dir_all(&root);
     }
 

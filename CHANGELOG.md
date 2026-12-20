@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.5 — 2026-12-20
+
+基线：`cargo test` **670 passed / 4 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（228 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
+
+### 性能 / 规模收口 + 插件生命周期
+
+- **搜索内存优化（L1）**：`ensure_body_cache` 原地刷新，`refresh_search` 借用 `body_cache`（不再克隆全库 body），`search_body` 泛型化 + 标题 HashMap 去 O(n²) 查标题。8,000 篇 search 峰值 RSS **361MB → 281MB（−22%）**；时间在噪声内未宣称加速（`docs/PERF-v0.3.5-search.md`）。
+- **Hub 大 vault 写入（L2）**：append-only `.runenote/journal.log`（每次 PUT/DELETE 追加 flush 后返回）+ 每 256 条/关闭折叠 `state.json`；history prune O(1)；accept 阻塞；delta 流式读取。500 篇首推 **31.6s → 6.5–7.0s**，2,000 篇 **200.8s → 24.7–30.9s**；崩溃/重启重放、state 损坏/缺失、torn journal、并发写、协议兼容测试（新增 11 常规 + 1 ignored；`docs/PERF-v0.3.5-hub.md`）。
+- **sync 增量哈希（L3）**：manifest 记录 `sha256+size+mtime_ns`，仅在干净且精确匹配时复用；损坏/旧格式/时间戳/size 变化一律完整哈希；新增 15 测试（含同大小改动、mtime 回退、冲突、S3 mock、临时 Hub 三轮、`.bak`）。500 篇无变更轮 **1.8–2.4s → 58–95ms（−96–97%）**（`docs/PERF-v0.3.5-sync.md`）。
+- **插件 remove（L4）**：`runenote plugins remove <id> [--dry-run] [--purge-data] [--json]`；默认保留 `plugin-data/<id>`，`--purge-data` 才删数据，symlink 不跟随/不越界，dry-run 零写入；新增 14 测试（plugins 61 passed）。
+- **快捷记录 + 冲突清单（L5）**：`capture --clipboard`（mac pbpaste / Linux wl-paste/xclip/xsel / Windows PowerShell；`RUNENOTE_CLIPBOARD_CMD` 测试注入 + 超时/空/失败安全）；`runenote conflicts [--vault] [--json]` 只读列出 `.conflict-*`；`docs/QUICK-CAPTURE.md`；新增 capture 7 + conflicts 8 测试。
+- 加强测试：总测试 **609 → 670**（+61），新增边界/失败/恢复/压力路径；验收见下方发布记录。
+
 ## v0.3.4 — 2026-12-20
 
 基线：`cargo test` **609 passed / 3 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（15 场景 + 插件 CLI 冒烟 + secret scan，336 秒）。

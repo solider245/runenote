@@ -1029,8 +1029,8 @@ fn test_recipe(dir: &Path, manifest: &PluginManifest) -> Result<serde_json::Valu
 fn plugins_help() -> String {
     format!(
         "RuneNote 插件命令\n\n\
-USAGE:\n  runenote plugins list [--json]\n  runenote plugins validate <dir|id> [--json]\n  runenote plugins add <dir> [--dry-run] [--enable] [--force] [--json]\n  runenote plugins test <id> [--dry-run] [--json]\n  runenote plugins enable <id>\n  runenote plugins disable <id>\n  runenote plugins run <id> [--json] [-- <插件参数...>]\n  runenote plugins config get <id> [key] [--json]\n  runenote plugins config set <id> <key> <value> [--json]\n  runenote publish <id> <note-path> [--dry-run] [--json]\n\n\
-OPTIONS:\n  --vault <path>   指定 vault（也可用 RUNENOTE_VAULT，默认 {}）\n  --json           输出 JSON\n  --dry-run        只预览（add / test / publish），不写入\n  --enable         add 复制成功后启用插件\n  --force          add 覆盖已存在的同名插件\n",
+USAGE:\n  runenote plugins list [--json]\n  runenote plugins validate <dir|id> [--json]\n  runenote plugins add <dir> [--dry-run] [--enable] [--force] [--json]\n  runenote plugins remove <id> [--dry-run] [--purge-data] [--json]\n  runenote plugins test <id> [--dry-run] [--json]\n  runenote plugins enable <id>\n  runenote plugins disable <id>\n  runenote plugins run <id> [--json] [-- <插件参数...>]\n  runenote plugins config get <id> [key] [--json]\n  runenote plugins config set <id> <key> <value> [--json]\n  runenote publish <id> <note-path> [--dry-run] [--json]\n\n\
+OPTIONS:\n  --vault <path>   指定 vault（也可用 RUNENOTE_VAULT，默认 {}）\n  --json           输出 JSON\n  --dry-run        只预览（add / remove / test / publish），不写入\n  --purge-data     remove 时同时删除 plugin-data/<id>（默认保留用户配置）\n  --enable         add 复制成功后启用插件\n  --force          add 覆盖已存在的同名插件\n",
         crate::state::default_vault_path().display()
     )
 }
@@ -1183,6 +1183,45 @@ fn remove_any(path: &Path) {
         }
         Err(_) => {}
     }
+}
+
+/// 只删除 `dir` 本身及其子条目，且**从不跟随符号链接**：目录或任何子条目
+/// 一旦是符号链接，只 unlink 链接条目本身，绝不进入或删除链接所指的目录，
+/// 所以删除永远不会越过 `app_dir`。
+fn remove_dir_no_follow(dir: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("无法检查 {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("拒绝跟随符号链接: {}", dir.display()));
+    }
+    if meta.is_dir() {
+        let read = fs::read_dir(dir)
+            .map_err(|e| format!("无法读取目录 {}: {e}", dir.display()))?;
+        let mut entries: Vec<_> = read.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let kind = fs::symlink_metadata(&path)
+                .map_err(|e| format!("无法读取 {}: {e}", path.display()))?
+                .file_type();
+            if kind.is_symlink() {
+                // 只删掉链接条目，不碰链接指向的目标。
+                fs::remove_file(&path)
+                    .map_err(|e| format!("无法删除符号链接 {}: {e}", path.display()))?;
+            } else if kind.is_dir() {
+                remove_dir_no_follow(&path)?;
+            } else {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("无法删除 {}: {e}", path.display()))?;
+            }
+        }
+        fs::remove_dir(dir)
+            .map_err(|e| format!("无法删除目录 {}: {e}", dir.display()))?;
+    } else {
+        fs::remove_file(dir)
+            .map_err(|e| format!("无法删除 {}: {e}", dir.display()))?;
+    }
+    Ok(())
 }
 
 /// `plugins add <dir>`: validate `<dir>/plugin.json` and copy the plugin into
@@ -1354,6 +1393,154 @@ pub fn add_plugin(
     }))
 }
 
+/// `plugins remove <id>`: 删除 `app_dir/plugins/<id>` 并把该 id 从
+/// `plugins.json` 启用列表中移除。
+///
+/// 安全规则：
+/// - id 必须是单段安全名（见 [`valid_plugin_id`]），所以目标一定在
+///   `app_dir/plugins/` 内，不可能越出；
+/// - 目标本身或子条目是符号链接时不跟随：目标是符号链接直接拒绝；
+///   删除时只 unlink 链接条目，不进入或删除链接目标（[`remove_dir_no_follow`]）；
+/// - 默认保留 `app_dir/plugin-data/<id>/`（用户配置与状态）；只有
+///   `purge_data` 才删除它，且同樣不跟随符号链接；
+/// - `dry_run` 做全部校验并打印计划，零写入。
+pub fn remove_plugin(
+    app_dir: &Path,
+    id: &str,
+    dry_run: bool,
+    purge_data: bool,
+) -> Result<serde_json::Value, String> {
+    if !valid_plugin_id(id) {
+        return Err(format!(
+            "非法插件 id: {id:?}（只允许字母、数字、.、_、-，且不能是 . 或 ..、不能含路径分隔符）"
+        ));
+    }
+
+    let root = plugins_dir(app_dir);
+    let root = if root.exists() {
+        root.canonicalize()
+            .map_err(|e| format!("无法解析插件目录 {}: {e}", root.display()))?
+    } else {
+        root
+    };
+    let target = root.join(id);
+    if !target.starts_with(&root) {
+        return Err(format!("目标越过插件目录，拒绝: {}", target.display()));
+    }
+
+    // 先做全部只读校验：存在、非符号链接、是目录、启用状态。
+    let target_meta = fs::symlink_metadata(&target);
+    let target_exists = target_meta.is_ok();
+    let target_is_link = target_meta
+        .as_ref()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !target_exists {
+        return Err(format!(
+            "找不到插件目录: {}（{id} 未安装，或已被移除）",
+            target.display()
+        ));
+    }
+    if target_is_link {
+        return Err(format!(
+            "拒绝移除符号链接目标（可能越过 app_dir/plugins）: {}",
+            target.display()
+        ));
+    }
+    let target_is_dir = fs::metadata(&target)
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    if !target_is_dir {
+        return Err(format!("目标不是插件目录，拒绝移除: {}", target.display()));
+    }
+
+    let state = load_plugins_state(app_dir)?;
+    let was_enabled = plugin_enabled(&state, id);
+
+    let data_dir = plugin_data_dir(app_dir, id);
+    let data_meta = fs::symlink_metadata(&data_dir);
+    let data_exists = data_meta.is_ok();
+    let data_is_link = data_meta
+        .as_ref()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+
+    // purge 时的符号链接保护在任何写入发生前就生效：dry_run 与真实删除
+    // 都不会越过 app_dir/plugin-data 删除外部路径。
+    if purge_data && data_is_link {
+        return Err(format!(
+            "拒绝 purge 符号链接的 plugin-data（可能越过 app_dir/plugin-data）: {}",
+            data_dir.display()
+        ));
+    }
+
+    if dry_run {
+        // 零写入：只打印计划。
+        return Ok(serde_json::json!({
+            "ok": true,
+            "id": id,
+            "dry_run": true,
+            "removed_plugin": true,
+            "purged_data": false,
+            "disabled": was_enabled,
+            "target": target.to_string_lossy(),
+            "plugin_data": data_dir.to_string_lossy(),
+            "plugin_data_kept": true,
+            "plan": [
+                format!("删除插件目录: {}", target.display()),
+                if was_enabled {
+                    format!("从启用列表移除: {id}")
+                } else {
+                    format!("{id} 不在启用列表中，无需变更")
+                },
+                if purge_data {
+                    if data_is_link {
+                        format!(
+                            "拒绝 purge 符号链接的 plugin-data（可能越过 app_dir/plugin-data）: {}",
+                            data_dir.display()
+                        )
+                    } else if data_exists {
+                        format!("删除插件数据: {}", data_dir.display())
+                    } else {
+                        format!("plugin-data/{id} 不存在，无需删除")
+                    }
+                } else {
+                    format!("保留插件数据: {}", data_dir.display())
+                },
+            ],
+        }));
+    }
+
+    // 真实写入：先删插件目录，再停用，最后才按需 purge 数据。
+    remove_dir_no_follow(&target)?;
+    set_enabled(app_dir, id, false)?;
+
+    let mut purged = false;
+    if purge_data && data_exists {
+        // 符号链接情形已在上方拒绝；这里只删除真实的目录或文件。
+        let meta = data_meta.unwrap();
+        if meta.is_dir() {
+            remove_dir_no_follow(&data_dir)?;
+        } else {
+            fs::remove_file(&data_dir)
+                .map_err(|e| format!("无法删除 {}: {e}", data_dir.display()))?;
+        }
+        purged = true;
+    }
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "dry_run": false,
+        "removed_plugin": true,
+        "purged_data": purged,
+        "disabled": was_enabled,
+        "target": target.to_string_lossy(),
+        "plugin_data": data_dir.to_string_lossy(),
+        "plugin_data_kept": !purged,
+    }))
+}
+
 /// CLI entry for `runenote plugins …` and `runenote publish …`. `args` starts
 /// with the subcommand (`plugins` / `publish`); returns the process exit code.
 pub fn cli(args: &[String], app_dir: &Path) -> i32 {
@@ -1399,6 +1586,7 @@ fn cmd_plugins(args: &[String], app_dir: &Path, vault: &Path) -> i32 {
         "list" => cmd_list(rest, app_dir),
         "validate" => cmd_validate(rest, app_dir),
         "add" => cmd_add(rest, app_dir),
+        "remove" => cmd_remove(rest, app_dir),
         "test" => cmd_test(rest, app_dir, vault),
         "enable" => cmd_toggle(rest, app_dir, true),
         "disable" => cmd_toggle(rest, app_dir, false),
@@ -1569,6 +1757,59 @@ fn cmd_add(args: &[String], app_dir: &Path) -> i32 {
                     println!("✓ 已安装 {id} → {target}{suffix}");
                     if enable {
                         println!("已启用 {id}");
+                    }
+                }
+            }
+            0
+        }
+        Err(error) => error_exit(json, &error),
+    }
+}
+
+fn cmd_remove(args: &[String], app_dir: &Path) -> i32 {
+    let json = has_flag(args, "--json");
+    let dry_run = has_flag(args, "--dry-run");
+    let purge_data = has_flag(args, "--purge-data");
+    let Some(id) = positionals(args).first().copied() else {
+        return usage_error(
+            json,
+            "用法: runenote plugins remove <id> [--dry-run] [--purge-data] [--json]",
+        );
+    };
+    match remove_plugin(app_dir, id, dry_run, purge_data) {
+        Ok(value) => {
+            if json {
+                print_json(&value);
+            } else {
+                let id_v = value["id"].as_str().unwrap_or(id);
+                let removed = value["removed_plugin"].as_bool().unwrap_or(false);
+                let disabled = value["disabled"].as_bool().unwrap_or(false);
+                let purged = value["purged_data"].as_bool().unwrap_or(false);
+                if dry_run {
+                    println!("dry-run: 将移除插件 {id_v}");
+                    if let Some(plan) = value.get("plan").and_then(serde_json::Value::as_array) {
+                        for step in plan {
+                            if let Some(text) = step.as_str() {
+                                println!("  - {text}");
+                            }
+                        }
+                    }
+                    println!("（dry-run，未写入）");
+                } else if removed {
+                    println!("✓ 已移除插件 {id_v}");
+                    if disabled {
+                        println!("已从启用列表移除 {id_v}");
+                    } else {
+                        println!("{id_v} 未在启用列表中，无需变更");
+                    }
+                    if purge_data {
+                        if purged {
+                            println!("已删除 plugin-data/{id_v}");
+                        } else {
+                            println!("plugin-data/{id_v} 不存在，无需删除");
+                        }
+                    } else {
+                        println!("已保留 plugin-data/{id_v}");
                     }
                 }
             }
@@ -2904,5 +3145,357 @@ print(json.dumps({"ok": False, "error": "token=SUPERSECRET failed"}))
             cmd_plugins(&args(&["add", &source, "--force"]), &app, &app),
             0
         );
+    }
+
+    // --- plugins remove ----------------------------------------------------------
+
+    /// 安装一个可被 remove 的插件：插件目录 + 插件数据，并在启用列表中。
+    fn remove_fixture(app: &Path, id: &str, enabled: bool) -> (PathBuf, PathBuf) {
+        let dir = plugin_dir(app, id);
+        write(
+            &dir.join("plugin.json"),
+            &format!(
+                r#"{{"id":"{id}","name":"{id}","version":"0.1.0","api":1,"types":["recipe"]}}"#
+            ),
+        );
+        write(&dir.join("README.md"), "# Demo\n");
+        let data_dir = plugin_data_dir(app, id);
+        write(
+            &data_dir.join("config.json"),
+            r#"{"notebook":"03","keep":true}"#,
+        );
+        if enabled {
+            set_enabled(app, id, true).unwrap();
+        }
+        (dir, data_dir)
+    }
+
+    fn remove_args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect::<Vec<String>>()
+    }
+
+    #[test]
+    fn remove_dry_run_deletes_nothing_and_changes_no_state() {
+        let app = tmp("remove-dry-run");
+        let (dir, data_dir) = remove_fixture(&app, "demo", true);
+        assert!(plugin_enabled(&load_plugins_state(&app).unwrap(), "demo"));
+
+        let value = remove_plugin(&app, "demo", true, false).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["id"], "demo");
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["removed_plugin"], true);
+        assert_eq!(value["purged_data"], false);
+        assert_eq!(value["disabled"], true);
+        assert_eq!(value["plugin_data_kept"], true);
+
+        // 零写入：目录、数据、启用状态全部保留。
+        assert!(dir.join("plugin.json").is_file());
+        assert!(data_dir.join("config.json").is_file());
+        assert!(plugin_enabled(&load_plugins_state(&app).unwrap(), "demo"));
+
+        let args = remove_args(&["remove", "demo", "--dry-run", "--purge-data", "--json"]);
+        assert_eq!(cmd_plugins(&args, &app, &app), 0);
+        assert!(dir.join("plugin.json").is_file());
+        assert!(data_dir.join("config.json").is_file());
+    }
+
+    #[test]
+    fn remove_normal_deletes_plugin_disables_and_keeps_plugin_data() {
+        let app = tmp("remove-normal");
+        let (dir, data_dir) = remove_fixture(&app, "demo", true);
+
+        let value = remove_plugin(&app, "demo", false, false).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["id"], "demo");
+        assert_eq!(value["dry_run"], false);
+        assert_eq!(value["removed_plugin"], true);
+        assert_eq!(value["purged_data"], false);
+        assert_eq!(value["disabled"], true);
+        assert_eq!(value["plugin_data_kept"], true);
+
+        assert!(!dir.exists(), "插件目录应被删除");
+        assert!(
+            data_dir.join("config.json").is_file(),
+            "plugin-data 应被保留"
+        );
+        let state = load_plugins_state(&app).unwrap();
+        assert!(!plugin_enabled(&state, "demo"), "应从启用列表移除");
+        assert!(state.enabled.is_empty(), "{state:?}");
+
+        // 非 json 退出码为 0。
+        assert_eq!(
+            cmd_plugins(&remove_args(&["remove", "other-enabled"]), &app, &app),
+            1
+        );
+    }
+
+    #[test]
+    fn remove_unenabled_plugin_still_disables_field_false() {
+        let app = tmp("remove-not-enabled");
+        remove_fixture(&app, "demo", false);
+        assert!(!plugin_enabled(&load_plugins_state(&app).unwrap(), "demo"));
+
+        let value = remove_plugin(&app, "demo", false, false).unwrap();
+        assert_eq!(value["disabled"], false);
+        assert_eq!(value["removed_plugin"], true);
+        assert!(!dir_exists(&plugins_dir(&app).join("demo")));
+    }
+
+    fn dir_exists(path: &Path) -> bool {
+        fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+    }
+
+    #[test]
+    fn remove_purge_data_deletes_only_matching_plugin_data() {
+        let app = tmp("remove-purge");
+        let (dir, data_dir) = remove_fixture(&app, "demo", true);
+        // 另一个插件的数据必须保留。
+        let (_, other_data) = remove_fixture(&app, "other", true);
+        set_enabled(&app, "other", true).unwrap();
+
+        let value = remove_plugin(&app, "demo", false, true).unwrap();
+        assert_eq!(value["purged_data"], true);
+        assert_eq!(value["removed_plugin"], true);
+        assert_eq!(value["disabled"], true);
+
+        assert!(!dir.exists());
+        assert!(!data_dir.exists(), "purge-data 应删掉对应的 plugin-data");
+        assert!(
+            other_data.join("config.json").is_file(),
+            "其他插件的 plugin-data 应保留"
+        );
+        let state = load_plugins_state(&app).unwrap();
+        assert_eq!(state.enabled, vec!["other"]);
+    }
+
+    #[test]
+    fn remove_without_purge_data_keeps_data_dir() {
+        let app = tmp("remove-keep-data");
+        let (_dir, data_dir) = remove_fixture(&app, "demo", true);
+        remove_plugin(&app, "demo", false, false).unwrap();
+        assert!(data_dir.join("config.json").is_file());
+    }
+
+    #[test]
+    fn remove_purge_data_missing_data_dir_is_ok() {
+        let app = tmp("remove-purge-no-data");
+        let dir = plugin_dir(&app, "demo");
+        write(
+            &dir.join("plugin.json"),
+            r#"{"id":"demo","api":1,"types":["recipe"]}"#,
+        );
+        set_enabled(&app, "demo", true).unwrap();
+        let value = remove_plugin(&app, "demo", false, true).unwrap();
+        assert_eq!(value["purged_data"], false);
+        assert_eq!(value["removed_plugin"], true);
+        assert_eq!(value["disabled"], true);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn remove_illegal_ids_rejected() {
+        let app = tmp("remove-illegal-id");
+        for bad in ["..", ".", "../evil", "a/b", "a\\b", ".hidden", "x/y/z"] {
+            let err = remove_plugin(&app, bad, false, false).unwrap_err();
+            assert!(
+                err.contains("非法插件 id") || err.contains("id 不安全"),
+                "{bad}: {err}"
+            );
+        }
+        assert!(!plugins_dir(&app).exists());
+    }
+
+    #[test]
+    fn remove_missing_plugin_returns_clear_error() {
+        let app = tmp("remove-missing");
+        let err = remove_plugin(&app, "nope", false, false).unwrap_err();
+        assert!(err.contains("找不到插件目录"), "{err}");
+        assert!(!plugins_dir(&app).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_refuses_target_symlink_without_escaping() {
+        let app = tmp("remove-target-link");
+        let outside = tmp("remove-target-outside");
+        write(&outside.join("secret.txt"), "sensitive\n");
+
+        let root = plugins_dir(&app);
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("demo");
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+
+        for purge in [false, true] {
+            let err = remove_plugin(&app, "demo", false, purge).unwrap_err();
+            assert!(err.contains("符号链接"), "{err}");
+            assert!(outside.join("secret.txt").is_file(), "外部目录未被碰");
+        }
+        // dry-run 同样拒绝，零写入。
+        let err = remove_plugin(&app, "demo", true, true).unwrap_err();
+        assert!(err.contains("符号链接"), "{err}");
+        assert!(target.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_purge_refuses_plugin_data_symlink_without_escaping() {
+        let app = tmp("remove-data-link");
+        let outside = tmp("remove-data-outside");
+        fs::create_dir_all(&outside.join("deep")).unwrap();
+        write(&outside.join("secret.txt"), "sensitive\n");
+
+        let dir = plugin_dir(&app, "demo");
+        write(
+            &dir.join("plugin.json"),
+            r#"{"id":"demo","api":1,"types":["recipe"]}"#,
+        );
+        // plugin-data/demo -> 外部目录（父目录先存在，模拟真实环境）
+        fs::create_dir_all(plugin_data_dir(&app, "demo").parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &plugin_data_dir(&app, "demo")).unwrap();
+
+        // dry-run + purge 也会在任何写入前拒绝：目录、链接、外部目录全不动。
+        let err = remove_plugin(&app, "demo", true, true).unwrap_err();
+        assert!(err.contains("符号链接"), "{err}");
+        assert!(dir.join("plugin.json").is_file());
+        assert!(
+            plugin_data_dir(&app, "demo")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(outside.join("secret.txt").is_file());
+
+        // 不 purge 时：插件目录被删除，符号链接本身和外部目录都保留。
+        let value = remove_plugin(&app, "demo", false, false).unwrap();
+        assert_eq!(value["removed_plugin"], true);
+        assert_eq!(value["purged_data"], false);
+        assert!(!dir.exists());
+        assert!(
+            plugin_data_dir(&app, "demo")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(outside.join("secret.txt").is_file());
+        assert!(outside.join("deep").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_purge_data_refuses_symlinked_plugin_data_without_escaping() {
+        let app = tmp("remove-data-purge");
+        let outside = tmp("remove-data-purge-outside");
+        fs::create_dir_all(&outside.join("deep")).unwrap();
+        write(&outside.join("secret.txt"), "sensitive\n");
+
+        let dir = plugin_dir(&app, "demo");
+        write(
+            &dir.join("plugin.json"),
+            r#"{"id":"demo","api":1,"types":["recipe"]}"#,
+        );
+        fs::create_dir_all(plugin_data_dir(&app, "demo").parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &plugin_data_dir(&app, "demo")).unwrap();
+
+        // purge 时：在删掉插件目录前就拒绝，零写入。
+        let err = remove_plugin(&app, "demo", false, true).unwrap_err();
+        assert!(err.contains("符号链接"), "{err}");
+        assert!(dir.join("plugin.json").is_file(), "插件目录未被删除");
+        assert!(
+            plugin_data_dir(&app, "demo")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(outside.join("secret.txt").is_file());
+        assert!(outside.join("deep").is_dir());
+
+        // 启用状态也不应被变更。
+        let state = load_plugins_state(&app).unwrap();
+        assert!(!plugin_enabled(&state, "demo"));
+    }
+
+    #[test]
+    fn remove_json_output_fields() {
+        let app = tmp("remove-json");
+        let (_, data_dir) = remove_fixture(&app, "demo", true);
+
+        let value = remove_plugin(&app, "demo", false, true).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["id"], "demo");
+        assert_eq!(value["dry_run"], false);
+        assert_eq!(value["removed_plugin"], true);
+        assert_eq!(value["purged_data"], true);
+        assert_eq!(value["disabled"], true);
+
+        // 失败也走非零退出码（CLI 层会把错误渲染为 json 载体）。
+        assert_eq!(
+            cmd_plugins(&remove_args(&["remove", "demo", "--json"]), &app, &app),
+            1
+        );
+        assert_eq!(
+            cmd_plugins(&remove_args(&["remove", "../evil", "--json"]), &app, &app),
+            1
+        );
+        assert!(!dir_exists(&plugins_dir(&app).join("demo")));
+        // purge 了，数据目录也不在了。
+        assert!(!data_dir.exists());
+    }
+
+    #[test]
+    fn remove_repeated_returns_clear_error() {
+        let app = tmp("remove-repeat");
+        remove_fixture(&app, "demo", true);
+        assert_eq!(cmd_plugins(&remove_args(&["remove", "demo"]), &app, &app), 0);
+        // 重复移除：目标不存在，清晰错误且非零。
+        assert_eq!(
+            cmd_plugins(&remove_args(&["remove", "demo"]), &app, &app),
+            1
+        );
+        let err = remove_plugin(&app, "demo", false, false).unwrap_err();
+        assert!(err.contains("找不到插件目录"), "{err}");
+        // 幂等于状态层面：启用列表里不再出现 demo。
+        let state = load_plugins_state(&app).unwrap();
+        assert!(!plugin_enabled(&state, "demo"));
+    }
+
+    #[test]
+    fn remove_does_not_touch_unrelated_plugins() {
+        let app = tmp("remove-unrelated");
+        remove_fixture(&app, "alpha", true);
+        remove_fixture(&app, "beta", true);
+        let state_before = load_plugins_state(&app).unwrap();
+        assert_eq!(state_before.enabled, vec!["alpha", "beta"]);
+
+        remove_plugin(&app, "alpha", false, false).unwrap();
+
+        let state = load_plugins_state(&app).unwrap();
+        assert_eq!(state.enabled, vec!["beta"]);
+        assert!(plugin_dir(&app, "beta").join("plugin.json").is_file());
+        assert!(
+            plugin_data_dir(&app, "beta")
+                .join("config.json")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn cmd_remove_usage_and_exit_codes() {
+        let app = tmp("remove-cli");
+        let args = remove_args;
+        assert_eq!(cmd_plugins(&args(&["remove"]), &app, &app), 2);
+        assert_eq!(
+            cmd_plugins(&args(&["remove", "nope", "--json"]), &app, &app),
+            1
+        );
+        remove_fixture(&app, "demo", true);
+        assert_eq!(
+            cmd_plugins(&args(&["remove", "demo", "--json"]), &app, &app),
+            0
+        );
+        assert!(!plugins_dir(&app).join("demo").exists());
     }
 }

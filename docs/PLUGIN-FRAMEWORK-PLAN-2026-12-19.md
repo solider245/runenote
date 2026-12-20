@@ -169,6 +169,7 @@ core 调用插件时：
   - `runenote plugins list [--json]`
   - `runenote plugins validate <dir|id>`
   - `runenote plugins add <dir> [--dry-run] [--enable] [--force]`（校验源目录 `plugin.json`，按 manifest `id` 复制到 `app_dir/plugins/<id>/`，源目录名不必与 id 相同；跳过 `.git`/`plugin-data`/缓存；默认拒绝覆盖，`--force` 才替换；`--dry-run` 只打印计划不写入；`--enable` 复制成功后写 `plugins.json` 启用。源目录符号链接会被拒绝，目标永远在 `app_dir/plugins/` 内）
+  - `runenote plugins remove <id> [--dry-run] [--purge-data] [--json]`（删除 `app_dir/plugins/<id>` 并把该 id 从 `plugins.json` 启用列表移除；默认**保留** `app_dir/plugin-data/<id>`，只有 `--purge-data` 才删除对应的插件数据；id 必须是单段安全名，目标不存在时返回清晰错误并退出非零；目标或 `plugin-data/<id>` 为符号链接时不跟随，拒绝可能越出 `app_dir` 的删除；`--dry-run` 做全部校验并打印计划，零写入）
   - `runenote plugins test <id> [--dry-run]`（用 fixture 输入跑协议、校验输出）
   - `runenote plugins enable|disable <id>`
   - `runenote publish <id> <note-path> [--dry-run]`

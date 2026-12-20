@@ -13,6 +13,7 @@ mod acceptance_tests;
 mod smoke_tests;
 mod capture;
 mod check;
+mod conflicts;
 mod daily;
 mod git;
 mod init;
@@ -35,9 +36,9 @@ mod view;
 fn help_text() -> String {
     format!(
         "RuneNote {ver} — local-first Markdown notes with AI, MCP and skills\n\n\
-USAGE:\n  runenote [--vault <path>]\n  runenote sync [--vault <path>] [--json]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n  runenote capture [--vault <dir>] [--file <rel>] [--json] [text...]\n  runenote check-note [--vault <dir>] [--json] [--all | <rel>...]\n\n\
+USAGE:\n  runenote [--vault <path>]\n  runenote sync [--vault <path>] [--json]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n  runenote capture [--vault <dir>] [--file <rel>] [--json] [--clipboard] [text...]\n  runenote check-note [--vault <dir>] [--json] [--all | <rel>...]\n  runenote conflicts [--vault <dir>] [--json]\n\n\
 OPTIONS:\n  --vault <path>   open a vault directory (created only if it is the default vault)\n  -V, --version    print version and exit\n  -h, --help       print this help and exit\n\n\
-SUBCOMMANDS:\n  sync             run one sync now (Hub/S3, no window); see `runenote sync --help`\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  capture          quick-capture text into a vault note (no window); see `runenote capture --help`\n  check-note       按 kind 检查笔记的 AI-first 协议提示（只提示不阻止，no window）\n  init             prepare the vault + app dir (idempotent, no secrets); see `runenote init --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / add / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
+SUBCOMMANDS:\n  sync             run one sync now (Hub/S3, no window); see `runenote sync --help`\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  capture          quick-capture text (or --clipboard) into a vault note (no window); see `runenote capture --help`\n  check-note       按 kind 检查笔记的 AI-first 协议提示（只提示不阻止，no window）\n  conflicts        只读列出本地同步冲突副本（不删除，no window）；see `runenote conflicts --help`\n  init             prepare the vault + app dir (idempotent, no secrets); see `runenote init --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / add / remove / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
 ENVIRONMENT:\n  RUNENOTE_APP_DIR  app data directory (config.json / mcp.json / skills / bin)\n  RUNENOTE_VAULT    default vault path when --vault is not given\n  RUNENOTE_HUB_TOKEN / RUNENOTE_HUB_DATA  defaults for `runenote serve` and Hub sync\n\n\
 DEV:\n  --scene <name> --snap <png>   render a headless scene (debug builds)\n",
         ver = state::APP_VERSION
@@ -86,6 +87,11 @@ fn sync_cli_requested(args: &[String]) -> bool {
 /// True when the first argument is `check-note` (after [`normalize_global_vault`]).
 fn check_cli_requested(args: &[String]) -> bool {
     args.first().map(String::as_str) == Some("check-note")
+}
+
+/// True when the first argument is `conflicts` (after [`normalize_global_vault`]).
+fn conflicts_cli_requested(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("conflicts")
 }
 
 /// Move leading global `--vault <path>` / `--vault=<path>` flags behind the
@@ -171,6 +177,10 @@ fn main() {
     // `check-note …` is headless too: hints only, no window, no single-instance lock.
     if check_cli_requested(&args) {
         std::process::exit(check::cli(&args[1..], &state::app_dir()));
+    }
+    // `conflicts …` is a read-only listing: no window, no single-instance lock.
+    if conflicts_cli_requested(&args) {
+        std::process::exit(conflicts::cli(&args[1..], &state::app_dir()));
     }
     if handle_cli_meta(&args) {
         return;
@@ -279,6 +289,8 @@ mod tests {
         assert!(h.contains("--vault"));
         assert!(h.contains("--version"));
         assert!(h.contains("init"));
+        assert!(h.contains("conflicts"));
+        assert!(h.contains("capture") && h.contains("--clipboard"));
     }
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -331,6 +343,17 @@ mod tests {
         let normalized =
             crate::normalize_global_vault(&args(&["--vault", "/tmp/v", "check-note", "--all"]));
         assert!(crate::check_cli_requested(&normalized));
+        let normalized =
+            crate::normalize_global_vault(&args(&["--vault", "/tmp/v", "conflicts", "--json"]));
+        assert!(crate::conflicts_cli_requested(&normalized));
+        // capture's fast path keeps working after normalization (and with --clipboard).
+        let normalized = crate::normalize_global_vault(&args(&[
+            "--vault",
+            "/tmp/v",
+            "capture",
+            "--clipboard",
+        ]));
+        assert!(crate::capture_cli_requested(&normalized));
 
         // A bare vault flag is not a subcommand request.
         let normalized = crate::normalize_global_vault(&args(&["--vault", "/tmp/v"]));
@@ -338,5 +361,7 @@ mod tests {
         assert!(!crate::plugin_cli_requested(&normalized));
         assert!(!crate::init_cli_requested(&normalized));
         assert!(!crate::check_cli_requested(&normalized));
+        assert!(!crate::conflicts_cli_requested(&normalized));
+        assert!(!crate::capture_cli_requested(&normalized));
     }
 }

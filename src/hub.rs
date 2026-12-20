@@ -22,8 +22,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -42,9 +42,13 @@ pub const DATA_ENV: &str = "RUNENOTE_HUB_DATA";
 
 const META_DIR: &str = ".runenote";
 const STATE_FILE: &str = "state.json";
+const JOURNAL_FILE: &str = "journal.log";
 const HISTORY_DIR: &str = "history";
 /// Only the newest `HISTORY_KEEP` history directories are retained.
 const HISTORY_KEEP: u64 = 200;
+/// Fold the append-only journal into `state.json` after this many records. Bounds both the
+/// replay work at startup and the journal size; one snapshot is O(state), not O(note).
+const SNAPSHOT_EVERY: u64 = 256;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const MAX_HEADERS: usize = 100;
 const SSE_POLL_MS: u64 = 250;
@@ -156,11 +160,34 @@ pub fn history_dir(root: &Path, seq: u64) -> PathBuf {
     root.join(META_DIR).join(HISTORY_DIR).join(seq.to_string())
 }
 
-pub fn load_store(root: &Path) -> HubStore {
-    fs::read_to_string(state_path(root))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+pub fn journal_path(root: &Path) -> PathBuf {
+    root.join(META_DIR).join(JOURNAL_FILE)
+}
+
+/// One line of `.runenote/journal.log`. `Snapshot` is the baseline written whenever the
+/// journal is folded into `state.json`; `Entry` records one PUT/DELETE after it. Replaying
+/// the file in order rebuilds the same [`HubStore`] as the in-memory one, so an acknowledged
+/// write survives a crash even when the periodic snapshot never ran.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum JournalRecord {
+    Snapshot { store: HubStore },
+    Entry { seq: u64, path: String, file: HubFile },
+}
+
+/// Open append handle plus the number of records written since the last snapshot.
+struct Persist {
+    file: Option<fs::File>,
+    entries: u64,
+    /// A failed append could not be truncated or snapshotted; no new record may be
+    /// appended until a snapshot succeeds again.
+    broken: bool,
+}
+
+/// Everything the server guards with one mutex: the authoritative map and its journal.
+struct HubState {
+    store: HubStore,
+    persist: Persist,
 }
 
 fn save_store(root: &Path, s: &HubStore) -> Result<(), String> {
@@ -168,7 +195,89 @@ fn save_store(root: &Path, s: &HubStore) -> Result<(), String> {
     atomic_write(&state_path(root), text.as_bytes()).map_err(|e| format!("写入 state.json 失败: {e}"))
 }
 
-fn prune_history(root: &Path, seq: u64) {
+/// True when the data directory still holds note/attachment files (outside `.runenote`).
+fn has_note_files(root: &Path) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = fs::read_dir(&dir) else { continue };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // file_type() does not follow symlinks, so a link loop cannot trap the walk.
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                if name != META_DIR {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+            if name.ends_with(".md") || sync::is_asset_rel(&rel) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Load the last `state.json` snapshot, then replay `journal.log` on top. Records that are
+/// already covered by the snapshot are skipped, so a crash between the snapshot and the
+/// journal truncation is harmless. A torn final line (crash mid-append) is dropped: that
+/// write was never acknowledged. If neither source gives a trustworthy baseline but notes
+/// exist on disk, this errors instead of silently starting empty (which would orphan them);
+/// a missing state and an empty journal in a fresh directory is a normal empty hub.
+fn recover_store(root: &Path) -> Result<HubStore, String> {
+    let snapshot = fs::read_to_string(state_path(root))
+        .ok()
+        .and_then(|text| serde_json::from_str::<HubStore>(&text).ok());
+    let mut complete = snapshot.is_some();
+    let mut store = snapshot.unwrap_or_default();
+    let raw = fs::read(journal_path(root)).unwrap_or_default();
+    let text = String::from_utf8_lossy(&raw);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    for (i, line) in lines.iter().enumerate() {
+        let last = i + 1 == lines.len();
+        let rec: JournalRecord = match serde_json::from_str(line) {
+            Ok(rec) => rec,
+            Err(_) if last => break,
+            Err(e) => return Err(format!("journal.log 第 {} 行损坏: {e}", i + 1)),
+        };
+        match rec {
+            JournalRecord::Snapshot { store: snap } => {
+                // A stale snapshot (older than state.json) must never rewind the store.
+                if snap.seq >= store.seq {
+                    store = snap;
+                    complete = true;
+                }
+            }
+            JournalRecord::Entry { seq, path, file } => {
+                if seq <= store.seq {
+                    continue;
+                }
+                if seq != store.seq + 1 {
+                    if last {
+                        break;
+                    }
+                    return Err(format!("journal.log 在 seq {seq} 处不连续（当前 {}）", store.seq));
+                }
+                store.seq = seq;
+                store.files.insert(path, file);
+                complete = true;
+            }
+        }
+    }
+    if !complete && has_note_files(root) {
+        return Err(
+            "state.json 与 journal.log 都无法恢复 Hub 状态，但数据目录里还有笔记；请从备份恢复 .runenote/state.json"
+                .into(),
+        );
+    }
+    Ok(store)
+}
+
+/// Full history prune, used on open to clean up anything an interrupted run or an older
+/// version left behind.
+fn prune_history_full(root: &Path, seq: u64) {
     let Some(cut) = seq.checked_sub(HISTORY_KEEP) else { return };
     if cut == 0 {
         return;
@@ -184,6 +293,17 @@ fn prune_history(root: &Path, seq: u64) {
     }
 }
 
+/// Steady-state prune: every mutation creates exactly one history directory, so dropping
+/// the one that just left the retention window keeps the same 200 newest dirs without
+/// re-reading the whole directory on every PUT.
+fn prune_history_step(root: &Path, seq: u64) {
+    let Some(old) = seq.checked_sub(HISTORY_KEEP) else { return };
+    if old == 0 {
+        return;
+    }
+    let _ = fs::remove_dir_all(history_dir(root, old));
+}
+
 // ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
@@ -191,25 +311,45 @@ fn prune_history(root: &Path, seq: u64) {
 pub struct HubServer {
     pub root: PathBuf,
     token: String,
-    store: Mutex<HubStore>,
+    state: Mutex<HubState>,
     stop: AtomicBool,
+    /// Address the accept loop blocks on; shutdown dials it once to wake the loop.
+    wake_addr: OnceLock<String>,
+    /// Full `state.json` snapshots written since this server opened (tests/perf).
+    snapshots: AtomicU64,
 }
 
 impl HubServer {
-    /// Open (or create) the data directory and load `.runenote/state.json`.
+    /// Open (or create) the data directory, replay `.runenote/journal.log` over
+    /// `.runenote/state.json`, and establish a fresh journal baseline.
     pub fn open(root: &Path, token: &str) -> Result<Arc<Self>, String> {
         let token = token.trim();
         if token.is_empty() {
             return Err("serve 需要 --token（或环境变量 RUNENOTE_HUB_TOKEN）".into());
         }
         fs::create_dir_all(root).map_err(|e| format!("创建数据目录失败: {e}"))?;
-        let store = load_store(root);
-        Ok(Arc::new(Self {
+        let store = recover_store(root)?;
+        let seq = store.seq;
+        let journal_exists = fs::metadata(journal_path(root)).map(|m| m.len() > 0).unwrap_or(false);
+        let server = Arc::new(Self {
             root: root.to_path_buf(),
             token: token.to_string(),
-            store: Mutex::new(store),
+            state: Mutex::new(HubState {
+                store,
+                persist: Persist { file: None, entries: 0, broken: false },
+            }),
             stop: AtomicBool::new(false),
-        }))
+            wake_addr: OnceLock::new(),
+            snapshots: AtomicU64::new(0),
+        });
+        // Fold anything replayed above into a snapshot so the journal always starts with a
+        // complete baseline. A brand-new empty hub writes nothing.
+        if journal_exists || seq > 0 {
+            let mut state = server.state.lock().map_err(|_| "state lock poisoned".to_string())?;
+            server.compact_locked(&mut state)?;
+        }
+        prune_history_full(root, seq);
+        Ok(server)
     }
 
     pub fn token(&self) -> &str {
@@ -218,67 +358,104 @@ impl HubServer {
 
     /// `(seq, live notes)` read under one lock so `/health` cannot report a torn pair.
     pub fn stats(&self) -> (u64, usize) {
-        match self.store.lock() {
-            Ok(s) => (s.seq, s.files.values().filter(|f| !f.deleted).count()),
+        match self.state.lock() {
+            Ok(s) => (s.store.seq, s.store.files.values().filter(|f| !f.deleted).count()),
             Err(_) => (0, 0),
         }
     }
 
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        // Wake the blocking accept loop with one throwaway connection.
+        if let Some(addr) = self.wake_addr.get() {
+            let _ = TcpStream::connect(addr);
+        }
+        self.flush();
+    }
+
+    /// Number of full `state.json` snapshots written so far (tests/perf diagnostics).
+    #[cfg(test)]
+    pub fn snapshot_count(&self) -> u64 {
+        self.snapshots.load(Ordering::Relaxed)
     }
 
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
     }
 
-    /// Write `rel` with `bytes`, bump the seq, snapshot history, persist state.
+    /// Write `rel` with `bytes`, bump the seq, snapshot history, append to the journal.
     pub fn put_note(&self, rel: &str, bytes: &[u8]) -> Result<u64, String> {
         if bytes.len() > MAX_BODY {
             return Err("正文过大".into());
         }
-        let mut store = self.store.lock().map_err(|_| "state lock poisoned".to_string())?;
+        let mut state = self.state.lock().map_err(|_| "state lock poisoned".to_string())?;
+        self.ensure_writable(&mut state)?;
         let path = self.root.join(rel);
         atomic_write(&path, bytes).map_err(|e| format!("写入 {rel} 失败: {e}"))?;
-        let seq = store.seq + 1;
-        store.seq = seq;
-        store.files.insert(
-            rel.to_string(),
-            HubFile {
-                seq,
-                mtime: sync::now_secs(),
-                deleted: false,
-                sha256: sync::sha256_hex(bytes),
-                size: bytes.len() as u64,
-            },
-        );
+        let seq = state.store.seq + 1;
+        let file = HubFile {
+            seq,
+            mtime: sync::now_secs(),
+            deleted: false,
+            sha256: sync::sha256_hex(bytes),
+            size: bytes.len() as u64,
+        };
+        // History first: a failure must not leave a seq gap that the journal cannot replay.
         self.record_history(seq, rel, Some(bytes), false)?;
-        save_store(&self.root, &store)?;
-        prune_history(&self.root, seq);
+        let previous = state.store.files.insert(rel.to_string(), file.clone());
+        state.store.seq = seq;
+        if let Err(e) = self.append_locked(&mut state, seq, rel, file) {
+            // The record never became durable: undo the in-memory bump so the next
+            // attempt reuses the same seq (no journal gap).
+            state.store.seq = seq - 1;
+            match previous {
+                Some(f) => {
+                    state.store.files.insert(rel.to_string(), f);
+                }
+                None => {
+                    state.store.files.remove(rel);
+                }
+            }
+            return Err(e);
+        }
+        prune_history_step(&self.root, seq);
         Ok(seq)
     }
 
     /// Tombstone `rel`. Idempotent: if the path is unknown and already absent nothing bumps.
     pub fn delete_note(&self, rel: &str) -> Result<u64, String> {
-        let mut store = self.store.lock().map_err(|_| "state lock poisoned".to_string())?;
+        let mut state = self.state.lock().map_err(|_| "state lock poisoned".to_string())?;
+        self.ensure_writable(&mut state)?;
         let path = self.root.join(rel);
         let existing = fs::read(&path).ok();
-        let live = store.files.get(rel).map(|f| !f.deleted).unwrap_or(false);
+        let live = state.store.files.get(rel).map(|f| !f.deleted).unwrap_or(false);
         if existing.is_none() && !live {
-            return Ok(store.seq);
+            return Ok(state.store.seq);
         }
+        let seq = state.store.seq + 1;
+        let file =
+            HubFile { seq, mtime: sync::now_secs(), deleted: true, sha256: String::new(), size: 0 };
+        self.record_history(seq, rel, existing.as_deref(), true)?;
+        let previous = state.store.files.insert(rel.to_string(), file.clone());
+        state.store.seq = seq;
+        if let Err(e) = self.append_locked(&mut state, seq, rel, file) {
+            state.store.seq = seq - 1;
+            match previous {
+                Some(f) => {
+                    state.store.files.insert(rel.to_string(), f);
+                }
+                None => {
+                    state.store.files.remove(rel);
+                }
+            }
+            return Err(e);
+        }
+        // Only remove the file once the tombstone is durable: a crash in between leaves an
+        // extra file (hidden by the tombstone), never a live entry with a missing file.
         if existing.is_some() {
             let _ = fs::remove_file(&path);
         }
-        let seq = store.seq + 1;
-        store.seq = seq;
-        store.files.insert(
-            rel.to_string(),
-            HubFile { seq, mtime: sync::now_secs(), deleted: true, sha256: String::new(), size: 0 },
-        );
-        self.record_history(seq, rel, existing.as_deref(), true)?;
-        save_store(&self.root, &store)?;
-        prune_history(&self.root, seq);
+        prune_history_step(&self.root, seq);
         Ok(seq)
     }
 
@@ -286,15 +463,16 @@ impl HubServer {
     /// are only included when `include_assets` is set (old clients keep seeing `.md` only),
     /// and their `content` stays `None`: binary bodies go through `GET /api/note`.
     pub fn changes_since(&self, since: u64, include_assets: bool) -> (u64, Vec<HubChange>) {
-        let Ok(store) = self.store.lock() else { return (0, Vec::new()) };
-        let mut items: Vec<(String, HubFile)> = store
+        let Ok(state) = self.state.lock() else { return (0, Vec::new()) };
+        let mut items: Vec<(String, HubFile)> = state
+            .store
             .files
             .iter()
             .filter(|(p, f)| f.seq > since && (include_assets || !sync::is_asset_rel(p)))
             .map(|(p, f)| (p.clone(), f.clone()))
             .collect();
-        let seq = store.seq;
-        drop(store);
+        let seq = state.store.seq;
+        drop(state);
         items.sort_by(|a, b| a.1.seq.cmp(&b.1.seq).then_with(|| a.0.cmp(&b.0)));
         let changes = items
             .into_iter()
@@ -312,11 +490,11 @@ impl HubServer {
 
     /// Current bytes of a live note or attachment.
     pub fn note_bytes(&self, rel: &str) -> Option<Vec<u8>> {
-        let store = self.store.lock().ok()?;
-        if store.files.get(rel).map(|f| f.deleted).unwrap_or(true) {
+        let state = self.state.lock().ok()?;
+        if state.store.files.get(rel).map(|f| f.deleted).unwrap_or(true) {
             return None;
         }
-        drop(store);
+        drop(state);
         fs::read(self.root.join(rel)).ok()
     }
 
@@ -334,6 +512,113 @@ impl HubServer {
         });
         atomic_write(&dir.join("event.json"), event.to_string().as_bytes())
             .map_err(|e| format!("写入历史事件失败: {e}"))
+    }
+
+    /// Refuse to append after an unrecoverable journal error until a snapshot succeeds.
+    fn ensure_writable(&self, state: &mut HubState) -> Result<(), String> {
+        if state.persist.broken {
+            self.compact_locked(state)?;
+        }
+        Ok(())
+    }
+
+    /// Append one mutation to `journal.log`, snapshotting instead when the journal grew
+    /// enough (or when the append itself failed and a snapshot is the safe fallback).
+    fn append_locked(&self, state: &mut HubState, seq: u64, rel: &str, file: HubFile) -> Result<(), String> {
+        let record = JournalRecord::Entry { seq, path: rel.to_string(), file };
+        let mut line = serde_json::to_string(&record).map_err(|e| e.to_string())?;
+        line.push('\n');
+        if state.persist.file.is_none() {
+            state.persist.file = Some(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(journal_path(&self.root))
+                    .map_err(|e| format!("打开 journal.log 失败: {e}"))?,
+            );
+        }
+        let before = state
+            .persist
+            .file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let written = state
+            .persist
+            .file
+            .as_mut()
+            .map(|f| f.write_all(line.as_bytes()).and_then(|()| f.flush()))
+            .unwrap_or_else(|| Err(std::io::Error::other("journal.log 未打开")));
+        match written {
+            Ok(()) => {
+                state.persist.entries += 1;
+                if state.persist.entries >= SNAPSHOT_EVERY {
+                    // The entry is already durable in the journal; a failed compaction only
+                    // means we retry on the next write.
+                    let _ = self.compact_locked(state);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // Drop a torn tail before anything can be appended after it.
+                let clean =
+                    state.persist.file.as_mut().map(|f| f.set_len(before).is_ok()).unwrap_or(false);
+                // A snapshot also makes this record durable, so the caller may still ack.
+                match self.compact_locked(state) {
+                    Ok(()) => Ok(()),
+                    Err(e2) => {
+                        if !clean {
+                            state.persist.broken = true;
+                        }
+                        Err(format!("journal 追加失败: {e}; 快照失败: {e2}"))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Write `state.json` and restart the journal with a snapshot baseline. Called
+    /// periodically, on open and on a clean shutdown; a crash skips it and the journal is
+    /// replayed instead.
+    fn compact_locked(&self, state: &mut HubState) -> Result<(), String> {
+        let snapshot = JournalRecord::Snapshot { store: state.store.clone() };
+        let mut text = serde_json::to_string(&snapshot).map_err(|e| e.to_string())?;
+        text.push('\n');
+        save_store(&self.root, &state.store)?;
+        // Close the append handle first: Windows refuses to replace an open file.
+        state.persist.file = None;
+        let path = journal_path(&self.root);
+        if let Err(e) = atomic_write(&path, text.as_bytes()) {
+            state.persist.file = fs::OpenOptions::new().append(true).open(&path).ok();
+            return Err(format!("写入 journal.log 失败: {e}"));
+        }
+        state.persist.file = Some(
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|e| format!("重新打开 journal.log 失败: {e}"))?,
+        );
+        state.persist.entries = 0;
+        state.persist.broken = false;
+        self.snapshots.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Fold pending journal records into `state.json` (clean shutdown / drop only).
+    fn flush(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.persist.entries > 0 {
+                let _ = self.compact_locked(&mut state);
+            }
+        }
+    }
+}
+
+impl Drop for HubServer {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -353,6 +638,15 @@ impl ServerHandle {
         let server = HubServer::open(root, token)?;
         let listener = TcpListener::bind(bind).map_err(|e| format!("绑定 {bind} 失败: {e}"))?;
         let local = listener.local_addr().map_err(|e| e.to_string())?;
+        // A wildcard bind cannot be dialed directly; wake through loopback instead.
+        let wake = if !local.ip().is_unspecified() {
+            local.to_string()
+        } else if local.is_ipv4() {
+            format!("127.0.0.1:{}", local.port())
+        } else {
+            format!("[::1]:{}", local.port())
+        };
+        let _ = server.wake_addr.set(wake);
         let srv = Arc::clone(&server);
         let join = std::thread::spawn(move || accept_loop(listener, srv));
         Ok(Self {
@@ -384,7 +678,9 @@ impl Drop for ServerHandle {
 }
 
 fn accept_loop(listener: TcpListener, srv: Arc<HubServer>) {
-    let _ = listener.set_nonblocking(true);
+    // Blocking accept: an HTTP client waits for the handshake, so polling every 20 ms
+    // added up to that much latency per request. `shutdown()` dials the listener once
+    // to wake this loop instead.
     loop {
         if srv.stopped() {
             break;
@@ -392,11 +688,11 @@ fn accept_loop(listener: TcpListener, srv: Arc<HubServer>) {
         match listener.accept() {
             Ok((stream, _peer)) => {
                 let _ = stream.set_nonblocking(false);
+                if srv.stopped() {
+                    break;
+                }
                 let srv = Arc::clone(&srv);
                 std::thread::spawn(move || handle_conn(stream, srv));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
             }
             Err(_) => break,
         }
@@ -969,8 +1265,12 @@ impl HubClient {
         // and simply keep returning `.md` changes.
         let url = format!("{}/api/notes?since={since}&include_assets=1", self.base);
         let resp = self.auth(self.agent.get(&url)).call().map_err(http_err("/api/notes"))?;
-        let text = resp.into_string().map_err(|e| format!("/api/notes 读取失败: {e}"))?;
-        serde_json::from_str(&text).map_err(|e| format!("/api/notes 解析失败: {e}"))
+        // `into_string()` refuses bodies over 10 MiB; a large vault's delta inlines every
+        // changed note and can exceed that, so read the stream instead.
+        let mut buf = Vec::new();
+        use std::io::Read;
+        resp.into_reader().read_to_end(&mut buf).map_err(|e| format!("/api/notes 读取失败: {e}"))?;
+        serde_json::from_slice(&buf).map_err(|e| format!("/api/notes 解析失败: {e}"))
     }
 
     /// Fetch a single note body (`GET /api/note`); the delta already inlines Markdown content.
@@ -2384,5 +2684,366 @@ mod tests {
         let bad: Vec<String> = vec!["secret-looking-value".into()];
         let err = parse_serve_args(&bad).unwrap_err();
         assert!(!err.contains("secret-looking-value"), "{err}");
+    }
+
+    // ---- scaling, durability and recovery --------------------------------
+
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap().flatten() {
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir_all(&from, &to);
+            } else {
+                fs::copy(&from, &to).unwrap();
+            }
+        }
+    }
+
+    /// Copy the hub data dir while the server is idle. That copy is what a crash leaves
+    /// behind: notes + journal up to the last ack, but no final clean snapshot.
+    fn crash_copy(hub: &Hub, name: &str) -> PathBuf {
+        let root = tmp_dir(name);
+        copy_dir_all(&hub.data, &root.join("data"));
+        root
+    }
+
+    fn journal_records(data: &Path) -> Vec<serde_json::Value> {
+        fs::read_to_string(journal_path(data))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn acknowledged_puts_are_journaled_and_replay_after_a_crash() {
+        let hub = Hub::start("crash-replay");
+        let server = &hub.handle.server;
+        // Cross one snapshot boundary so the copy has both a snapshot and later entries.
+        let n = SNAPSHOT_EVERY + 7;
+        for i in 0..n {
+            assert_eq!(server.put_note(&format!("n/{i:04}.md"), format!("body {i}\n").as_bytes()).unwrap(), i + 1);
+        }
+        assert_eq!(server.stats(), (n, n as usize));
+        // The last ack is on disk in the journal, not only in memory.
+        let last_seq = journal_records(&hub.data).iter().filter_map(|v| v["seq"].as_u64()).max().unwrap();
+        assert_eq!(last_seq, n);
+        assert!(server.snapshot_count() >= 1, "the periodic snapshot must have run");
+
+        let copy = crash_copy(&hub, "crash-replay-copy");
+        // No clean shutdown on the copy: its state.json is the last periodic snapshot.
+        let handle = ServerHandle::start("127.0.0.1:0", &copy.join("data"), TOKEN).unwrap();
+        assert_eq!(handle.server.stats(), (n, n as usize));
+        let (seq, changes) = handle.server.changes_since(0, true);
+        assert_eq!(seq, n);
+        assert_eq!(changes.len() as u64, n);
+        // Seq continues after recovery without a gap.
+        assert_eq!(handle.server.put_note("after.md", b"after\n").unwrap(), n + 1);
+        drop(handle);
+        let _ = fs::remove_dir_all(&copy);
+    }
+
+    #[test]
+    fn corrupt_or_missing_state_recovers_from_the_journal() {
+        let hub = Hub::start("state-recovery");
+        let n = SNAPSHOT_EVERY + 3;
+        for i in 0..n {
+            hub.handle.server.put_note(&format!("n{i}.md"), format!("v{i}\n").as_bytes()).unwrap();
+        }
+
+        // (a) Corrupt state.json: the journal snapshot is still a complete baseline.
+        let copy = crash_copy(&hub, "state-corrupt-copy");
+        let data = copy.join("data");
+        fs::write(state_path(&data), b"{ this is not json").unwrap();
+        let handle = ServerHandle::start("127.0.0.1:0", &data, TOKEN).unwrap();
+        assert_eq!(handle.server.stats(), (n, n as usize));
+        assert_eq!(handle.server.note_bytes("n0.md").as_deref(), Some(&b"v0\n"[..]));
+        drop(handle);
+        let _ = fs::remove_dir_all(&copy);
+
+        // (b) Missing state.json: same replay from the journal snapshot.
+        let copy = crash_copy(&hub, "state-missing-copy");
+        let data = copy.join("data");
+        fs::remove_file(state_path(&data)).unwrap();
+        let handle = ServerHandle::start("127.0.0.1:0", &data, TOKEN).unwrap();
+        assert_eq!(handle.server.stats(), (n, n as usize));
+        let last = n - 1;
+        let expected = format!("v{last}\n");
+        assert_eq!(handle.server.note_bytes(&format!("n{last}.md")).as_deref(), Some(expected.as_bytes()));
+        drop(handle);
+        let _ = fs::remove_dir_all(&copy);
+    }
+
+    #[test]
+    fn unrecoverable_metadata_is_a_safe_error_not_silent_data_loss() {
+        let root = tmp_dir("unrecoverable");
+        let data = root.join("data");
+        fs::create_dir_all(data.join(META_DIR)).unwrap();
+        fs::write(data.join("keep.md"), "K\n").unwrap();
+        fs::write(state_path(&data), "{ broken").unwrap();
+        let err = ServerHandle::start("127.0.0.1:0", &data, TOKEN).err().unwrap();
+        assert!(err.contains("无法恢复"), "{err}");
+        assert_eq!(fs::read_to_string(data.join("keep.md")).unwrap(), "K\n", "notes are never deleted");
+
+        // An empty directory with the same broken state can start empty: nothing to lose.
+        let empty = root.join("empty");
+        fs::create_dir_all(empty.join(META_DIR)).unwrap();
+        fs::write(state_path(&empty), "{ broken").unwrap();
+        let handle = ServerHandle::start("127.0.0.1:0", &empty, TOKEN).unwrap();
+        assert_eq!(handle.server.stats(), (0, 0));
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_torn_journal_tail_is_ignored_but_a_corrupt_middle_is_rejected() {
+        let hub = Hub::start("torn-journal");
+        for i in 0..5 {
+            hub.handle.server.put_note(&format!("n{i}.md"), b"x").unwrap();
+        }
+
+        // A crash mid-append leaves a partial last line; that write was never acknowledged.
+        let copy = crash_copy(&hub, "torn-tail-copy");
+        let data = copy.join("data");
+        let mut raw = fs::read(journal_path(&data)).unwrap();
+        raw.extend_from_slice(b"{\"kind\":\"entry\",\"seq\":6,\"path\":\"torn");
+        fs::write(journal_path(&data), raw).unwrap();
+        let handle = ServerHandle::start("127.0.0.1:0", &data, TOKEN).unwrap();
+        assert_eq!(handle.server.stats(), (5, 5));
+        drop(handle);
+        let _ = fs::remove_dir_all(&copy);
+
+        // A corrupt line followed by a valid one is not a torn tail: refuse to guess.
+        let copy = crash_copy(&hub, "corrupt-middle-copy");
+        let data = copy.join("data");
+        let mut raw = fs::read_to_string(journal_path(&data)).unwrap();
+        raw.push_str("not json\n");
+        raw.push_str("{\"kind\":\"entry\",\"seq\":6,\"path\":\"x.md\",\"file\":{\"seq\":6}}\n");
+        fs::write(journal_path(&data), raw).unwrap();
+        let err = ServerHandle::start("127.0.0.1:0", &data, TOKEN).err().unwrap();
+        assert!(err.contains("损坏"), "{err}");
+        let _ = fs::remove_dir_all(&copy);
+    }
+
+    #[test]
+    fn a_clean_shutdown_folds_the_journal_into_state_json() {
+        let root = tmp_dir("clean-shutdown");
+        let data = root.join("data");
+        {
+            let mut handle = ServerHandle::start("127.0.0.1:0", &data, TOKEN).unwrap();
+            handle.server.put_note("a.md", b"A\n").unwrap();
+            handle.server.put_note("b.md", b"B\n").unwrap();
+            handle.stop();
+        }
+        let store: HubStore = serde_json::from_str(&fs::read_to_string(state_path(&data)).unwrap()).unwrap();
+        assert_eq!(store.seq, 2);
+        assert!(store.files.contains_key("a.md"));
+        let records = journal_records(&data);
+        assert_eq!(records.len(), 1, "one baseline snapshot: {records:?}");
+        assert_eq!(records[0]["kind"], "snapshot");
+        assert_eq!(records[0]["store"]["seq"], 2);
+        // Reopening replays nothing and keeps seq/notes.
+        let handle = ServerHandle::start("127.0.0.1:0", &data, TOKEN).unwrap();
+        assert_eq!(handle.server.stats(), (2, 2));
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn journal_replay_preserves_tombstones_attachments_and_history() {
+        let hub = Hub::start("tombstone-replay");
+        let server = &hub.handle.server;
+        let bytes = png_bytes();
+        server.put_note("a.md", b"A\n").unwrap();
+        server.put_note("assets/pic.png", &bytes).unwrap();
+        server.delete_note("a.md").unwrap();
+        assert_eq!(server.stats(), (3, 1));
+
+        let copy = crash_copy(&hub, "tombstone-copy");
+        let data = copy.join("data");
+        let handle = ServerHandle::start("127.0.0.1:0", &data, TOKEN).unwrap();
+        assert_eq!(handle.server.stats(), (3, 1));
+        let (_, changes) = handle.server.changes_since(0, true);
+        let a = changes.iter().find(|c| c.path == "a.md").unwrap();
+        assert!(a.deleted);
+        assert!(a.content.is_none());
+        assert_eq!(handle.server.note_bytes("a.md"), None);
+        assert_eq!(handle.server.note_bytes("assets/pic.png").as_deref(), Some(bytes.as_slice()));
+        // The delete snapshot keeps the pre-delete content for rollback.
+        assert_eq!(fs::read(history_dir(&data, 3).join("a.md")).unwrap(), b"A\n");
+        drop(handle);
+        let _ = fs::remove_dir_all(&copy);
+    }
+
+    #[test]
+    fn state_and_note_files_can_diverge_without_losing_data() {
+        let hub = Hub::start("diverged");
+        hub.handle.server.put_note("a.md", b"A\n").unwrap();
+        hub.handle.server.put_note("b.md", b"B\n").unwrap();
+        let copy = crash_copy(&hub, "diverged-copy");
+        let data = copy.join("data");
+        // A tracked note vanished from disk; an untracked note appeared.
+        fs::remove_file(data.join("b.md")).unwrap();
+        fs::write(data.join("stray.md"), "S\n").unwrap();
+        let handle = ServerHandle::start("127.0.0.1:0", &data, TOKEN).unwrap();
+        // The server never panics and never deletes or adopts files on its own.
+        assert_eq!(handle.server.note_bytes("a.md").as_deref(), Some(&b"A\n"[..]));
+        assert_eq!(handle.server.note_bytes("b.md"), None);
+        assert_eq!(fs::read_to_string(data.join("stray.md")).unwrap(), "S\n");
+        let (_, changes) = handle.server.changes_since(0, true);
+        assert!(changes.iter().all(|c| c.path != "stray.md"));
+        // The path can be rewritten; seq keeps moving forward.
+        assert_eq!(handle.server.put_note("b.md", b"B2\n").unwrap(), 3);
+        assert_eq!(handle.server.note_bytes("b.md").as_deref(), Some(&b"B2\n"[..]));
+        drop(handle);
+        let _ = fs::remove_dir_all(&copy);
+    }
+
+    #[test]
+    fn history_prune_keeps_exactly_the_newest_window() {
+        let hub = Hub::start("history-prune");
+        let n = HISTORY_KEEP + 5;
+        for i in 0..n {
+            hub.handle.server.put_note(&format!("h{i}.md"), b"x").unwrap();
+        }
+        let mut dirs: Vec<u64> = fs::read_dir(hub.data.join(META_DIR).join(HISTORY_DIR))
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().and_then(|s| s.parse().ok()))
+            .collect();
+        dirs.sort_unstable();
+        assert_eq!(dirs.len() as u64, HISTORY_KEEP);
+        assert_eq!(dirs.first().copied(), Some(6), "205 - 200 + 1");
+        assert_eq!(dirs.last().copied(), Some(n));
+        // The dropped snapshot is really gone; a kept one still has event + content.
+        assert!(!history_dir(&hub.data, 5).exists());
+        assert!(history_dir(&hub.data, 6).join("event.json").exists());
+        assert!(history_dir(&hub.data, 6).join("h5.md").exists());
+    }
+
+    #[test]
+    fn concurrent_puts_get_unique_seqs_and_replay_exactly() {
+        let hub = Hub::start("concurrent");
+        let server = Arc::clone(&hub.handle.server);
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let server = Arc::clone(&server);
+                std::thread::spawn(move || {
+                    (0..25)
+                        .map(|i| {
+                            server.put_note(&format!("t{t}/n{i:02}.md"), format!("t{t}-{i}\n").as_bytes()).unwrap()
+                        })
+                        .collect::<Vec<u64>>()
+                })
+            })
+            .collect();
+        let mut all: Vec<u64> = threads.into_iter().flat_map(|t| t.join().unwrap()).collect();
+        all.sort_unstable();
+        assert_eq!(all, (1..=200).collect::<Vec<_>>());
+        assert_eq!(hub.handle.server.stats(), (200, 200));
+
+        let copy = crash_copy(&hub, "concurrent-copy");
+        let handle = ServerHandle::start("127.0.0.1:0", &copy.join("data"), TOKEN).unwrap();
+        assert_eq!(handle.server.stats(), (200, 200));
+        let (seq, changes) = handle.server.changes_since(0, true);
+        assert_eq!(seq, 200);
+        assert_eq!(changes.len(), 200);
+        drop(handle);
+        let _ = fs::remove_dir_all(&copy);
+    }
+
+    #[test]
+    fn first_push_of_500_notes_is_correct_and_snapshot_bounded() {
+        let hub = Hub::start("bulk-500");
+        let root = tmp_dir("bulk-500-vault");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        for i in 0..500 {
+            write(&vault, &format!("notes/{i:04}.md"), &format!("# {i}\n\nbody {i}\n"));
+        }
+        let mut manifest = SyncManifest::default();
+        let r = sync_hub_vault(&vault, &hub.cfg(), &mut manifest, "20261220-000000").unwrap();
+        assert!(r.errors.is_empty(), "{r:?}");
+        assert_eq!(r.uploaded, 500, "{r:?}");
+        assert_eq!(r.skipped, 500, "own writes come back as skips: {r:?}");
+        assert_eq!(manifest.hub_seq, 500);
+        assert_eq!(hub.handle.server.stats(), (500, 500));
+        // The whole point: state is not rewritten once per note (500 / 256 = 1).
+        let snaps = hub.handle.server.snapshot_count();
+        assert!(snaps <= 2, "too many full state snapshots: {snaps}");
+
+        let d = hub.client().delta(0).unwrap();
+        assert_eq!(d.seq, 500);
+        assert_eq!(d.changes.len(), 500);
+        assert_eq!(d.changes[0].path, "notes/0000.md");
+        assert_eq!(d.changes[0].content.as_deref(), Some("# 0\n\nbody 0\n"));
+        assert_eq!(d.changes[499].seq, 500);
+
+        let copy = crash_copy(&hub, "bulk-500-copy");
+        let handle = ServerHandle::start("127.0.0.1:0", &copy.join("data"), TOKEN).unwrap();
+        assert_eq!(handle.server.stats(), (500, 500));
+        drop(handle);
+        let _ = fs::remove_dir_all(&copy);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanity_2000_direct_puts_and_restart() {
+        let hub = Hub::start("bulk-2000");
+        let server = &hub.handle.server;
+        for i in 0..2000u64 {
+            assert_eq!(server.put_note(&format!("n/{i:04}.md"), format!("n{i}\n").as_bytes()).unwrap(), i + 1);
+        }
+        assert_eq!(server.stats(), (2000, 2000));
+        let snaps = server.snapshot_count();
+        assert!(snaps <= 2000 / SNAPSHOT_EVERY + 2, "too many full state snapshots: {snaps}");
+        let (seq, changes) = server.changes_since(0, true);
+        assert_eq!(seq, 2000);
+        assert_eq!(changes.len(), 2000);
+        assert_eq!((changes[0].seq, changes[1999].seq), (1, 2000));
+
+        let copy = crash_copy(&hub, "bulk-2000-copy");
+        let handle = ServerHandle::start("127.0.0.1:0", &copy.join("data"), TOKEN).unwrap();
+        assert_eq!(handle.server.stats(), (2000, 2000));
+        drop(handle);
+        let _ = fs::remove_dir_all(&copy);
+    }
+
+    /// Timing harness for `docs/PERF-v0.3.5-hub.md` (not a correctness gate):
+    /// `cargo test --bin runenote bench_hub_first_push -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_hub_first_push() {
+        for n in [500usize, 2000] {
+            let root = tmp_dir(&format!("bench-hub-{n}"));
+            let vault = root.join("vault");
+            fs::create_dir_all(&vault).unwrap();
+            for i in 0..n {
+                write(&vault, &format!("notes/{i:04}.md"), &format!("# {i}\n\n{}", "x".repeat(200)));
+            }
+            let data = root.join("data");
+            let handle = ServerHandle::start("127.0.0.1:0", &data, TOKEN).unwrap();
+            let mut cfg = SyncConfig::default();
+            cfg.enabled = true;
+            cfg.hub_url = handle.url();
+            cfg.hub_token = TOKEN.into();
+            let mut manifest = SyncManifest::default();
+            let started = Instant::now();
+            let r = sync_hub_vault(&vault, &cfg, &mut manifest, "20261220-000000").unwrap();
+            let ms = started.elapsed().as_millis();
+            eprintln!(
+                "hub-first-push notes={n} ms={ms} uploaded={} skipped={} snapshots={}",
+                r.uploaded,
+                r.skipped,
+                handle.server.snapshot_count()
+            );
+            assert_eq!(r.uploaded, n);
+            assert!(r.errors.is_empty(), "{r:?}");
+            drop(handle);
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }

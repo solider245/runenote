@@ -728,6 +728,17 @@ pub struct SyncFile {
     pub last_synced_mtime: i64,
 }
 
+/// Stat-keyed hash cache for one local file: `sha256` may be reused only while the file's
+/// size and nanosecond mtime still match exactly. Missing/zero fields never match, so an
+/// old or hand-edited manifest degrades to a full read + hash.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct CachedFileMeta {
+    pub sha256: String,
+    pub size: u64,
+    pub mtime_ns: i64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct SyncManifest {
@@ -735,6 +746,9 @@ pub struct SyncManifest {
     pub files: BTreeMap<String, SyncFile>,
     /// Last hub `seq` this vault has seen (Hub mode only; `0` until the first hub round).
     pub hub_seq: u64,
+    /// Local sha cache used to skip re-reading unchanged files. Entries are advisory: a
+    /// mismatch (or a missing entry) always falls back to hashing the file.
+    pub local_cache: BTreeMap<String, CachedFileMeta>,
 }
 
 pub fn load_manifest(path: &Path) -> SyncManifest {
@@ -811,13 +825,181 @@ pub fn conflict_rel(rel: &str, stamp: &str) -> String {
     }
 }
 
-pub fn mtime_secs(path: &Path) -> i64 {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+/// Identity of a local file at one instant: byte length plus nanosecond mtime. `mtime_ns`
+/// is signed and must be positive, so pre-epoch timestamps (or platforms/filesystems that
+/// report 0) can never be mistaken for a valid cache key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    mtime_ns: i64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos()
+        .try_into()
+        .ok()?;
+    if mtime_ns <= 0 {
+        return None;
+    }
+    Some(FileStamp { size: meta.len(), mtime_ns })
+}
+
+fn stamp_secs(stamp: FileStamp) -> i64 {
+    stamp.mtime_ns / 1_000_000_000
+}
+
+/// Per-run stat cache installed around a sync so the shared local scanner can reuse
+/// manifest hashes. Thread-scoped (one sync run is synchronous) and always removed by the
+/// guard; nested installs are not used.
+#[derive(Default)]
+struct LocalShaCache {
+    entries: BTreeMap<String, CachedFileMeta>,
+    /// Files whose sha was actually recomputed this run (unique paths).
+    hashed: BTreeSet<String>,
+    /// Files whose sha came from the manifest cache at least once and were never hashed.
+    skipped: BTreeSet<String>,
+    hashed_bytes: u64,
+}
+
+impl LocalShaCache {
+    fn record_skip(&mut self, rel: &str) {
+        if !self.hashed.contains(rel) {
+            self.skipped.insert(rel.to_string());
+        }
+    }
+
+    fn record_hash(&mut self, rel: &str, stamp: FileStamp, sha: &str, bytes: u64) {
+        if self.hashed.insert(rel.to_string()) {
+            self.hashed_bytes += bytes;
+        }
+        self.skipped.remove(rel);
+        self.entries.insert(
+            rel.to_string(),
+            CachedFileMeta { sha256: sha.to_string(), size: stamp.size, mtime_ns: stamp.mtime_ns },
+        );
+    }
+}
+
+thread_local! {
+    static LOCAL_SHA_CACHE: std::cell::RefCell<Option<LocalShaCache>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Installs a [`LocalShaCache`] for the current thread and clears it on drop.
+struct LocalShaCacheGuard;
+
+impl LocalShaCacheGuard {
+    /// Entries are only admitted when their sha is still the manifest's last-synced sha;
+    /// anything else is ignored and will be hashed normally.
+    fn install(manifest: &SyncManifest) -> Self {
+        let entries = manifest
+            .local_cache
+            .iter()
+            .filter(|(rel, cached)| manifest.files.get(*rel).map(|f| f.sha256 == cached.sha256).unwrap_or(false))
+            .map(|(rel, cached)| (rel.clone(), cached.clone()))
+            .collect();
+        LOCAL_SHA_CACHE.with(|cell| *cell.borrow_mut() = Some(LocalShaCache { entries, ..Default::default() }));
+        Self
+    }
+
+    /// `(hashed, skipped_hash, hashed_bytes)` for the run so far.
+    fn stats(&self) -> (usize, usize, u64) {
+        LOCAL_SHA_CACHE.with(|cell| {
+            let cell = cell.borrow();
+            match cell.as_ref() {
+                Some(c) => (c.hashed.len(), c.skipped.len(), c.hashed_bytes),
+                None => (0, 0, 0),
+            }
+        })
+    }
+
+    fn entries(&self) -> BTreeMap<String, CachedFileMeta> {
+        LOCAL_SHA_CACHE.with(|cell| cell.borrow().as_ref().map(|c| c.entries.clone()).unwrap_or_default())
+    }
+}
+
+impl Drop for LocalShaCacheGuard {
+    fn drop(&mut self) {
+        LOCAL_SHA_CACHE.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+/// Reuse a manifest sha only when the file still stats exactly as recorded.
+fn cached_sha(rel: &str, stamp: FileStamp) -> Option<String> {
+    LOCAL_SHA_CACHE.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let cache = cell.as_mut()?;
+        let entry = cache.entries.get(rel)?;
+        if entry.sha256.is_empty() || entry.size != stamp.size || entry.mtime_ns != stamp.mtime_ns {
+            return None;
+        }
+        let sha = entry.sha256.clone();
+        cache.record_skip(rel);
+        Some(sha)
+    })
+}
+
+/// Remember a hash only when the metadata did not move across the read that produced it.
+fn remember_hash(rel: &str, stamp: FileStamp, sha: &str, bytes: u64) {
+    LOCAL_SHA_CACHE.with(|cell| {
+        if let Some(cache) = cell.borrow_mut().as_mut() {
+            cache.record_hash(rel, stamp, sha, bytes);
+        }
+    });
+}
+
+/// One local file from the scanner. `stamp` is set only when `sha` was verified against
+/// exactly that stat (a cache hit, or a read bracketed by identical metadata).
+struct ScannedFile {
+    meta: NoteMeta,
+    sha: String,
+    mtime: i64,
+    stamp: Option<FileStamp>,
+    /// The sha was reused from the manifest cache instead of reading the file.
+    cached: bool,
+}
+
+fn scan_local_file(root: &Path, rel: &str) -> ScannedFile {
+    let path = root.join(rel);
+    let meta = NoteMeta::from_rel(rel);
+    let before = file_stamp(&path);
+    if let Some(stamp) = before {
+        if let Some(sha) = cached_sha(rel, stamp) {
+            return ScannedFile { meta, sha, mtime: stamp_secs(stamp), stamp: Some(stamp), cached: true };
+        }
+    }
+    let bytes = fs::read(&path).unwrap_or_default();
+    let after = file_stamp(&path);
+    let sha = sha256_hex(&bytes);
+    let stamp = match (before, after) {
+        (Some(b), Some(a)) if b == a && a.size == bytes.len() as u64 => Some(a),
+        _ => None,
+    };
+    if let Some(st) = stamp {
+        remember_hash(rel, st, &sha, bytes.len() as u64);
+    }
+    ScannedFile {
+        meta,
+        sha,
+        mtime: after.or(before).map(stamp_secs).unwrap_or(0),
+        stamp,
+        cached: false,
+    }
+}
+
+/// Walk the vault and hash every syncable file, reusing cached hashes when the scoped cache
+/// allows it. This is the only local scanner, shared by the S3 and Hub engines.
+fn scan_local_files(root: &Path, ignore: &[String]) -> Vec<ScannedFile> {
+    let mut rels = Vec::new();
+    walk_syncable(root, root, ignore, &mut rels);
+    rels.sort();
+    rels.dedup();
+    rels.iter().map(|rel| scan_local_file(root, rel)).collect()
 }
 
 /// Convenience wrapper for an empty ignore list (kept for tests and callers with no config).
@@ -828,20 +1010,10 @@ pub fn local_files(root: &Path) -> Vec<(NoteMeta, String, i64)> {
 
 /// [`local_files`] with `sync.ignore` applied to every collected path. Both sync engines go
 /// through this one scanner, so S3 and Hub see the same set of local notes and attachments.
+/// When a [`LocalShaCacheGuard`] is installed (sync runs do that from the manifest), files
+/// whose size and nanosecond mtime are unchanged keep their previous sha without being read.
 pub fn local_files_with(root: &Path, ignore: &[String]) -> Vec<(NoteMeta, String, i64)> {
-    let mut rels = Vec::new();
-    walk_syncable(root, root, ignore, &mut rels);
-    rels.sort();
-    rels.dedup();
-    rels.into_iter()
-        .map(|rel| {
-            let path = root.join(&rel);
-            let bytes = fs::read(&path).unwrap_or_default();
-            let sha = sha256_hex(&bytes);
-            let mtime = mtime_secs(&path);
-            (NoteMeta::from_rel(&rel), sha, mtime)
-        })
-        .collect()
+    scan_local_files(root, ignore).into_iter().map(|f| (f.meta, f.sha, f.mtime)).collect()
 }
 
 /// Collect local syncable paths: `.md` notes anywhere (case-insensitive suffix, so `笔记.MD`
@@ -895,6 +1067,14 @@ pub struct SyncReport {
     pub uploaded_bytes: u64,
     /// Payload bytes actually GET from the bucket (downloads and conflict copies).
     pub downloaded_bytes: u64,
+    /// Local files whose sha256 was recomputed this run (unique paths; Hub rounds scan twice
+    /// but a path counts once).
+    pub hashed: usize,
+    /// Local files whose sha256 came from the manifest stat cache without reading the file
+    /// (unique paths, and never also counted in `hashed`).
+    pub skipped_hash: usize,
+    /// Bytes read from disk to compute the `hashed` files.
+    pub hashed_bytes: u64,
     pub errors: Vec<String>,
 }
 
@@ -1077,18 +1257,69 @@ pub const SYNC_WORKERS: usize = 4;
 pub fn prune_manifest(manifest: &mut SyncManifest, live: &BTreeSet<String>) -> usize {
     let before = manifest.files.len();
     manifest.files.retain(|rel, _| live.contains(rel));
+    // The stat cache must never outlive the file entry it belongs to.
+    let files = &manifest.files;
+    manifest.local_cache.retain(|rel, _| files.contains_key(rel));
     before - manifest.files.len()
 }
 
 /// What a worker did for one file. Applies to the manifest on the main thread afterwards, so
 /// the manifest stays deterministic no matter which worker finishes first.
 enum RelOutcome {
-    Uploaded { rel: String, sha: String, mtime: i64, bytes: u64 },
-    Downloaded { rel: String, sha: String, mtime: i64, bytes: u64 },
-    Skipped { rel: String, sha: String, mtime: i64 },
+    Uploaded { rel: String, sha: String, mtime: i64, bytes: u64, stamp: Option<FileStamp> },
+    Downloaded { rel: String, sha: String, mtime: i64, bytes: u64, stamp: Option<FileStamp> },
+    Skipped { rel: String, sha: String, mtime: i64, stamp: Option<FileStamp> },
     Conflict { bytes: u64 },
     DeletedRemote { rel: String },
     Error(String),
+}
+
+/// Local side of one syncable path as seen by the scanner.
+struct LocalEntry {
+    sha: String,
+    mtime: i64,
+    stamp: Option<FileStamp>,
+    cached: bool,
+}
+
+/// File bytes together with the sha and (when metadata was stable across the read) the exact
+/// stat they correspond to. Only such verified reads may feed the manifest cache.
+struct VerifiedRead {
+    bytes: Vec<u8>,
+    sha: String,
+    stamp: Option<FileStamp>,
+}
+
+fn read_verified(path: &Path) -> Result<VerifiedRead, String> {
+    let before = file_stamp(path);
+    let bytes = fs::read(path).map_err(|e| format!("读取失败 {}: {e}", path.display()))?;
+    let after = file_stamp(path);
+    let sha = sha256_hex(&bytes);
+    let stamp = match (before, after) {
+        (Some(b), Some(a)) if b == a && a.size == bytes.len() as u64 => Some(a),
+        _ => None,
+    };
+    Ok(VerifiedRead { bytes, sha, stamp })
+}
+
+/// Rebuild `manifest.local_cache` from the final manifest: an entry survives only when its
+/// sha is still the manifest sha and the file's current size + mtime_ns match exactly.
+/// `fresh` holds stamps verified during this run and wins over the previous entry.
+fn refresh_local_cache(
+    root: &Path,
+    manifest: &mut SyncManifest,
+    previous: &BTreeMap<String, CachedFileMeta>,
+    fresh: &BTreeMap<String, CachedFileMeta>,
+) {
+    let mut next = BTreeMap::new();
+    for (rel, file) in &manifest.files {
+        let Some(stamp) = file_stamp(&root.join(rel)) else { continue };
+        let Some(candidate) = fresh.get(rel).or_else(|| previous.get(rel)) else { continue };
+        if candidate.sha256 == file.sha256 && candidate.size == stamp.size && candidate.mtime_ns == stamp.mtime_ns {
+            next.insert(rel.clone(), candidate.clone());
+        }
+    }
+    manifest.local_cache = next;
 }
 
 /// Two-way sync of `.md` files. Deletions stay local unless `opts.delete_remote` is set.
@@ -1130,9 +1361,15 @@ pub fn sync_vault_with(
     for o in remote_list {
         remote.insert(o.rel.clone(), o);
     }
-    let local: BTreeMap<String, (NoteMeta, String, i64)> = local_files_with(root, &client.ignore)
+    let previous_cache = manifest.local_cache.clone();
+    let (scanned, hash_stats) = {
+        let guard = LocalShaCacheGuard::install(manifest);
+        let scanned = scan_local_files(root, &client.ignore);
+        (scanned, guard.stats())
+    };
+    let local: BTreeMap<String, LocalEntry> = scanned
         .into_iter()
-        .map(|(n, sha, mt)| (n.rel.clone(), (n, sha, mt)))
+        .map(|f| (f.meta.rel.clone(), LocalEntry { sha: f.sha, mtime: f.mtime, stamp: f.stamp, cached: f.cached }))
         .collect();
     let rels: Vec<String> = remote.keys().chain(local.keys()).cloned().collect::<BTreeSet<String>>().into_iter().collect();
     let total = rels.len();
@@ -1171,24 +1408,34 @@ pub fn sync_vault_with(
         }
     });
 
-    let mut report = SyncReport { total, ..Default::default() };
+    let mut report = SyncReport { total, hashed: hash_stats.0, skipped_hash: hash_stats.1, hashed_bytes: hash_stats.2, ..Default::default() };
+    let mut fresh_cache: BTreeMap<String, CachedFileMeta> = BTreeMap::new();
     if let Ok(mut guard) = outcomes.into_inner() {
         guard.sort_by_key(|(i, _)| *i);
         for (_, outcome) in guard.drain(..) {
             report.processed += 1;
             match outcome {
-                RelOutcome::Uploaded { rel, sha, mtime, bytes } => {
+                RelOutcome::Uploaded { rel, sha, mtime, bytes, stamp } => {
                     report.uploaded += 1;
                     report.uploaded_bytes += bytes;
+                    if let Some(st) = stamp {
+                        fresh_cache.insert(rel.clone(), CachedFileMeta { sha256: sha.clone(), size: st.size, mtime_ns: st.mtime_ns });
+                    }
                     manifest.files.insert(rel, SyncFile { sha256: sha, last_synced_mtime: mtime });
                 }
-                RelOutcome::Downloaded { rel, sha, mtime, bytes } => {
+                RelOutcome::Downloaded { rel, sha, mtime, bytes, stamp } => {
                     report.downloaded += 1;
                     report.downloaded_bytes += bytes;
+                    if let Some(st) = stamp {
+                        fresh_cache.insert(rel.clone(), CachedFileMeta { sha256: sha.clone(), size: st.size, mtime_ns: st.mtime_ns });
+                    }
                     manifest.files.insert(rel, SyncFile { sha256: sha, last_synced_mtime: mtime });
                 }
-                RelOutcome::Skipped { rel, sha, mtime } => {
+                RelOutcome::Skipped { rel, sha, mtime, stamp } => {
                     report.skipped += 1;
+                    if let Some(st) = stamp {
+                        fresh_cache.insert(rel.clone(), CachedFileMeta { sha256: sha.clone(), size: st.size, mtime_ns: st.mtime_ns });
+                    }
                     manifest.files.insert(rel, SyncFile { sha256: sha, last_synced_mtime: mtime });
                 }
                 RelOutcome::Conflict { bytes } => {
@@ -1208,6 +1455,7 @@ pub fn sync_vault_with(
     // #58: forget manifest entries whose note is gone from both sides.
     let live: BTreeSet<String> = local.keys().chain(remote.keys()).cloned().collect();
     report.pruned = prune_manifest(manifest, &live);
+    refresh_local_cache(root, manifest, &previous_cache, &fresh_cache);
 
     manifest.last_sync = now_secs();
     report.duration_ms = started.elapsed().as_millis() as u64;
@@ -1229,21 +1477,26 @@ fn process_rel(
     rel: &str,
     root: &Path,
     client: &S3Client,
-    local: Option<&(NoteMeta, String, i64)>,
+    local: Option<&LocalEntry>,
     remote: Option<&RemoteObject>,
     manifest: &SyncManifest,
     stamp: &str,
     opts: &SyncOptions,
 ) -> RelOutcome {
     match (local, remote) {
-        (Some((_, lsha, lmt)), None) => {
-            let bytes = fs::read(root.join(rel)).unwrap_or_default();
-            match client.put_object(rel, &bytes) {
+        (Some(local), None) => {
+            // Always read before uploading: the scan sha may be stale and the bytes are needed.
+            let read = match read_verified(&root.join(rel)) {
+                Ok(read) => read,
+                Err(e) => return RelOutcome::Error(e),
+            };
+            match client.put_object(rel, &read.bytes) {
                 Ok(()) => RelOutcome::Uploaded {
                     rel: rel.to_string(),
-                    sha: lsha.clone(),
-                    mtime: *lmt,
-                    bytes: bytes.len() as u64,
+                    sha: read.sha,
+                    mtime: read.stamp.map(stamp_secs).unwrap_or(local.mtime),
+                    bytes: read.bytes.len() as u64,
+                    stamp: read.stamp,
                 },
                 Err(e) => RelOutcome::Error(e),
             }
@@ -1276,11 +1529,12 @@ fn process_rel(
                     sha: sha256_hex(&bytes),
                     mtime: robj.last_modified,
                     bytes: bytes.len() as u64,
+                    stamp: file_stamp(&path),
                 },
                 Err(e) => RelOutcome::Error(format!("写入失败 {rel}: {e}")),
             }
         }
-        (Some((_, lsha, lmt)), Some(robj)) => {
+        (Some(local), Some(robj)) => {
             let remote_bytes = match client.get_object(rel) {
                 Ok(b) => b,
                 Err(e) => return RelOutcome::Error(e),
@@ -1289,19 +1543,45 @@ fn process_rel(
                 return RelOutcome::Error(format!("附件超过 8 MiB: {rel}"));
             }
             let rsha = sha256_hex(&remote_bytes);
-            let action = decide_sync(lsha, *lmt, &rsha, robj.last_modified, manifest.files.get(rel));
-            match action {
-                SyncAction::Skip => {
-                    RelOutcome::Skipped { rel: rel.to_string(), sha: lsha.clone(), mtime: *lmt }
+            let mut lsha = local.sha.clone();
+            let mut lmt = local.mtime;
+            // A cached sha is only a hint. If the remote disagrees, re-read the local file
+            // before deciding, so a stale cache can never upload the wrong bytes or record a
+            // sha that does not match what was sent.
+            let mut verified: Option<VerifiedRead> = None;
+            if local.cached && lsha != rsha {
+                match read_verified(&root.join(rel)) {
+                    Ok(read) => {
+                        lsha = read.sha.clone();
+                        lmt = read.stamp.map(stamp_secs).unwrap_or(lmt);
+                        verified = Some(read);
+                    }
+                    Err(e) => return RelOutcome::Error(e),
                 }
+            }
+            let action = decide_sync(&lsha, lmt, &rsha, robj.last_modified, manifest.files.get(rel));
+            match action {
+                SyncAction::Skip => RelOutcome::Skipped {
+                    rel: rel.to_string(),
+                    sha: lsha,
+                    mtime: lmt,
+                    stamp: verified.as_ref().and_then(|r| r.stamp).or(local.stamp),
+                },
                 SyncAction::Upload => {
-                    let bytes = fs::read(root.join(rel)).unwrap_or_default();
-                    match client.put_object(rel, &bytes) {
+                    let read = match verified {
+                        Some(read) => read,
+                        None => match read_verified(&root.join(rel)) {
+                            Ok(read) => read,
+                            Err(e) => return RelOutcome::Error(e),
+                        },
+                    };
+                    match client.put_object(rel, &read.bytes) {
                         Ok(()) => RelOutcome::Uploaded {
                             rel: rel.to_string(),
-                            sha: lsha.clone(),
-                            mtime: *lmt,
-                            bytes: bytes.len() as u64,
+                            sha: read.sha,
+                            mtime: read.stamp.map(stamp_secs).unwrap_or(lmt),
+                            bytes: read.bytes.len() as u64,
+                            stamp: read.stamp,
                         },
                         Err(e) => RelOutcome::Error(e),
                     }
@@ -1319,6 +1599,7 @@ fn process_rel(
                             sha: rsha,
                             mtime: robj.last_modified,
                             bytes: remote_bytes.len() as u64,
+                            stamp: file_stamp(&path),
                         },
                         Err(e) => RelOutcome::Error(format!("写入失败 {rel}: {e}")),
                     }
@@ -1340,6 +1621,33 @@ fn process_rel(
         }
         (None, None) => RelOutcome::Error(format!("文件状态异常: {rel}")),
     }
+}
+
+/// One Hub round with the manifest stat cache scoped around it. `hub.rs` calls the shared
+/// scanner without manifest access, so the cache is installed thread-locally for the call
+/// (the Hub engine runs synchronously on this thread). On success the cache is rebuilt from
+/// the final manifest; on failure the previous entries are left untouched.
+fn sync_hub_cached(
+    root: &Path,
+    cfg: &SyncConfig,
+    manifest: &mut SyncManifest,
+    stamp: &str,
+) -> Result<SyncReport, String> {
+    let previous = manifest.local_cache.clone();
+    let guard = LocalShaCacheGuard::install(manifest);
+    let mut result = crate::hub::sync_hub_vault(root, cfg, manifest, stamp);
+    let stats = guard.stats();
+    let fresh = guard.entries();
+    drop(guard);
+    if let Ok(report) = &mut result {
+        report.hashed = stats.0;
+        report.skipped_hash = stats.1;
+        report.hashed_bytes = stats.2;
+    }
+    if result.is_ok() {
+        refresh_local_cache(root, manifest, &previous, &fresh);
+    }
+    result
 }
 
 /// Run sync in a background thread; returns the thread handle and updates shared result slot.
@@ -1364,7 +1672,7 @@ pub fn spawn_sync(
         if cfg.hub_mode() {
             let mut manifest = load_manifest(&state_path);
             let started = Instant::now();
-            let result = crate::hub::sync_hub_vault(&root, &cfg, &mut manifest, &now_stamp())
+            let result = sync_hub_cached(&root, &cfg, &mut manifest, &now_stamp())
                 .map(|mut r| {
                     r.duration_ms = started.elapsed().as_millis() as u64;
                     r
@@ -1496,7 +1804,7 @@ pub fn run_sync_cli(app_dir: &Path, args: &[String]) -> Result<SyncCliOutput, St
     let mut manifest = load_manifest(&state_path);
     let started = Instant::now();
     let report = if cfg.hub_mode() {
-        crate::hub::sync_hub_vault(&vault, &cfg, &mut manifest, &now_stamp())?
+        sync_hub_cached(&vault, &cfg, &mut manifest, &now_stamp())?
     } else {
         let client = S3Client::from_config(&cfg);
         let opts = SyncOptions { delete_remote: cfg.delete_remote };
@@ -1811,6 +2119,379 @@ mod tests {
         assert!(save_manifest(&path, &new).is_err());
         assert_eq!(load_manifest(&path), old, "failed save must not touch the old manifest");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- incremental local hash cache ---------------------------------------
+
+    fn cache_tmp(name: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("runenote-sync-cache-{name}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn cache_write(root: &Path, rel: &str, bytes: &[u8]) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn cache_entry(root: &Path, rel: &str, sha: &str) -> CachedFileMeta {
+        let stamp = file_stamp(&root.join(rel)).unwrap();
+        CachedFileMeta { sha256: sha.into(), size: stamp.size, mtime_ns: stamp.mtime_ns }
+    }
+
+    /// Write every `(rel, bytes)` and build a manifest whose file entry and cache entry both
+    /// match the file as written.
+    fn cache_manifest(root: &Path, files: &[(&str, &[u8])]) -> SyncManifest {
+        let mut m = SyncManifest::default();
+        m.last_sync = now_secs();
+        for (rel, bytes) in files {
+            cache_write(root, rel, bytes);
+            let sha = sha256_hex(bytes);
+            let stamp = file_stamp(&root.join(rel)).unwrap();
+            m.files.insert((*rel).into(), SyncFile { sha256: sha.clone(), last_synced_mtime: stamp_secs(stamp) });
+            m.local_cache.insert(
+                (*rel).into(),
+                CachedFileMeta { sha256: sha, size: stamp.size, mtime_ns: stamp.mtime_ns },
+            );
+        }
+        m
+    }
+
+    fn cache_scan(root: &Path, m: &SyncManifest) -> (Vec<ScannedFile>, (usize, usize, u64)) {
+        let guard = LocalShaCacheGuard::install(m);
+        let files = scan_local_files(root, &[]);
+        let stats = guard.stats();
+        (files, stats)
+    }
+
+    fn set_mtime(path: &Path, time: SystemTime) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn manifest_roundtrip_preserves_local_cache() {
+        let dir = cache_tmp("manifest-cache");
+        let path = dir.join("sync-state.json");
+        let mut m = SyncManifest::default();
+        m.files.insert("a.md".into(), SyncFile { sha256: "abc".into(), last_synced_mtime: 3 });
+        m.local_cache.insert("a.md".into(), CachedFileMeta { sha256: "abc".into(), size: 12, mtime_ns: 42 });
+        save_manifest(&path, &m).unwrap();
+        assert_eq!(load_manifest(&path), m);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_manifest_without_cache_fields_loads_with_empty_cache() {
+        let dir = cache_tmp("old-manifest");
+        let path = dir.join("sync-state.json");
+        fs::write(
+            &path,
+            r#"{"last_sync":7,"files":{"a.md":{"sha256":"abc","last_synced_mtime":3}},"hub_seq":9}"#,
+        )
+        .unwrap();
+        let m = load_manifest(&path);
+        assert_eq!(m.last_sync, 7);
+        assert_eq!(m.hub_seq, 9);
+        assert_eq!(m.files["a.md"].sha256, "abc");
+        assert!(m.local_cache.is_empty(), "old manifest has no cache, never a fake hit");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_manifest_falls_back_to_default_and_bak_is_a_manual_fallback() {
+        let dir = cache_tmp("manifest-corrupt");
+        let path = dir.join("sync-state.json");
+        let mut first = SyncManifest::default();
+        first.files.insert("a.md".into(), SyncFile { sha256: "one".into(), last_synced_mtime: 1 });
+        first.local_cache.insert("a.md".into(), CachedFileMeta { sha256: "one".into(), size: 1, mtime_ns: 2 });
+        save_manifest(&path, &first).unwrap();
+        let mut second = first.clone();
+        second.last_sync = 2;
+        save_manifest(&path, &second).unwrap(); // .bak now holds `first`
+
+        fs::write(&path, "{not json").unwrap();
+        assert_eq!(load_manifest(&path), SyncManifest::default(), "corrupt main manifest is ignored");
+        assert_eq!(load_manifest(&manifest_backup_path(&path)), first, ".bak stays readable");
+
+        fs::write(manifest_backup_path(&path), "also broken").unwrap();
+        assert_eq!(load_manifest(&manifest_backup_path(&path)), SyncManifest::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_reuses_unchanged_file_hash_without_reading() {
+        let root = cache_tmp("hit");
+        let m = cache_manifest(&root, &[("a.md", b"A\n")]);
+        cache_write(&root, "b.md", b"B\n");
+        let (files, (hashed, skipped, _)) = cache_scan(&root, &m);
+        assert_eq!((hashed, skipped), (1, 1), "a.md from cache, b.md hashed");
+        let a = files.iter().find(|f| f.meta.rel == "a.md").unwrap();
+        assert_eq!(a.sha, sha256_hex(b"A\n"));
+        assert!(a.cached);
+        let b = files.iter().find(|f| f.meta.rel == "b.md").unwrap();
+        assert!(!b.cached);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cache_misses_on_same_size_content_change_with_new_mtime() {
+        let root = cache_tmp("same-size-new-mtime");
+        let m = cache_manifest(&root, &[("a.md", b"AAAA")]);
+        cache_write(&root, "a.md", b"BBBB");
+        set_mtime(&root.join("a.md"), SystemTime::now() + std::time::Duration::from_secs(5));
+        let (files, (hashed, skipped, _)) = cache_scan(&root, &m);
+        assert_eq!((hashed, skipped), (1, 0), "changed mtime must force a hash");
+        assert_eq!(files[0].sha, sha256_hex(b"BBBB"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cache_misses_when_mtime_is_preserved_but_size_changes() {
+        let root = cache_tmp("mtime-preserved");
+        let m = cache_manifest(&root, &[("a.md", b"AAAA")]);
+        let original = fs::metadata(root.join("a.md")).unwrap().modified().unwrap();
+        cache_write(&root, "a.md", b"AAAAAA");
+        set_mtime(&root.join("a.md"), original);
+        let (_, (hashed, skipped, _)) = cache_scan(&root, &m);
+        assert_eq!((hashed, skipped), (1, 0), "size change must force a hash even with the old mtime");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cache_misses_when_mtime_rolls_back_after_rewrite() {
+        let root = cache_tmp("mtime-rollback");
+        let m = cache_manifest(&root, &[("a.md", b"AAAA")]);
+        let original = fs::metadata(root.join("a.md")).unwrap().modified().unwrap();
+        cache_write(&root, "a.md", b"BBBB");
+        set_mtime(&root.join("a.md"), original.checked_sub(std::time::Duration::from_secs(10)).unwrap());
+        let (_, (hashed, skipped, _)) = cache_scan(&root, &m);
+        assert_eq!((hashed, skipped), (1, 0), "a backwards mtime is a mismatch, not a hit");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cache_ignores_entries_that_disagree_with_the_manifest_sha() {
+        let root = cache_tmp("sha-disagree");
+        cache_write(&root, "a.md", b"A\n");
+        let sha = sha256_hex(b"A\n");
+        let mut m = SyncManifest::default();
+        m.files.insert("a.md".into(), SyncFile { sha256: "manifest-sha".into(), last_synced_mtime: 1 });
+        m.local_cache.insert("a.md".into(), cache_entry(&root, "a.md", &sha));
+        let (_, (hashed, skipped, _)) = cache_scan(&root, &m);
+        assert_eq!((hashed, skipped), (1, 0), "cache sha must agree with the manifest sha");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cache_never_matches_empty_or_zero_fields() {
+        let root = cache_tmp("empty-fields");
+        cache_write(&root, "a.md", b"A\n");
+        let sha = sha256_hex(b"A\n");
+        let stamp = file_stamp(&root.join("a.md")).unwrap();
+        let mut m = SyncManifest::default();
+        m.files.insert("a.md".into(), SyncFile { sha256: sha.clone(), last_synced_mtime: 1 });
+
+        m.local_cache.insert("a.md".into(), CachedFileMeta { sha256: String::new(), size: stamp.size, mtime_ns: stamp.mtime_ns });
+        let (_, (hashed, _, _)) = cache_scan(&root, &m);
+        assert_eq!(hashed, 1, "empty sha never hits");
+
+        m.local_cache.insert("a.md".into(), CachedFileMeta { sha256: sha, size: stamp.size, mtime_ns: 0 });
+        let (_, (hashed, _, _)) = cache_scan(&root, &m);
+        assert_eq!(hashed, 1, "zero mtime never hits");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cache_handles_new_deleted_and_renamed_files() {
+        let root = cache_tmp("rename");
+        let m = cache_manifest(&root, &[("a.md", b"A\n"), ("b.md", b"B\n")]);
+        fs::rename(root.join("a.md"), root.join("c.md")).unwrap();
+        fs::remove_file(root.join("b.md")).unwrap();
+        cache_write(&root, "d.md", b"D\n");
+        let (files, (hashed, skipped, _)) = cache_scan(&root, &m);
+        assert_eq!((hashed, skipped), (2, 0), "renamed + new are hashed, deleted is gone");
+        let rels: Vec<&str> = files.iter().map(|f| f.meta.rel.as_str()).collect();
+        assert_eq!(rels, vec!["c.md", "d.md"]);
+
+        let mut pruned = m;
+        let live: BTreeSet<String> = ["c.md".to_string(), "d.md".to_string()].into_iter().collect();
+        assert_eq!(prune_manifest(&mut pruned, &live), 2);
+        assert!(pruned.files.is_empty() && pruned.local_cache.is_empty(), "cache entries die with their file entries");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cache_covers_image_attachments() {
+        let root = cache_tmp("asset");
+        let png = tiny_png();
+        let m = cache_manifest(&root, &[("assets/pic.png", &png)]);
+        assert_eq!(cache_scan(&root, &m).1, (0, 1, 0));
+
+        let mut changed = png.clone();
+        changed[10] ^= 0xff;
+        cache_write(&root, "assets/pic.png", &changed);
+        set_mtime(&root.join("assets/pic.png"), SystemTime::now() + std::time::Duration::from_secs(5));
+        let (files, (hashed, skipped, _)) = cache_scan(&root, &m);
+        assert_eq!((hashed, skipped), (1, 0));
+        assert_eq!(files[0].sha, sha256_hex(&changed));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn s3_mock_second_round_reuses_cache_and_still_uploads_changes() {
+        let mock = MockS3::start();
+        let root = cache_tmp("s3-cache");
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        cache_write(&vault, "a.md", b"A\n");
+        cache_write(&vault, "b.md", b"B\n");
+        cache_write(&vault, "assets/pic.png", &tiny_png());
+
+        let client = S3Client::from_config(&s3_cfg(&mock.url()));
+        let mut manifest = SyncManifest::default();
+        let state = root.join("sync-state.json");
+        let r1 = sync_vault(&vault, &client, &mut manifest, "20261220-100000").unwrap();
+        assert!(r1.errors.is_empty(), "{r1:?}");
+        assert_eq!(r1.uploaded, 3);
+        assert_eq!((r1.hashed, r1.skipped_hash), (3, 0));
+        assert_eq!(manifest.local_cache.len(), 3);
+        save_manifest(&state, &manifest).unwrap();
+
+        let mut manifest = load_manifest(&state);
+        let r2 = sync_vault(&vault, &client, &mut manifest, "20261220-100100").unwrap();
+        assert_eq!((r2.uploaded, r2.downloaded, r2.skipped), (0, 0, 3));
+        assert_eq!((r2.hashed, r2.skipped_hash), (0, 3), "second round is stat-only");
+
+        cache_write(&vault, "a.md", b"Z\n"); // same size as "A\n"
+        set_mtime(&vault.join("a.md"), SystemTime::now() + std::time::Duration::from_secs(5));
+        let r3 = sync_vault(&vault, &client, &mut manifest, "20261220-100200").unwrap();
+        assert_eq!(r3.uploaded, 1, "same-size change with a new mtime still uploads: {r3:?}");
+        assert_eq!((r3.hashed, r3.skipped_hash), (1, 2));
+        assert_eq!(mock.get("runenote/a.md").unwrap(), b"Z\n");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn hub_rounds_reuse_persisted_cache_and_keep_content_in_sync() {
+        let (mut hub, hub_root) = cli_hub("cache-hub");
+        let vault_a = cli_tmp("cache-hub-a");
+        let vault_b = cli_tmp("cache-hub-b");
+        cli_write(&vault_a, "a.md", "AAAA\n");
+        cli_write(&vault_a, "b.md", "BBBB\n");
+        let cfg = SyncConfig {
+            enabled: true,
+            hub_url: hub.url(),
+            hub_token: "cli-test-token".into(),
+            ..Default::default()
+        };
+        let state_dir = cli_tmp("cache-hub-state");
+        let state = crate::state::sync_state_path(&state_dir);
+
+        let mut m = SyncManifest::default();
+        let r1 = sync_hub_cached(&vault_a, &cfg, &mut m, "20261220-100000").unwrap();
+        assert_eq!(r1.uploaded, 2);
+        save_manifest(&state, &m).unwrap();
+
+        // Round 2 loads the cache from disk: no file is read or hashed.
+        let mut m = load_manifest(&state);
+        let r2 = sync_hub_cached(&vault_a, &cfg, &mut m, "20261220-100100").unwrap();
+        assert_eq!((r2.uploaded, r2.downloaded, r2.skipped), (0, 0, 2));
+        assert_eq!(r2.hashed, 0);
+        assert!(r2.skipped_hash >= 2, "at least one cache hit per file: {r2:?}");
+        save_manifest(&state, &m).unwrap();
+
+        // Round 3: one same-size local edit with a new mtime is uploaded, the rest cached.
+        cache_write(&vault_a, "a.md", b"ZZZZ\n");
+        set_mtime(&vault_a.join("a.md"), SystemTime::now() + std::time::Duration::from_secs(5));
+        let mut m = load_manifest(&state);
+        let r3 = sync_hub_cached(&vault_a, &cfg, &mut m, "20261220-100200").unwrap();
+        assert_eq!(r3.uploaded, 1);
+        assert_eq!(r3.hashed, 1);
+
+        // A fresh client pulls both notes and gets byte-identical content.
+        let mut mb = SyncManifest::default();
+        let r4 = sync_hub_cached(&vault_b, &cfg, &mut mb, "20261220-100300").unwrap();
+        assert_eq!(r4.downloaded, 2);
+        assert_eq!(fs::read_to_string(vault_b.join("a.md")).unwrap(), "ZZZZ\n");
+        assert_eq!(fs::read_to_string(vault_b.join("b.md")).unwrap(), "BBBB\n");
+        assert_eq!(fs::read(&vault_a.join("a.md")).unwrap(), fs::read(&vault_b.join("a.md")).unwrap());
+
+        hub.stop();
+        for dir in [hub_root, vault_a, vault_b, state_dir] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn hub_remote_change_is_applied_even_with_a_cached_local_sha() {
+        let (mut hub, hub_root) = cli_hub("cache-remote");
+        let vault = cli_tmp("cache-remote-vault");
+        cli_write(&vault, "a.md", "local\n");
+        let cfg = SyncConfig {
+            enabled: true,
+            hub_url: hub.url(),
+            hub_token: "cli-test-token".into(),
+            ..Default::default()
+        };
+        let mut m = SyncManifest::default();
+        sync_hub_cached(&vault, &cfg, &mut m, "20261220-110000").unwrap();
+
+        // Another client changes the hub copy; this vault's file is unchanged (cache hit).
+        crate::hub::HubClient::from_config(&cfg).put_bytes("a.md", b"remote\n").unwrap();
+        let r = sync_hub_cached(&vault, &cfg, &mut m, "20261220-110100").unwrap();
+        assert_eq!(r.downloaded, 1);
+        assert_eq!(fs::read_to_string(vault.join("a.md")).unwrap(), "remote\n");
+
+        hub.stop();
+        for dir in [hub_root, vault] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn hub_conflict_with_a_locally_changed_file_keeps_the_local_copy() {
+        let (mut hub, hub_root) = cli_hub("cache-conflict");
+        let vault_a = cli_tmp("cache-conflict-a");
+        let vault_b = cli_tmp("cache-conflict-b");
+        cli_write(&vault_a, "a.md", "base\n");
+        let cfg = SyncConfig {
+            enabled: true,
+            hub_url: hub.url(),
+            hub_token: "cli-test-token".into(),
+            ..Default::default()
+        };
+        let mut ma = SyncManifest::default();
+        sync_hub_cached(&vault_a, &cfg, &mut ma, "20261220-120000").unwrap();
+        let mut mb = SyncManifest::default();
+        sync_hub_cached(&vault_b, &cfg, &mut mb, "20261220-120100").unwrap();
+
+        cache_write(&vault_a, "a.md", b"AAAA\n");
+        cache_write(&vault_b, "a.md", b"BBBB\n");
+        set_mtime(&vault_a.join("a.md"), SystemTime::now() + std::time::Duration::from_secs(5));
+        set_mtime(&vault_b.join("a.md"), SystemTime::now() + std::time::Duration::from_secs(5));
+        sync_hub_cached(&vault_a, &cfg, &mut ma, "20261220-120200").unwrap();
+        let r = sync_hub_cached(&vault_b, &cfg, &mut mb, "20261220-120300").unwrap();
+        assert_eq!(r.conflicts, 1);
+        assert_eq!(fs::read_to_string(vault_b.join("a.md")).unwrap(), "BBBB\n", "local edit is never overwritten");
+        let copies: Vec<String> = fs::read_dir(&vault_b)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".conflict-"))
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+
+        hub.stop();
+        for dir in [hub_root, vault_a, vault_b] {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

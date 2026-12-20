@@ -88,35 +88,49 @@ fn query_terms(query: &str) -> Vec<String> {
 /// Case-insensitive substring search across note bodies. Multi-word queries require every
 /// term to appear on the same line (AND). Bodies over [`MAX_BODY_SEARCH_BYTES`] are skipped.
 /// Returns note/line/snippet hits, capped at `max_hits` (clamped to `1..=MAX_HITS_LIMIT`).
-pub fn search_body(
+///
+/// `bodies` is generic over its pair types so callers can pass owned `(String, String)`
+/// pairs or borrowed `(&str, &str)` views of a body cache without copying the bodies.
+pub fn search_body<S, B>(
     notes: &[NoteMeta],
-    bodies: &[(String, String)],
+    bodies: &[(S, B)],
     query: &str,
     max_hits: usize,
-) -> Vec<SearchHit> {
+) -> Vec<SearchHit>
+where
+    S: AsRef<str>,
+    B: AsRef<str>,
+{
     let terms = query_terms(query);
     if terms.is_empty() {
         return Vec::new();
     }
     let max_hits = max_hits.clamp(1, MAX_HITS_LIMIT);
+    // One title lookup per note instead of scanning `notes` for every body (O(n^2)).
+    // `or_insert` keeps the first entry, matching the old `find` on duplicate rels.
+    let mut titles: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::with_capacity(notes.len());
+    for n in notes {
+        titles.entry(n.rel.as_str()).or_insert(n.title.as_str());
+    }
     let mut hits = Vec::new();
     'notes: for (rel, body) in bodies {
+        let (rel, body) = (rel.as_ref(), body.as_ref());
         if !body_searchable(body.len()) {
             continue;
         }
-        let title = notes
-            .iter()
-            .find(|n| &n.rel == rel)
-            .map(|n| n.title.clone())
-            .unwrap_or_else(|| NoteMeta::from_rel(rel).title);
         for (idx, line) in body.lines().enumerate() {
             let lower = line.to_lowercase();
             if !terms.iter().all(|t| lower.contains(t.as_str())) {
                 continue;
             }
+            let title = titles
+                .get(rel)
+                .map(|t| (*t).to_string())
+                .unwrap_or_else(|| NoteMeta::from_rel(rel).title);
             hits.push(SearchHit {
-                rel: rel.clone(),
-                title: title.clone(),
+                rel: rel.to_string(),
+                title,
                 line: idx + 1,
                 snippet: make_snippet(line, &terms[0]),
             });
@@ -203,14 +217,14 @@ mod tests {
     #[test]
     fn body_search_empty_query_no_hits() {
         let n = notes();
-        assert!(search_body(&n, &[], "  ", DEFAULT_MAX_HITS).is_empty());
+        assert!(search_body(&n, &[] as &[(String, String)], "  ", DEFAULT_MAX_HITS).is_empty());
     }
 
     #[test]
     fn body_search_long_line_snippet_is_clamped() {
         let n = vec![NoteMeta::from_rel("a.md")];
         let long = format!("{} needle {}", "x".repeat(200), "y".repeat(200));
-        let hits = search_body(&n, &[("a.md".into(), long)], "needle", DEFAULT_MAX_HITS);
+        let hits = search_body(&n, &[("a.md".to_string(), long)], "needle", DEFAULT_MAX_HITS);
         assert_eq!(hits.len(), 1);
         assert!(hits[0].snippet.chars().count() <= 121);
     }
@@ -246,24 +260,24 @@ mod tests {
     fn body_search_requires_every_term_on_the_same_line() {
         let n = vec![NoteMeta::from_rel("a.md")];
         let body = "alpha here\nbeta there\nalpha and beta together\n".to_string();
-        let hits = search_body(&n, &[("a.md".into(), body.clone())], "alpha beta", DEFAULT_MAX_HITS);
+        let hits = search_body(&n, &[("a.md".to_string(), body.clone())], "alpha beta", DEFAULT_MAX_HITS);
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].line, 3);
         // single term still matches both lines
-        assert_eq!(search_body(&n, &[("a.md".into(), body)], "alpha", DEFAULT_MAX_HITS).len(), 2);
+        assert_eq!(search_body(&n, &[("a.md".to_string(), body)], "alpha", DEFAULT_MAX_HITS).len(), 2);
     }
 
     #[test]
     fn body_search_caps_hits_at_max_and_stops_early() {
         let n = vec![NoteMeta::from_rel("a.md")];
         let body: String = (0..2500).map(|i| format!("needle line {i}\n")).collect();
-        let hits = search_body(&n, &[("a.md".into(), body.clone())], "needle", DEFAULT_MAX_HITS);
+        let hits = search_body(&n, &[("a.md".to_string(), body.clone())], "needle", DEFAULT_MAX_HITS);
         assert_eq!(hits.len(), DEFAULT_MAX_HITS);
         assert_eq!(hits.len(), 100);
         // The cap is configurable and clamped to the documented 1..=MAX_HITS_LIMIT range.
-        assert_eq!(search_body(&n, &[("a.md".into(), body.clone())], "needle", 7).len(), 7);
-        assert_eq!(search_body(&n, &[("a.md".into(), body.clone())], "needle", 0).len(), 1);
-        assert_eq!(search_body(&n, &[("a.md".into(), body)], "needle", usize::MAX).len(), MAX_HITS_LIMIT);
+        assert_eq!(search_body(&n, &[("a.md".to_string(), body.clone())], "needle", 7).len(), 7);
+        assert_eq!(search_body(&n, &[("a.md".to_string(), body.clone())], "needle", 0).len(), 1);
+        assert_eq!(search_body(&n, &[("a.md".to_string(), body)], "needle", usize::MAX).len(), MAX_HITS_LIMIT);
     }
 
     #[test]
@@ -277,16 +291,51 @@ mod tests {
             big.push_str("padding padding padding padding padding padding\n");
         }
         assert!(big.len() > MAX_BODY_SEARCH_BYTES);
-        assert!(search_body(&n, &[("big.md".into(), big)], "needle", DEFAULT_MAX_HITS).is_empty());
+        assert!(search_body(&n, &[("big.md".to_string(), big)], "needle", DEFAULT_MAX_HITS).is_empty());
         // Title/path search never reads the body, so the note is still findable.
         assert_eq!(filter_notes(&n, "big").len(), 1);
+    }
+
+    #[test]
+    fn body_search_borrowed_and_owned_bodies_agree() {
+        let n = vec![NoteMeta::from_rel("a.md"), NoteMeta::from_rel("b.md")];
+        let owned = vec![
+            ("a.md".to_string(), "alpha\nbeta gamma\n".to_string()),
+            ("b.md".to_string(), "beta\n".to_string()),
+        ];
+        let borrowed: Vec<(&str, &str)> =
+            owned.iter().map(|(rel, body)| (rel.as_str(), body.as_str())).collect();
+        // The state layer now passes borrowed cache views; results must stay identical.
+        for q in ["beta", "alpha beta", "BETA", ""] {
+            assert_eq!(
+                search_body(&n, &owned, q, DEFAULT_MAX_HITS),
+                search_body(&n, &borrowed, q, DEFAULT_MAX_HITS),
+                "query {q:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn body_search_chinese_multi_term_requires_same_line() {
+        let n = vec![NoteMeta::from_rel("笔记.md")];
+        let body = "第一行：紫水晶\n第二行：紫水晶 与 项目\n第三行：项目\n";
+        let hits = search_body(&n, &[("笔记.md", body)], "紫水晶 项目", DEFAULT_MAX_HITS);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].line, 2);
+    }
+
+    #[test]
+    fn body_search_falls_back_to_rel_title_when_note_missing() {
+        let hits = search_body(&[], &[("目录/未知笔记.md", "needle\n")], "needle", DEFAULT_MAX_HITS);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "未知笔记");
     }
 
     #[test]
     fn body_search_snippet_is_centred_on_the_first_term() {
         let n = vec![NoteMeta::from_rel("a.md")];
         let line = format!("{} needle {}", "x".repeat(300), "y".repeat(300));
-        let hits = search_body(&n, &[("a.md".into(), line)], "needle", DEFAULT_MAX_HITS);
+        let hits = search_body(&n, &[("a.md".to_string(), line)], "needle", DEFAULT_MAX_HITS);
         assert_eq!(hits.len(), 1);
         assert!(hits[0].snippet.contains("needle"), "{}", hits[0].snippet);
         assert!(hits[0].snippet.chars().count() <= 121);
