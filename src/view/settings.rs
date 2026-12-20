@@ -578,9 +578,9 @@ fn views_settings_group(s: &AppState, k: &Kit) -> El {
                         .key("views-count"),
                 ),
         )
-        .child(hint(k, &format!("保存在 {path}（vault 内隐藏目录，不参与笔记扫描/同步）；可手动编辑，此处支持打开与删除。")));
+        .child(hint(k, &format!("保存在 {path}（vault 内隐藏目录，不参与笔记扫描/同步）；可手动编辑，此处支持新建、打开与删除。")));
     if views.is_empty() {
-        return page.child(
+        page = page.child(
             col()
                 .key("views-empty")
                 .w_full()
@@ -590,7 +590,7 @@ fn views_settings_group(s: &AppState, k: &Kit) -> El {
                 .fill(k.c.layer_01)
                 .child(text("还没有保存的视图").font(k.ty.small).color(k.c.text_muted))
                 .child(
-                    text("视图 = 名称 + 关键词/标题/文件夹/标签。新建与编辑的输入入口暂未接入设置页；可先手写 views.json。")
+                    text("视图 = 名称 + 关键词/标题/文件夹/标签；用下方表单新建，或直接手写 views.json。")
                         .font(k.ty.small)
                         .color(k.c.text_faint)
                         .wrap()
@@ -662,7 +662,87 @@ fn views_settings_group(s: &AppState, k: &Kit) -> El {
                 ),
         );
     }
-    page
+    page.child(views_new_form(s, k))
+}
+
+/// Compact 「新建视图」 form: name, keyword/title query, folder and comma-separated
+/// tags, plus the 「添加视图」 button. Editing an existing view stays JSON-only.
+fn views_new_form(s: &AppState, k: &Kit) -> El {
+    col().w_full().gap(4.0)
+        .child(text("新建视图").font(k.ty.small).color(k.c.text_muted))
+        .child(
+            row().w_full().gap(6.0).items_center()
+                .child(col().grow(1.2).min_w(0.0).child(
+                    TextInput::new(&s.edits.view_new_name)
+                        .width(None)
+                        .placeholder("名称（必填）")
+                        .on_edit(|s: &mut AppState| &mut s.edits.view_new_name)
+                        .build(k)
+                        .key("view-add-name"),
+                ))
+                .child(col().grow(1.0).min_w(0.0).child(
+                    TextInput::new(&s.edits.view_new_query)
+                        .width(None)
+                        .placeholder("关键词/标题")
+                        .on_edit(|s: &mut AppState| &mut s.edits.view_new_query)
+                        .build(k)
+                        .key("view-add-query"),
+                ))
+                .child(col().grow(0.8).min_w(0.0).child(
+                    TextInput::new(&s.edits.view_new_folder)
+                        .width(None)
+                        .placeholder("文件夹（可选）")
+                        .on_edit(|s: &mut AppState| &mut s.edits.view_new_folder)
+                        .build(k)
+                        .key("view-add-folder"),
+                ))
+                .child(col().grow(0.8).min_w(0.0).child(
+                    TextInput::new(&s.edits.view_new_tags)
+                        .width(None)
+                        .placeholder("tags（逗号分隔）")
+                        .on_edit(|s: &mut AppState| &mut s.edits.view_new_tags)
+                        .build(k)
+                        .key("view-add-tags"),
+                ))
+                .child(
+                    Button::new("添加视图")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(add_view_from_form)
+                        .build(k)
+                        .key("view-add-save"),
+                ),
+        )
+        .child(hint(k, "名称必填；关键词/标题按空格分词；文件夹为 vault 相对前缀；tags 用逗号分隔。编辑已有视图暂未接入，可手改 views.json。"))
+}
+
+/// Read the 「新建视图」 form, save through the state layer and clear the inputs on
+/// success. Validation errors (empty/duplicate name, save failure) stay in the form
+/// and are shown as a toast.
+fn add_view_from_form(s: &mut AppState) {
+    let name = s.edits.view_new_name.text.trim().to_string();
+    let query = s.edits.view_new_query.text.trim().to_string();
+    let folder = s.edits.view_new_folder.text.trim().to_string();
+    let folder = (!folder.is_empty()).then_some(folder);
+    let tags: Vec<String> = s
+        .edits
+        .view_new_tags
+        .text
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    let tags = (!tags.is_empty()).then_some(tags);
+    match s.add_saved_view(&name, &query, folder, tags) {
+        Ok(_) => {
+            s.edits.view_new_name = TextEdit::new("");
+            s.edits.view_new_query = TextEdit::new("");
+            s.edits.view_new_folder = TextEdit::new("");
+            s.edits.view_new_tags = TextEdit::new("");
+        }
+        Err(e) => s.set_toast(e),
+    }
 }
 
 fn ai_section(s: &AppState, k: &Kit) -> El {
@@ -810,7 +890,7 @@ fn ai_role_group(s: &AppState, k: &Kit, role: crate::ai_config::AiRole) -> El {
         AiRole::Vision => |s| &mut s.edits.ai_vision_model,
         AiRole::Chat => unreachable!(),
     };
-    col().w_full().gap(6.0)
+    let mut group = col().w_full().gap(6.0)
         .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
         .child(hint(k, intro))
         .child(ai_text_field(k, "Base URL", base, format!("settings-ai-{prefix}-base-url"),
@@ -819,7 +899,116 @@ fn ai_role_group(s: &AppState, k: &Kit, role: crate::ai_config::AiRole) -> El {
             "留空继承默认 key", Some("只显示是否已配置与长度；内容绝不打印"), true, key_edit))
         .child(ai_text_field(k, "模型", model, format!("settings-ai-{prefix}-model"),
             "留空=不启用", None, false, model_edit))
-        .child(ai_role_status(s, k, role))
+        .child(ai_role_status(s, k, role));
+    if role == AiRole::Embedding {
+        group = group.child(embedding_index_group(s, k));
+    }
+    group
+}
+
+/// Embedding index controls under the Embedding role: status/count, build (or
+/// rebuild), progress + cancel while a build runs, and a guarded reset. With the
+/// role disabled only a hint is shown, never a clickable build button.
+fn embedding_index_group(s: &AppState, k: &Kit) -> El {
+    let mut group = col()
+        .w_full()
+        .gap(4.0)
+        .child(text("相关笔记索引").font(k.ty.small).color(k.c.text_muted));
+    if !s.embedding_role_enabled() {
+        return group.child(
+            text("先在 Embedding 配置 model 后启用（model 留空表示不启用）。")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap()
+                .wrap_anywhere()
+                .key("embedding-index-disabled"),
+        );
+    }
+    let building = s.embed_index.building;
+    let len = s.embedding_index_len();
+    let processed = s.embed_index.processed.load(std::sync::atomic::Ordering::Relaxed);
+    let total = s.embed_index.total;
+    group = group.child(
+        row().w_full().gap(6.0).items_center()
+            .child(
+                text(s.embedding_status_label())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .key("embedding-index-status"),
+            )
+            .child(
+                text(format!("已索引 {len} 篇"))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .key("embedding-index-count"),
+            ),
+    );
+    if building {
+        group = group.child(
+            row().w_full().gap(8.0).items_center()
+                .child(
+                    text(format!("进度 {processed}/{total}"))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .key("embedding-index-progress"),
+                )
+                .child(
+                    Button::new("取消")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.cancel_embedding_index_build())
+                        .build(k)
+                        .key("embedding-index-cancel"),
+                ),
+        );
+    } else {
+        let mut actions = row().w_full().gap(8.0).items_center().child(
+            Button::new(if len == 0 { "建立相关笔记索引" } else { "重建相关笔记索引" })
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    s.start_embedding_index_build();
+                })
+                .build(k)
+                .key("embedding-index-build"),
+        );
+        // Reset drops every stored vector, so it is only offered when idle and
+        // there is something to drop (no second-confirm UI yet).
+        if len > 0 {
+            actions = actions.child(
+                Button::new("重置索引")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| {
+                        s.reset_embedding_index();
+                    })
+                    .build(k)
+                    .key("embedding-index-reset"),
+            );
+        }
+        group = group.child(actions);
+    }
+    if let Some(err) = &s.embed_index.error {
+        group = group.child(
+            text(err)
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .wrap()
+                .wrap_anywhere()
+                .key("embedding-index-error"),
+        );
+    }
+    if let Some(summary) = &s.embed_index.last_summary {
+        group = group.child(
+            text(summary)
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap()
+                .wrap_anywhere()
+                .key("embedding-index-summary"),
+        );
+    }
+    group.child(hint(k, "构建会按笔记批量发送 embedding 请求（消耗额度；使用免费额度时请注意隐私与限额）。向量只保存在本机应用目录，不写入 vault。"))
 }
 
 /// A settings text field bound to one `SettingsEdits` field.
@@ -2135,5 +2324,111 @@ mod tests {
         let back = crate::state::load_config(&dir);
         assert_eq!(back.sync, cfg.sync);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // v0.4.0 embedding index controls: the build button only exists while the
+    // Embedding role is enabled; a running build swaps it for progress + cancel.
+    #[test]
+    fn embedding_index_controls_follow_role_and_build_state() {
+        use rune::{Env, Runtime};
+        let (root, state) = state_with_vault("embedding-index-ui");
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            s.settings_open = true;
+            s.settings_section = SettingsSection::Ai;
+        });
+        rt.frame(0.0);
+        // Role disabled (default): hint only, no clickable build button.
+        assert!(rt.find("embedding-index-disabled").is_some());
+        assert!(rt.find("embedding-index-build").is_none());
+
+        // Enabling the role (model set, address inherited) reveals the build row.
+        rt.update(|s, _| s.config.ai.embedding.model = "embed-model".into());
+        rt.frame(0.0);
+        assert!(rt.state.embedding_role_enabled());
+        assert!(rt.find("embedding-index-disabled").is_none());
+        assert!(rt.find("embedding-index-build").is_some());
+        assert!(rt.find("embedding-index-status").is_some());
+        assert!(rt.find("embedding-index-count").is_some());
+        assert!(rt.find("embedding-index-reset").is_none(), "空索引无需重置");
+
+        // A running build shows processed/total plus 取消 and hides 建立/重建.
+        rt.update(|s, _| {
+            s.embed_index.building = true;
+            s.embed_index.total = 4;
+            s.embed_index
+                .processed
+                .store(2, std::sync::atomic::Ordering::Relaxed);
+        });
+        rt.frame(0.0);
+        assert!(rt.find("embedding-index-progress").is_some());
+        assert!(rt.find("embedding-index-cancel").is_some());
+        assert!(rt.find("embedding-index-build").is_none());
+        assert!(rt.state.embedding_status_label().contains("构建中 2/4"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The new-view form saves through the state layer into the vault's
+    // .runenote/views.json, clears itself on success, and the view can be deleted.
+    #[test]
+    fn views_form_add_persists_and_delete_removes() {
+        use rune::{Env, Runtime};
+        let (root, state) = state_with_vault("views-form");
+        let vault = state.vault.as_ref().unwrap().root.clone();
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            s.settings_open = true;
+            s.settings_section = SettingsSection::General;
+            s.edits.view_new_name = TextEdit::new("会议笔记");
+            s.edits.view_new_query = TextEdit::new("会议");
+            s.edits.view_new_folder = TextEdit::new("工作");
+            s.edits.view_new_tags = TextEdit::new("工作, 重要");
+        });
+        rt.frame(0.0);
+        for key in [
+            "view-add-name",
+            "view-add-query",
+            "view-add-folder",
+            "view-add-tags",
+            "view-add-save",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+
+        rt.update(|s, _| add_view_from_form(s));
+        rt.frame(0.0);
+        let views = rt.state.saved_views();
+        assert_eq!(views.len(), 1);
+        let view = &views[0];
+        assert_eq!(view.name, "会议笔记");
+        assert_eq!(view.query, "会议");
+        assert_eq!(view.folder.as_deref(), Some("工作"));
+        assert_eq!(view.tags, Some(vec!["工作".to_string(), "重要".to_string()]));
+        let id = view.id.clone();
+        // Success clears every form field.
+        assert!(rt.state.edits.view_new_name.text.is_empty());
+        assert!(rt.state.edits.view_new_query.text.is_empty());
+        assert!(rt.state.edits.view_new_folder.text.is_empty());
+        assert!(rt.state.edits.view_new_tags.text.is_empty());
+
+        // It really landed in the vault's views.json.
+        let path = vault.join(crate::views::VIEWS_FILE);
+        let saved: crate::views::ViewsFile =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.views.len(), 1);
+        assert_eq!(saved.views[0].name, "会议笔记");
+
+        // Deleting through the state layer (the list's 删除 button) persists too.
+        rt.update(|s, _| {
+            s.remove_saved_view(&id);
+        });
+        rt.frame(0.0);
+        assert!(rt.state.saved_views().is_empty());
+        let saved: crate::views::ViewsFile =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.views.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

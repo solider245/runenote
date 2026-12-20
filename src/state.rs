@@ -1539,6 +1539,11 @@ pub struct SettingsEdits {
     pub git_debounce: TextEdit,
     /// `search.max_hits` (body-search hit cap), clamped on apply.
     pub search_max_hits: TextEdit,
+    /// v0.4.0: 虚拟视图新建表单（仅 UI 暂存，不写入 Config）。
+    pub view_new_name: TextEdit,
+    pub view_new_query: TextEdit,
+    pub view_new_folder: TextEdit,
+    pub view_new_tags: TextEdit,
 }
 
 impl SettingsEdits {
@@ -1572,6 +1577,10 @@ impl SettingsEdits {
             git_template: TextEdit::new(&cfg.git.commit_template),
             git_debounce: TextEdit::new(&cfg.git.debounce_secs.to_string()),
             search_max_hits: TextEdit::new(&cfg.search.max_hits.to_string()),
+            view_new_name: TextEdit::new(""),
+            view_new_query: TextEdit::new(""),
+            view_new_folder: TextEdit::new(""),
+            view_new_tags: TextEdit::new(""),
         }
     }
 }

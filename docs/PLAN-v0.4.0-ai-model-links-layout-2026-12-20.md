@@ -197,3 +197,5 @@
 
 - 发布落机：v0.4.0 tag `33753e1`；Release run `50641576184` success；assets Linux `e0941948…` / mac `c29b69ba…` / Windows `3f4a5d90…`；R2 latest sha `cb85f474…`；Hub 0.4.0（旧二进制 `runenote.bak-20261220-232946`，数据 notes8033/seq8044 未动）；三端 0.4.0（previous 0.3.10），config 写入 embedding `gemini-embedding-2` + vision `gemini-2.5-flash-lite`（继承 chat 地址/key），CLI `ai-config --check` 三端 exit 0；P16 pid 32660 扫描 8127 篇 649ms。
 - 已知：P16 出现 2 个今日新笔记（`01-AI/00.tmux说明.md`、`daily/2026-12-20.md`），当时 omarchy/mac 仍 8126 篇（Syncthing 待同步；非本版写入）。
+
+- 补丁 v0.4.1：设置页补 embedding 索引构建/取消/重置入口 + 虚拟视图新增表单（929 passed / 4 ignored）；仍留「编辑已有视图/布局命名新建」为 JSON 手改。

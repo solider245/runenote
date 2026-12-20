@@ -37,6 +37,12 @@
 - 测试：**927 passed / 4 ignored**；check 0 warnings；`scripts/run-acceptance.sh` 全绿（297 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
 - 发布与落机：tag `v0.4.0`（`33753e1`）；Release run `50641576184` success；assets sha Linux `e0941948…` / mac `c29b69ba…` / Windows `3f4a5d90…`；R2 latest.json sha `cb85f474…`。Hub 升至 0.4.0（旧二进制 `bin/runenote.bak-20261220-232946`）→ `/health` notes8033/seq8044/version0.4.0（数据未动）；omarchy/mac/P16 均 0.4.0（previous 0.3.10），config 备份 `config.json.bak-20261220-v040-ai-roles`；三端 AI 加 embedding `gemini-embedding-2` + vision `gemini-2.5-flash-lite`（地址/key 继承顶层 chat；`ai-config --check` 三端 exit 0，key 仅显示已配置长度）；P16 重启 0.4.0 pid 32660，扫描 8127 篇 649ms。
 
+## v0.4.1 — 2026-12-20
+
+- 补齐 setup/UI 入口：设置→AI→Embedding 区新增 **建立/重建相关笔记索引** 按钮（启用角色才显示；构建中显示 `processed/total` 进度与取消；空闲且已有索引时显示重置；禁用时显示提示）；`docs/PLAN` 中「按需重建 embedding 索引」现在用户可点。批量请求/免费额度/隐私/向量仅本机提示。
+- 补齐虚拟视图 v1 新增表单：设置→虚拟视图区新增名称/关键词/文件夹/tags 输入 + **添加视图**（`.runenote/views.json` 持久化，成功后清空表单，错误 toast）；列表打开/删除保持；编辑已有视图暂仍手改 JSON。
+- 验证：**929 passed / 4 ignored**；check 0 warnings；`scripts/run-acceptance.sh` 全绿（320 秒）。
+
 ## Unreleased
 
 - 2026-12-20：三端 RuneNote 对齐到 NAS Syncthing 的 `notes/Obsidian` 镜像；Hub 自动同步暂停并保留混合数据备份 `runenote-hub-20261220-170521.tar.gz`；记录 `docs/VAULT-ALIGN-2026-12-20.md`。
