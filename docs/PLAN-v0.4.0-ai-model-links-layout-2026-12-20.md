@@ -203,3 +203,5 @@
 - v0.4.1 发布落机：tag `2b485e7`，Release `50646737968` success；assets sha Linux `d9b213fd…` / mac `fb44bbd1…` / Windows `97fdf946…`；R2 latest `a450399b…`；Hub 0.4.1（旧二进制 `runenote.bak-20261221-001203`，health 8033/8044/0.4.1）；三端 0.4.1（previous 0.3.10，配置保留）P16 pid 15908 扫描 8127 篇 1044ms。
 
 - v0.4.2 性能修复：真实库日志 `链接图重建 ms=17462` 定位；改后台构建 + 去旧同步反链 + AC/哈希优化（release 建图 4.3s，读盘 4.5s 移后台），小库同步、大库不阻塞；930 tests。
+
+- v0.4.2 发布落机：tag `ea2c1ea`，Release `50656154644`；assets sha Linux `f479b884…` / mac `5117aee1…` / Windows `1fad7eb0…`；R2 latest `cfe59229…`；Hub 0.4.2（旧 `runenote.bak-20261221-013748`）；三端 0.4.2，P16 pid 24484 扫描 8128 篇 445ms。

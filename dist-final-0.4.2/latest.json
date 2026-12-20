@@ -1,0 +1,22 @@
+{
+  "releases": [
+    {
+      "version": "0.4.2",
+      "notes": "# RuneNote v0.4.2\n\n- 修复大笔记库点开「链接」页签/刷新时的长时间卡顿：链接图改为后台线程构建，UI 立即响应并显示「正在后台建立链接索引…」；完成后自动刷新面板。\n- 旧版全库同步反链重算已停用（打开/切换笔记不再扫全库）。\n- Aho–Corasick + 轻量哈希优化，真实 8126 篇/90MB 建图 8.9s→4.3s，读盘也移出 UI 线程；保存后刷新改为后台重建并保留旧图「待更新」提示。\n- 验证：930 passed / 4 ignored；check 0 warnings；acceptance 全绿（352 秒）。",
+      "assets": {
+        "linux-x64": {
+          "url": "https://github.com/solider245/runenote/releases/download/v0.4.2/runenote-0.4.2-linux-x64",
+          "sha256": "f479b884a86119e76945ebf2ee07ab89fc0ff8373b30790b2fa7dc06445d9872"
+        },
+        "macos-arm64": {
+          "url": "https://github.com/solider245/runenote/releases/download/v0.4.2/runenote-0.4.2-macos-arm64",
+          "sha256": "5117aee10ab39fc3ba593748d61473204e0a1dbf85e49872aeaf5bd8757dad0d"
+        },
+        "windows-x64": {
+          "url": "https://github.com/solider245/runenote/releases/download/v0.4.2/runenote-0.4.2-windows-x64.exe",
+          "sha256": "1fad7eb037e3042fc02b416324732eab57675eef67c9c5192f4644c5c9ce9103"
+        }
+      }
+    }
+  ]
+}

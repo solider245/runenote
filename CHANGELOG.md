@@ -52,6 +52,7 @@
   - `LinkGraph`：trie `Vec` 线性子节点 → **Aho–Corasick**（失败/输出指针）+ 轻量 char hasher、无链接行快路径、无大写行 `Cow` 零分配、inline-code 按行一次计算；真实 8126 篇/90MB release 构建 8.9s→4.3s（读盘 4.5s 同步移入后台）。
   - 保存后旧图保留并显示「待更新 / 后台更新中…」+ 刷新改为后台重建，刷新期间不空白、不阻塞。
 - 新增 `large_vault_link_build_runs_in_background_and_polls_in` 测试；全量 **930 passed / 4 ignored**；check 0 warnings；acceptance 全绿（352 秒）。
+- 发布与落机：tag `v0.4.2`（`ea2c1ea`）；Release run `50656154644` success；assets sha Linux `f479b884…` / mac `5117aee1…` / Windows `1fad7eb0…`；R2 latest sha `cfe59229…`。Hub 0.4.2（旧二进制 `bin/runenote.bak-20261221-013748`，health notes8033/seq8044/version0.4.2，数据未动）；三端 0.4.2（previous 0.3.10；配置保留三槽位）；P16 0.4.2 pid 24484，扫描 8128 篇 445ms。
 
 ## Unreleased
 

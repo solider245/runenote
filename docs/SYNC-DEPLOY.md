@@ -471,3 +471,10 @@ hub-restore-drill.sh [--host HOST|--local] [--archive PATH] [--backup-dir DIR]
 - Hub **0.4.1**（旧二进制 `bin/runenote.bak-20261221-001203`；health notes8033 seq8044 version0.4.1；数据未动）。
 - 三端 **0.4.1**（previous 0.3.10）：新增设置页「建立/重建相关笔记索引」入口与虚拟视图新增表单；配置仍为 v0.4.0 落好的三槽位（chat/embedding/vision，base/key 继承；备份 `.bak-20261220-v040-ai-roles`）；三端 `ai-config --check` exit 0。
 - P16 0.4.1 pid 15908，扫描 8127 篇 1044ms；omarchy/mac 仍 8126 篇（P16 有 2 个今日新笔记，Syncthing 待同步）。
+
+
+### 8.15 2026-12-21 01:3x 状态（v0.4.2 性能修复）
+
+- 修复 8k 篇库「链接」页签首次/刷新卡顿：链接图后台线程构建（`request_links_build`/`poll_link_build`），旧 `vault::backlinks` 同步全库重算停用；Aho-Corasick + 轻量哈希（release 8126 篇/90MB：建图 8.9s→4.3s，读盘 4.5s 移后台；UI 不阻塞）。
+- Hub **0.4.2**（旧二进制 `runenote.bak-20261221-013748`；health notes8033/seq8044/version0.4.2，数据未动）。
+- 三端 **0.4.2**（previous 0.3.10；AI 三槽位配置保留）；P16 pid 24484，扫描 8128 篇 445ms。
