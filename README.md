@@ -36,7 +36,7 @@ RuneNote 首先是 **[Rune](https://github.com/anomalyco/rune) 的演示应用**
 - Rune（`anomalyco/rune`）：Rust 原生跨平台 UI 框架，`MIT`，2026-10-22 建仓；截至 2026-12-18 约 **11,888 ★ / 539 fork**；本项目钉在 `rev 6751b5f`（见 `Cargo.toml` / `rust-toolchain.toml`）。
 - RuneNote 用它实现了一个完整可用的桌面应用：三栏布局、标签页、Markdown 编辑/预览、命令面板、设置弹窗、主题切换、SSE 流式对话、JSON-RPC stdio 进程管理、系统文件对话框、headless 截图场景（debug）。
 - 形态上的卖点：**纯 Rust 单可执行文件**，没有 Electron / WebView / Node 运行时；三个平台是同一份代码；release 体积 52–68 MB。
-- 定位：**demo / 示例仓**。单 crate（`src/`，v0.1 基线 9,355 行 / 25 个源文件，v0.2 继续在其上增长），**697 个测试**（另有 3 个 `#[ignore]` 真网烟测），用来展示 Rune 能做什么、以及可以怎么快速 fork 改造成自己的应用。
+- 定位：**demo / 示例仓**。单 crate（`src/`，v0.1 基线 9,355 行 / 25 个源文件，v0.2 继续在其上增长），**697 个测试**（另有 4 个 `#[ignore]` 真网烟测），用来展示 Rune 能做什么、以及可以怎么快速 fork 改造成自己的应用。
 
 ## 2. 竞品分析与优劣（带数字）
 
@@ -95,7 +95,7 @@ Claude Code / Codex / opencode 会自动读取 `AGENTS.md`；也可以直接粘�
 你是 RuneNote 的新维护者。先读 AGENTS.md、README.md、CHANGELOG.md，再读 BRIEF.md 与 REPORT.md
 （后两者是 v0.1 历史快照，以 CHANGELOG 为准）。
 
-1) 先跑 `RUSTUP_TOOLCHAIN=1.99.1 cargo test --bin runenote` 确认测试全绿（≥150 passed，3 ignored）。
+1) 先跑 `RUSTUP_TOOLCHAIN=1.99.1 cargo test --bin runenote` 确认测试全绿（≥150 passed，4 ignored）。
 2) Rune 版本固定在 Cargo.toml / rust-toolchain.toml，不要随意升级依赖。
 3) 从 README「已知限制」或 CHANGELOG 里挑一个最小、可验证的改进：
    写代码 → 补测试 → 更新 CHANGELOG → 跑 cargo check（0 warning）和测试 → 提交一个清楚的小 commit。

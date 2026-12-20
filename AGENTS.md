@@ -7,7 +7,7 @@ This file is for any coding agent taking over the repo.
 
 - Read `README.md` (Chinese; `README.en.md` for English) and `CHANGELOG.md`.
   `BRIEF.md` and `REPORT.md` are v0.1 historical snapshots — `CHANGELOG.md` is current.
-- Run `RUSTUP_TOOLCHAIN=1.99.1 cargo test --bin runenote` (expect **697 passed**, 3 ignored).
+- Run `RUSTUP_TOOLCHAIN=1.99.1 cargo test --bin runenote` (expect **697 passed**, 4 ignored).
 - `cargo check --bin runenote` must stay at **0 warnings**.
 - `cargo clippy --bin runenote` is recorded, not enforced (0.2.x baseline: 47 warnings); don't add new ones.
 - Version is `0.3.9` (see `CHANGELOG.md`); `THIRD_PARTY_LICENSES.md` must match `Cargo.lock`
@@ -63,6 +63,13 @@ This file is for any coding agent taking over the repo.
   `docs/PLUGIN-FRAMEWORK-PLAN-2026-12-19.md` (plugin v1 protocol & roadmap), `docs/recipes/`
   (recipes: competitor analysis, change ledger, incident review); reference plugins in
   `examples/plugins/`, fixtures in `fixtures/plugins/`.
+
+## Pre-push guardrails & AI-surface discipline (Darkline-inspired, 2026-12-20)
+
+- Run `./scripts/guardrails.sh` before committing/pushing (fast, no compile: version / test-count / unsafe / plans / whitespace). CI keeps the slow gates.
+- Put deferred work in `docs/plans.md` as one line: what / why deferred / date / revisit condition.
+- When a CLI command is exposed to MCP/agents, generate the MCP input schema from the same clap/command definitions (single source, no drift), and enforce a `--root` directory boundary, a 16 MiB result cap, bounded workers, and untrusted-note content framing (top warning + `_meta.untrustedContent`).
+- Prefer tests that protect real regressions: security findings (failing test first), key end-to-end paths, and actual bugs.
 
 ## Good next steps (pick something small and verifiable)
 
