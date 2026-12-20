@@ -185,3 +185,12 @@
 - 风险：链接/提及在 8k 库卡顿 → 缓存 + 后台 + 上限；不首帧同步全扫。
 - 风险：共享文件合并冲突 → Wave1 新文件隔离、Wave2 按 owner 顺序；任何失败可 `git diff` 丢弃未合并 lane。
 - 回退：执行前 tag `rollback/pre-v0.4.0-20261220`；三端 config `.bak-20261220-ai-align`（以及更早 vault-align 备份）；v0.3.10 二进制/Release 仍在；Hub 数据 8033/seq8044 与备份 `runenote-hub-20261220-170521.tar.gz` 不动；不删旧 Vault。
+
+
+## 执行结果（2026-12-20 23:0x）
+
+- 基线 `1e6cbe6` + 回退 tag `rollback/pre-v0.4.0-20261220`；Wave1 `4cb894f`（8 实作 + 设计稿 lane）→ Wave2 state `00b0fa4`（含 CLI）→ Wave2b UI `3489f8f` → Wave3 evaluator/QA（927 passed / 4 ignored，check 0 warnings）。
+- `scripts/run-acceptance.sh` 全绿（297 秒）。
+- 三套布局实际截图 `out/gui/v0.4.0-layouts/{workbench,reading,studio}.png`；静态设计稿 `docs/layouts/*.png`。
+- 已知遗留（不阻塞）：虚拟视图新建/编辑 UI 暂缺（v1 支持 `.runenote/views.json` 手改 + 设置/侧栏列出、打开、删除）；自定义布局命名新建仅 JSON；reading 下左右栏无独立临时呼出快捷键（用命令面板/退出沉浸）；splitRatio 无拖拽（用设置±/JSON）；settings 切分区 debug unkeyed sibling 警告（低）；真实库未跑整库 embedding（8126 次请求，仅 2 条文本 smoke）。
+- 发布：见 CHANGELOG v0.4.0。

@@ -18,6 +18,7 @@ mod app;
 mod acceptance_tests;
 #[cfg(test)]
 mod smoke_tests;
+mod v0_4_eval_tests;
 mod capture;
 mod check;
 mod conflicts;

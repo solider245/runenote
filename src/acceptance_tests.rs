@@ -2594,3 +2594,197 @@ fn embedding_index_builds_from_the_embedding_role_and_is_incremental() {
     assert_eq!(rt.state.embedding_index_len(), 2);
     let _ = fs::remove_dir_all(&root);
 }
+
+// v0.4.0 发送前确认走真实 UI key：改写/总结/翻译/检查笔记都只出草稿，取消零请求，
+// 点「发送」后才恰好发一次。
+#[test]
+fn ai_pre_send_ui_stages_every_action_cancels_and_sends_once() {
+    let mock = MockServer::start("tests/mock_sse.py");
+    let root = tmp_dir("ai-pending-ui");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("note.md"), "---\nkind: report\n---\n# Note\n\n原文一句\n").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.ai.base_url = format!("{}/v1", mock.base());
+    cfg.ai.api_key = "sk-eval-chat-key".into();
+    cfg.ai.model = "mock-model".into();
+    let mut rt = runtime_for(&app_dir, &vault, &cfg);
+    http_post(&format!("{}/__mock/reset", mock.base()), "{}");
+    rt.update(|s, _| {
+        s.open_note("note.md");
+        s.right_tab = crate::state::RightTab::Ai;
+    });
+    rt.frame(0.0);
+
+    for action in ["ai-rewrite", "ai-summarize", "ai-translate", "ai-check-note"] {
+        assert!(rt.find(action).is_some(), "{action} is rendered");
+        rt.click(action);
+        rt.frame(0.0);
+        assert!(rt.state.ai_pending.is_some(), "{action} stages a draft");
+        assert!(rt.find("ai-pending-send").is_some(), "{action}: send button");
+        assert!(rt.find("ai-pending-cancel").is_some(), "{action}: cancel button");
+        assert_eq!(mock_requests(&mock.base()).len(), 0, "{action}: no HTTP before 发送");
+        rt.click("ai-pending-cancel");
+        rt.frame(0.0);
+        assert!(rt.state.ai_pending.is_none(), "{action}: cancelled");
+        assert!(rt.state.ai.messages.is_empty(), "{action}: cancel keeps messages empty");
+        assert_eq!(mock_requests(&mock.base()).len(), 0, "{action}: cancel sends nothing");
+    }
+
+    rt.click("ai-rewrite");
+    rt.frame(0.0);
+    rt.click("ai-pending-send");
+    rt.frame(0.0);
+    let mut done = false;
+    for _ in 0..250 {
+        rt.frame(0.02);
+        if !rt.state.ai.streaming
+            && rt.state
+                .ai
+                .messages
+                .last()
+                .is_some_and(|m| m.role == "assistant" && !m.content.is_empty())
+        {
+            done = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(done, "no reply: {:?}", rt.state.ai.messages);
+    let reqs = mock_requests(&mock.base());
+    assert_eq!(reqs.len(), 1, "only the confirmed send hits the gateway");
+    assert_eq!(reqs[0]["authorization"], "Bearer sk-eval-chat-key");
+    assert_eq!(reqs[0]["body"]["model"], "mock-model");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// v0.4.0 关闭发送前确认后动作直接发送，但应用前 diff 确认仍然强制。
+#[test]
+fn ai_confirm_off_sends_directly_but_apply_confirmation_stays() {
+    let mock = MockServer::start("tests/mock_sse.py");
+    let root = tmp_dir("ai-confirm-off");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("note.md"), "# Note\n\n原文一句\n").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.ai.base_url = format!("{}/v1", mock.base());
+    cfg.ai.api_key = "sk-eval-chat-key".into();
+    cfg.ai.model = "mock-model".into();
+    cfg.ai.confirm_before_send = false;
+    let mut rt = runtime_for(&app_dir, &vault, &cfg);
+    http_post(&format!("{}/__mock/reset", mock.base()), "{}");
+    rt.update(|s, _| {
+        s.open_note("note.md");
+        s.right_tab = crate::state::RightTab::Ai;
+    });
+    rt.frame(0.0);
+
+    rt.click("ai-rewrite");
+    rt.frame(0.0);
+    assert!(rt.state.ai_pending.is_none(), "no pre-send draft when disabled");
+    let mut done = false;
+    for _ in 0..250 {
+        rt.frame(0.02);
+        if !rt.state.ai.streaming
+            && rt.state
+                .ai
+                .messages
+                .last()
+                .is_some_and(|m| m.role == "assistant" && !m.content.is_empty())
+        {
+            done = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(done, "direct send streams: {:?}", rt.state.ai.messages);
+    assert_eq!(mock_requests(&mock.base()).len(), 1, "sent without a draft");
+
+    let idx = rt
+        .state
+        .ai
+        .messages
+        .iter()
+        .position(|m| m.role == "assistant" && !m.error)
+        .unwrap();
+    let note = vault.join("note.md");
+    let before = fs::read(&note).unwrap();
+    rt.click(&format!("ai-append-{idx}"));
+    rt.frame(0.0);
+    assert!(rt.state.apply_preview.is_some(), "apply confirmation is never disabled");
+    assert_eq!(fs::read(&note).unwrap(), before);
+    rt.click("ai-apply-cancel");
+    rt.frame(0.0);
+    assert!(rt.state.apply_preview.is_none());
+    assert_eq!(fs::read(&note).unwrap(), before);
+    let _ = fs::remove_dir_all(&root);
+}
+
+// v0.4.0 vision：确认前不发图；发送时用 vision 角色自己的 base/model/key，
+// 且图片以 data URI content part 附在文本之后。
+#[test]
+fn ai_vision_uses_vision_role_and_attaches_image_only_after_confirm() {
+    let mock = MockServer::start("tests/mock_sse.py");
+    let root = tmp_dir("ai-vision-ui");
+    let vault = root.join("vault");
+    fs::create_dir_all(vault.join("assets")).unwrap();
+    fs::write(vault.join("assets/pic.png"), b"\x89PNG\r\n\x1a\nEVAL").unwrap();
+    fs::write(vault.join("note.md"), "# Note\n").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.ai.base_url = format!("{}/v1", mock.base());
+    cfg.ai.api_key = "sk-eval-chat-key".into();
+    cfg.ai.model = "chat-model".into();
+    cfg.ai.vision = crate::state::AiRoleSettings {
+        base_url: format!("{}/v1", mock.base()),
+        api_key: "sk-eval-vision-key".into(),
+        model: "vision-model".into(),
+    };
+    let mut rt = runtime_for(&app_dir, &vault, &cfg);
+    http_post(&format!("{}/__mock/reset", mock.base()), "{}");
+    rt.update(|s, _| s.open_note("note.md"));
+
+    rt.update(|s, _| assert!(s.ask_ai_view_image("assets/pic.png")));
+    assert!(rt.state.ai_pending.is_some());
+    assert_eq!(mock_requests(&mock.base()).len(), 0, "image not sent before confirm");
+
+    rt.update(|s, _| assert!(s.confirm_pending_ai()));
+    let mut done = false;
+    for _ in 0..250 {
+        rt.frame(0.02);
+        if !rt.state.ai.streaming
+            && rt.state
+                .ai
+                .messages
+                .last()
+                .is_some_and(|m| m.role == "assistant" && !m.content.is_empty())
+        {
+            done = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(done, "vision reply not completed: {:?}", rt.state.ai.messages);
+    let reqs = mock_requests(&mock.base());
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["authorization"], "Bearer sk-eval-vision-key");
+    assert_eq!(reqs[0]["body"]["model"], "vision-model");
+    let messages = reqs[0]["body"]["messages"].as_array().unwrap();
+    let last = messages.last().unwrap();
+    let content = last["content"].as_array().expect("content parts for vision");
+    assert_eq!(content[0]["type"], "text", "text first: {content:?}");
+    let image = content
+        .iter()
+        .find(|part| part["type"] == "image_url")
+        .expect("image part attached");
+    assert!(
+        image["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"),
+        "{image}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}

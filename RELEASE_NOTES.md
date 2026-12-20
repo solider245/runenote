@@ -1,6 +1,10 @@
-# RuneNote v0.3.10
+# RuneNote v0.4.0
 
-- AI 对话改为 Vault 级 `.runenote/ai-chats.json`，随 Vault 通过 Syncthing 跨端共享；旧 `app_dir/ai-chats.json` 首次启动自动迁移且不覆盖新文件。
-- 新增 AI「查笔记」：本地检索 top-k 6 篇笔记片段附给 AI 作答，回答内 `[[rel]]` 可点击、底部来源列表可点开核对；只读不写笔记，命中 0 不发 AI，失败可重试。
-- 三端 AI 统一本地网关免费 `gemini-2.5-flash-lite`（真实库冒烟 1.1–2.6s / 正文非空）；文档见 `docs/AI-*.md`。
-- 验证：720 passed / 4 ignored；cargo check 0 warnings；acceptance 全绿（260 秒）。
+- AI 三模型槽位：chat / embedding / vision 可共用一个网关+key，也可各自独立地址/key；新增 `ai-config --json|--check` 与设置页三槽位配置/校验（key 不泄漏）。
+- AI 双确认：一键动作先确认再发送；AI 写回前一律 diff 预览，取消零写入；`confirm_before_send` 可关，但应用确认不可跳过。
+- 相关笔记：本地 embedding 派生索引（可重建/增量/坏索引回退）；未配置时退回关键词/标题相关。
+- Vision：明确点「让 AI 看图片」才发图，≤2 张、单张 ≤4 MiB、只允许 vault 内图片并拒绝穿越。
+- 自动链接：出链 / 反链 / 未链接提及 / 相关笔记四段；转链/插链走 diff 确认，不自动创建缺失笔记。
+- 三套布局：默认·阅读工作台 / 沉浸阅读 / 创作·AI 工作台，`layouts.json` 可自定义（宽度/显隐/中栏模式/分栏比例/custom），设置页可切/调/重置；已有笔记默认预览，新建编辑。
+- 虚拟视图 v1：`.runenote/views.json` 保存搜索，侧栏过滤显示；物理文件夹不动、不生成软链接。
+- 验证：927 passed / 4 ignored；check 0 warnings；acceptance 297 秒全绿；真实 8126 篇库只读 QA（前后指纹一致、check-note 2.13s/1.06s）；布局三套截图 `out/gui/v0.4.0-layouts/`。

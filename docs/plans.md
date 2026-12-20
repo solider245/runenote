@@ -13,3 +13,6 @@ One line each: what / why deferred / date / condition to come back.
 - **更新点击 E2E / 旧二进制与旧 Vault 清理**：近期三端升级用官方二进制直换+指针+sync 验证；2026-12-20；等要改更新点击链时重跑 E2E；旧 Vault（RuneVault、P16 Documents\\Obsidian Vault）和旧二进制等用户明确确认不用后再清理。
 
 - **多笔记检索 P1（自动附相关笔记 / 跨笔记改写写回 / 范围选择）**：P0 只读「查笔记」已上线（2026-12-20）；自动附相关笔记、跨笔记改写 diff 确认、当前文件夹范围等按 `docs/AI-MULTI-NOTE-PLAN-2026-12-20.md` 留到后续视使用情况再做。
+
+- **虚拟视图新建/编辑表单**：v0.4.0 v1 支持 `.runenote/views.json` + 侧栏查看/过滤 + 设置删除；新建/编辑输入表单需在 state 增加表单字段后接 UI（2026-12-20 延后）。
+- **布局自定义增强**：命名新建布局 UI、splitRatio 拖拽、reading 侧栏临时呼出快捷键；settings 分区未 key 的 Rune debug 警告；整库 embedding 索引（8126 次免费请求）待按需触发观察。

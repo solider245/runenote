@@ -23,6 +23,19 @@
 - 测试：**720 passed / 4 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（260 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
 - 发布与落机：tag `v0.3.10`；Release run `50612002756` success；assets sha Linux `34d04c49…` / mac `6bcccca6…` / Windows `a63cb335…`；R2 latest.json sha `79f5da92…`。Hub 升至 0.3.10（旧二进制 `bin/runenote.bak-20261220-182955`）→ `/health` notes8033/seq8044/version0.3.10（数据未动）；omarchy/mac/P16 均 0.3.10（previous=0.3.9），三端 vault=各自 `notes/Obsidian`、sync 停写、AI 统一 `gemini-2.5-flash-lite` 本地网关免费模型；P16 重启 0.3.10 pid 10516，扫描 8126 篇 655ms。
 
+## v0.4.0 — 2026-12-20
+
+- **AI 三槽位（chat / embedding / vision）**：`config.json` 的 `ai` 保留顶层 `base_url/api_key/model` 作为 chat 与默认网关；新增可选 `embedding` / `vision` 对象（各自可填 `base_url/api_key/model`，留空继承顶层；空 model = 该能力禁用）。一个地址配齐三模型、三个地址三把 key、混合继承都支持；旧 config 完全兼容，坏类型逐字段回退。新增 `docs/AI-MODEL-CONFIG.md` + `docs/ai-config.schema.json`；CLI `runenote ai-config --json|--check`（key 只显示是否配置，绝不输出内容）；设置→AI 增加 Embedding/Vision 字段、继承徽标、校验与 `发送前确认` 开关。
+- **Embedding 相关笔记**：本地派生索引 `app_dir/ai-index/<vault-key>/`（`manifest.json` + `vectors.bin`，0600 原子写，损坏/版本不符安全回退；不进 Vault、不同步、可重建）；增量按 sha256 只重算变化、删除 stale；后台重建（进度/取消/失败保留旧向量/连续失败停止）；相关笔记优先语义 top-k，未配置/索引缺失时退回关键词/标题相关。实测免费：`gemini-embedding-2`（3072 维，1.7–3.0 s；`qwen3-embedding-8b` 404 不可用）。
+- **Vision 看图**：只有明确点「让 AI 看图片」才发图（≤2 张，单张 ≤4 MiB，仅 vault 内 png/jpg/jpeg/gif/webp，拒绝路径穿越/隐藏目录/魔术数不符）；AI 面板新增入口，走发送前确认；实测 `gemini-2.5-flash-lite` / `gemini-3.1-flash-lite` 1.5 s 级正确读图。
+- **自动链接**：右侧「链接」页签四段——出链（含未找到标记，不自动建笔记）、反向链接、未链接提及（标题/basename/frontmatter aliases，大小写不敏感，CJK≥2/ASCII≥3 阈值，排除代码块与已链接行，最多 50 条）、相关笔记（语义/关键词来源）。显式链接图按 vault/笔记变更懒加载缓存；未链接提及「转为链接」与相关「插入链接」均走 diff 确认，不直接写盘。
+- **双确认**：所有一键 AI 动作（改写/总结/翻译/检查笔记/看图）默认先进入 `pending_ai` 确认卡（动作/目标/范围/字符数/角色·模型/host，无 key），`ai-pending-send` 才发请求、`ai-pending-cancel` 零副作用；`confirm_before_send` 可关但应用确认永不跳过。AI 回答写回一律先 `apply_preview` diff（追加/替换选区/插入链接）：`ai-apply-confirm` 才保存、`ai-apply-cancel` 字节不变、`ai-apply-copy` 仅复制；错误/空/越界/过期拒绝。
+- **三套布局 + 自定义接口**：`workbench`（默认·阅读工作台：左树+预览+右链接/AI/大纲）、`reading`（沉浸阅读：隐藏左右/ribbon/tabs，居中阅读列 760）、`studio`（创作·AI：紧凑树+编辑/预览分栏+加宽 AI 栏）。`app_dir/layouts.json` 可改宽度/显隐/中栏模式/分栏比例/阅读宽并支持 `custom`；坏 JSON/未知值 clamp 回退；设置页可切换/调整/重置，命令面板可切三套；`docs/LAYOUT-CONFIG.md` + schema。
+- **默认预览**：已有笔记默认以预览打开（`open_existing_in_preview` 默认 true），新建空白/每日笔记仍编辑；`⌘E` 切换。
+- **虚拟视图 v1**：`vault/.runenote/views.json` 保存关键词/标题/文件夹/tags 查询；侧栏列出 saved views 并过滤结果（只读、不移动/建档）；设置页可打开/删除并显示路径；不生成软链接。
+- 附带：`docs/layouts/` 三套 Elyx 静态稿；`docs/AI-ROLES-MODELS-2026-12-20.md`；`docs/EVAL-v0.4.0-2026-12-20.md`；`docs/QA-REAL-v0.4.0-2026-12-20.md`（真实 8126 篇库只读前后指纹一致、check-note 2.13s/1.06s）。
+- 测试：**927 passed / 4 ignored**；check 0 warnings；`scripts/run-acceptance.sh` 全绿（297 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
+
 ## Unreleased
 
 - 2026-12-20：三端 RuneNote 对齐到 NAS Syncthing 的 `notes/Obsidian` 镜像；Hub 自动同步暂停并保留混合数据备份 `runenote-hub-20261220-170521.tar.gz`；记录 `docs/VAULT-ALIGN-2026-12-20.md`。
