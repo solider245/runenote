@@ -101,6 +101,26 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                 .build(k)
                 .key("ai-check-note"),
         );
+    // P0 查笔记：只读检索问答。关键词取下方输入框，命中 0 篇时不会调用 AI。
+    let search_row = row()
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(
+            Button::new("查笔记")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.send_ai_search_notes())
+                .build(k)
+                .key("ai-search-notes"),
+        )
+        .child(
+            text("在笔记库里检索，用输入框的关键词")
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .truncate()
+                .key("ai-search-hint"),
+        );
     let mut messages = col()
         .key("ai-messages")
         .w_full()
@@ -232,7 +252,13 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                             .color(c.text_muted),
                     );
                 } else {
-                    bubble = bubble.child(Markdown::new(m.content.clone()).build(k));
+                    // `[[rel]]` in an answer (a 「查笔记」 citation) becomes a clickable link;
+                    // clicking only opens notes that exist, never creates one.
+                    bubble = bubble.child(
+                        Markdown::new(vault::wikilinks_to_markdown(&m.content))
+                            .on_link(|s: &mut AppState, url| s.handle_ai_link(url))
+                            .build(k),
+                    );
                     // An error bubble is handled above and an empty reply has no
                     // content to append, so this row only exists for real answers.
                     bubble = bubble.child(
@@ -315,6 +341,7 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
         .min_h(0.0)
         .gap(6.0)
         .child(actions)
+        .child(search_row)
         .child(
             row().w_full().items_center().gap(6.0)
                 .child(
@@ -414,7 +441,23 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
             ),
         );
     }
+    // 「查笔记」默认把当前笔记排除在检索结果之外；打开这个开关才让它回到候选里。
+    panel = panel.child(
+        row().w_full().items_center().gap(6.0).child(
+            Switch::new(s.ai.search_include_current)
+                .label("查笔记包含当前笔记")
+                .control_size(ControlSize::Small)
+                .on_toggle(|s: &mut AppState| {
+                    s.ai.search_include_current = !s.ai.search_include_current
+                })
+                .build(k)
+                .key("ai-search-include-current"),
+        ),
+    );
     panel = panel.child(messages);
+    if !s.ai.sources.is_empty() {
+        panel = panel.child(sources_list(s, k));
+    }
     if !stats.is_empty() {
         panel = panel.child(
             text(stats)
@@ -450,6 +493,94 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
         );
     }
     panel.child(input_row)
+}
+
+/// 底部「来源」列表：本次「查笔记」真实附给 AI 的笔记（rel + 命中行 + 片段摘要）。
+/// 引用由 AI 生成，可能不实，所以每条都能点开原笔记核对。
+fn sources_list(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let mut header = format!("来源（{} 篇", s.ai.sources.len());
+    if let Some(q) = &s.ai.sources_query {
+        header.push_str(&format!("，关键词「{}」", crate::ai::truncate_chars(q, 30)));
+    }
+    header.push('）');
+    let mut list = col()
+        .key("ai-sources")
+        .w_full()
+        .gap(2.0)
+        .px(4.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(c.layer_02)
+        .child(text(header).font(k.ty.small).color(c.text_muted).truncate().key("ai-sources-header"));
+    if s.ai.sources_truncated {
+        list = list.child(
+            text(format!(
+                "片段超过 {} 字符，已截断（仅附上前 {} 篇）",
+                crate::ai::RELATED_TOTAL_CHARS,
+                s.ai.sources.len()
+            ))
+            .font(k.ty.small)
+            .color(c.text_accent)
+            .wrap()
+            .wrap_anywhere()
+            .key("ai-sources-truncated"),
+        );
+    }
+    for (i, src) in s.ai.sources.iter().enumerate() {
+        let rel = src.rel.clone();
+        let preview: String = src
+            .snippet
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|l| crate::ai::truncate_chars(l, 60).to_string())
+            .unwrap_or_default();
+        list = list.child(
+            col()
+                .key(format!("ai-source-{i}"))
+                .role("button")
+                .w_full()
+                .py(3.0)
+                .px(5.0)
+                .radius(4.0)
+                .hover(c.hover)
+                .on_press(move |s: &mut AppState| s.open_note(&rel))
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(4.0)
+                        .child(
+                            text(format!("[[{}]]", src.rel))
+                                .font(k.ty.small)
+                                .color(c.text_accent)
+                                .truncate(),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(format!("第 {} 行", src.line))
+                                .font(k.ty.small)
+                                .color(c.text_faint),
+                        ),
+                )
+                .child(
+                    text(preview)
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate(),
+                ),
+        );
+    }
+    list = list.child(
+        text("引用由 AI 生成，请点击核对")
+            .font(k.ty.small)
+            .color(c.text_faint)
+            .wrap()
+            .wrap_anywhere()
+            .key("ai-sources-hint"),
+    );
+    list
 }
 
 fn submit_ai(s: &mut AppState) {

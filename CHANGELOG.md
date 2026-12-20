@@ -15,6 +15,13 @@
 - 测试：**697 passed / 4 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（232 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
 - 发布与落机：tag `v0.3.9`（`391c857`）；Release run `50597836521` success（含 native-file-dialog 后 mac 构建约 12 分钟）；assets sha Linux `e626d901…` / mac `cbc57381…` / Windows `497a410b…`；R2 latest.json sha `41d1e61c…`。Hub 升至 0.3.9（旧二进制 `bin/runenote.bak-20261220-160237`）→ `/health` notes17/seq28/version0.3.9；omarchy/mac/P16 均 0.3.9（previous=0.3.8），三端 sync seq28 skipped17 0 conflicts。P16 用独立 bench app 实测点击「打开其他 Vault…」：日志写入 `vault picker: 请求系统文件夹选择器` 且无失败记录（系统原生文件夹选择器已弹出等待选择），随后关闭测试实例并清理 bench 辅助文件。
 
+## v0.3.10 — 2026-12-20
+
+- **AI 对话跨端（Vault 级存储）**：AI 对话从 `app_dir/ai-chats.json` 迁到 `<vault>/.runenote/ai-chats.json`（0600 原子写，隐藏目录不参与 vault 扫描/sync；三端经 Syncthing 共享同一份对话）。启动时若旧 `app_dir/ai-chats.json` 存在且新文件缺失会一次性复制迁移（旧文件保留，不覆盖已有新文件）；Vault 切换先写回旧库再加载新库，来源不串。无 vault 安全回退。
+- **AI「查笔记」P0（多笔记只读检索）**：右侧 AI 面板新增「查笔记」按钮与「查笔记包含当前笔记」开关；本地复用 `search_body` + `body_cache` 检索 top-k 6 篇、每篇 600 字、总预算 4000 字（去重、默认排除当前笔记、命中 0 不发 AI、空输入 toast）；system prompt `# Related Notes` 带 `[[rel]]` 引用与不可信内容框定；回答中 `[[rel]]` 可点打开、底部来源列表展示真实 rel/行号/片段（引用由 AI 生成请核对）；只读不写任何笔记（AI 引用不存在的 rel 只 toast，不新建文件）；失败沿用错误气泡+重试并重放同一批相关笔记；日志记录 query/hits/字符数/耗时（无正文/key）。
+- 三端 AI 配置与真实库冒烟见 `docs/AI-REAL-SMOKE-2026-12-20.md`（本地网关免费 `gemini-2.5-flash-lite`，三端 HTTP 200 / 1.1–2.6s）；免费模型选型 `docs/AI-FREE-MODELS-2026-12-20.md`；多笔记方案 `docs/AI-MULTI-NOTE-PLAN-2026-12-20.md`。
+- 测试：**720 passed / 4 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（260 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
+
 ## Unreleased
 
 - 2026-12-20：三端 RuneNote 对齐到 NAS Syncthing 的 `notes/Obsidian` 镜像；Hub 自动同步暂停并保留混合数据备份 `runenote-hub-20261220-170521.tar.gz`；记录 `docs/VAULT-ALIGN-2026-12-20.md`。

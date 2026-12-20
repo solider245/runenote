@@ -11,3 +11,5 @@ One line each: what / why deferred / date / condition to come back.
 - **tear 风格 model-based seed/replay 测试**：当前 697 个测试覆盖关键路径；2026-12-20；等核心状态机（sync/AI/vault 切换）再出现难复现的序列 bug 时再做，要求失败自动缩到最短并带 replay token。
 - **rune-view 可嵌入 widget**：Darkline 的 `rune-view` 是复杂可滚动 tile 视图范本；2026-12-20；等 RuneNote 需要做独立可嵌入的编辑器/阅读器组件或大 PDF/长文虚拟化时再参考。
 - **更新点击 E2E / 旧二进制与旧 Vault 清理**：近期三端升级用官方二进制直换+指针+sync 验证；2026-12-20；等要改更新点击链时重跑 E2E；旧 Vault（RuneVault、P16 Documents\\Obsidian Vault）和旧二进制等用户明确确认不用后再清理。
+
+- **多笔记检索 P1（自动附相关笔记 / 跨笔记改写写回 / 范围选择）**：P0 只读「查笔记」已上线（2026-12-20）；自动附相关笔记、跨笔记改写 diff 确认、当前文件夹范围等按 `docs/AI-MULTI-NOTE-PLAN-2026-12-20.md` 留到后续视使用情况再做。

@@ -583,9 +583,17 @@ pub fn sync_state_path(dir: &Path) -> PathBuf {
     dir.join("sync-state.json")
 }
 
-/// Per-note AI conversations (`{ "<note-rel>": [AiMessage, …] }`).
-pub fn ai_chats_path(dir: &Path) -> PathBuf {
-    dir.join("ai-chats.json")
+/// Per-note AI conversations (`{ "<note-rel>": [AiMessage, …] }`), stored inside the vault
+/// so every device sharing it (Syncthing) sees the same chats. `.runenote` is a dotted
+/// directory, so the vault scan and sync skip it like `.obsidian` / `.git`.
+pub fn ai_chats_path(vault_root: &Path) -> PathBuf {
+    vault_root.join(".runenote").join("ai-chats.json")
+}
+
+/// Pre-vault location (`app_dir/ai-chats.json`). Only read once to migrate an existing
+/// installation; the old file is left untouched.
+pub fn legacy_ai_chats_path(app_dir: &Path) -> PathBuf {
+    app_dir.join("ai-chats.json")
 }
 
 /// Messages kept per note; the oldest are dropped so one long chat cannot grow the file
@@ -721,12 +729,20 @@ fn sanitize_ai_messages(messages: &mut Vec<AiMessage>) {
     }
 }
 
-/// Read `app_dir/ai-chats.json`. A missing file, invalid JSON or one broken conversation is
-/// silently ignored, so a damaged file never blocks startup or loses the other notes' chats.
-pub fn load_ai_chats(dir: &Path) -> BTreeMap<String, Vec<AiMessage>> {
-    let path = ai_chats_path(dir);
-    tighten_private_permissions(&path, dir);
-    let Ok(text) = fs::read_to_string(&path) else { return BTreeMap::new() };
+/// Read `<vault_root>/.runenote/ai-chats.json`. A missing file, invalid JSON or one broken
+/// conversation is silently ignored, so a damaged file never blocks startup or loses the
+/// other notes' chats.
+pub fn load_ai_chats(vault_root: &Path) -> BTreeMap<String, Vec<AiMessage>> {
+    let path = ai_chats_path(vault_root);
+    // Keep any permission warning inside the hidden store dir: never write a log into the
+    // vault root, where it would show up as a note.
+    let log_dir = path.parent().unwrap_or(vault_root);
+    load_ai_chats_file(&path, log_dir)
+}
+
+fn load_ai_chats_file(path: &Path, log_dir: &Path) -> BTreeMap<String, Vec<AiMessage>> {
+    tighten_private_permissions(path, log_dir);
+    let Ok(text) = fs::read_to_string(path) else { return BTreeMap::new() };
     let Ok(serde_json::Value::Object(entries)) = serde_json::from_str(&text) else {
         return BTreeMap::new();
     };
@@ -741,8 +757,37 @@ pub fn load_ai_chats(dir: &Path) -> BTreeMap<String, Vec<AiMessage>> {
     chats
 }
 
-/// Atomically write `ai-chats.json` with owner-only permissions (0600 on Unix).
-pub fn save_ai_chats(dir: &Path, chats: &BTreeMap<String, Vec<AiMessage>>) -> Result<(), String> {
+/// Load a vault's chats, seeding it from the pre-vault `app_dir/ai-chats.json` the first
+/// time: only when the vault store does not exist yet and the old file has usable chats.
+/// The legacy file is left in place (a copy, never a move), and an existing vault store is
+/// never overwritten.
+fn load_ai_chats_with_legacy_migration(
+    vault_root: &Path,
+    app_dir: &Path,
+) -> BTreeMap<String, Vec<AiMessage>> {
+    let target = ai_chats_path(vault_root);
+    // Never create the vault root just to migrate: a missing default vault must still go
+    // through `create_default_vault` (welcome/guide notes) on the normal open path.
+    if vault_root.is_dir() && !target.exists() {
+        let legacy = legacy_ai_chats_path(app_dir);
+        if legacy.exists() {
+            let chats = load_ai_chats_file(&legacy, app_dir);
+            if !chats.is_empty() && save_ai_chats(vault_root, &chats).is_ok() {
+                return chats;
+            }
+        }
+    }
+    load_ai_chats(vault_root)
+}
+
+/// Atomically write `<vault_root>/.runenote/ai-chats.json` (creating `.runenote`) with
+/// owner-only permissions (0600 on Unix).
+pub fn save_ai_chats(
+    vault_root: &Path,
+    chats: &BTreeMap<String, Vec<AiMessage>>,
+) -> Result<(), String> {
+    let path = ai_chats_path(vault_root);
+    let dir = path.parent().unwrap_or(vault_root);
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let cleaned: BTreeMap<String, Vec<AiMessage>> = chats
         .iter()
@@ -753,7 +798,7 @@ pub fn save_ai_chats(dir: &Path, chats: &BTreeMap<String, Vec<AiMessage>>) -> Re
         })
         .collect();
     let text = serde_json::to_string_pretty(&cleaned).map_err(|e| e.to_string())?;
-    write_private_file(&ai_chats_path(dir), text.as_bytes()).map_err(|e| e.to_string())
+    write_private_file(&path, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// First free name for an exported conversation: `AI对话/<stem>.md`, else
@@ -1419,6 +1464,16 @@ pub struct AiState {
     pub show_reasoning: bool,
     /// Message indices whose reasoning block is expanded (collapsed by default).
     pub reasoning_open: BTreeSet<usize>,
+    /// Whether 「查笔记」 may retrieve the active note too (off: the search excludes it).
+    pub search_include_current: bool,
+    /// Notes retrieved for the last 「查笔记」 question, rendered as the 来源 list.
+    pub sources: Vec<crate::ai::RelatedNote>,
+    /// True when the related-notes section had to be cut to fit the character budget.
+    pub sources_truncated: bool,
+    /// Keyword that produced [`Self::sources`].
+    pub sources_query: Option<String>,
+    /// Related-notes payload of the last request, replayed verbatim by 重试.
+    pub last_related: Option<crate::ai::RelatedNotes>,
 }
 
 impl Default for AiState {
@@ -1438,6 +1493,11 @@ impl Default for AiState {
             models_open: false,
             show_reasoning: false,
             reasoning_open: BTreeSet::new(),
+            search_include_current: false,
+            sources: Vec::new(),
+            sources_truncated: false,
+            sources_query: None,
+            last_related: None,
         }
     }
 }
@@ -1453,6 +1513,15 @@ impl AiState {
         if !self.reasoning_open.remove(&index) {
             self.reasoning_open.insert(index);
         }
+    }
+
+    /// Drop the 来源 list of the previous answer (new question, note switch, 清空) so one
+    /// conversation's sources can never be shown under another one's answer.
+    pub fn clear_sources(&mut self) {
+        self.sources.clear();
+        self.sources_truncated = false;
+        self.sources_query = None;
+        self.last_related = None;
     }
 }
 
@@ -2010,8 +2079,12 @@ pub struct AppState {
     pub edits: SettingsEdits,
     pub view: View,
     pub ai: AiState,
-    /// Per-note AI conversations, persisted to `app_dir/ai-chats.json`.
+    /// Per-note AI conversations, persisted to `<vault_root>/.runenote/ai-chats.json` (or
+    /// `app_dir/.runenote/ai-chats.json` when no vault is configured).
     pub ai_chats: BTreeMap<String, Vec<AiMessage>>,
+    /// Root the in-memory `ai_chats` map belongs to. Kept separately from `vault` so a
+    /// conversation is always flushed back to the vault it came from, even mid-switch.
+    pub ai_chats_root: Option<PathBuf>,
     /// Note rel currently bound to `ai.messages`; [`AI_CHAT_UNBOUND_KEY`] while no note is open.
     pub ai_chat_key: Option<String>,
     pub ai_test_slot: Option<Arc<Mutex<Option<Result<Vec<String>, String>>>>>,
@@ -2315,6 +2388,7 @@ impl AppState {
             view: View::Notes,
             ai: AiState::default(),
             ai_chats: BTreeMap::new(),
+            ai_chats_root: None,
             ai_chat_key: None,
             ai_test_slot: None,
             ai_test_result: None,
@@ -2396,10 +2470,6 @@ impl AppState {
         s.mcp = mcp::load_mcp(&mcp_path(&s.app_dir));
         // A missing or corrupt cache is silently ignored; only test summaries are restored.
         s.mcp_test_cache = mcp::load_mcp_state(&mcp_state_path(&s.app_dir));
-        // Per-note AI conversations; a missing/corrupt file just starts empty. Bind the
-        // no-note conversation now so it is restored even when the vault is empty.
-        s.ai_chats = load_ai_chats(&s.app_dir);
-        s.sync_ai_chat_to_active();
         mcp::apply_test_summaries(&mut s.mcp, &s.mcp_test_cache);
         s.skills = skills::scan_skills(&skills_dir(&s.app_dir));
         s.mcp_skills_sig = Some(mcp_skills_signature(&s.app_dir));
@@ -2411,6 +2481,13 @@ impl AppState {
         let vault_path = vault_override
             .or_else(|| s.config.vault_path.as_ref().map(PathBuf::from))
             .unwrap_or_else(|| default_vault_path());
+        // Per-note AI conversations live inside the vault. Load them once the root is known
+        // (before the scan is deferred or run) and migrate a pre-vault app_dir file only when
+        // this vault has no store yet. Bind the no-note conversation now so it is restored
+        // even when the vault is empty.
+        s.ai_chats_root = Some(vault_path.clone());
+        s.ai_chats = load_ai_chats_with_legacy_migration(&vault_path, &s.app_dir);
+        s.sync_ai_chat_to_active();
         // v0.3.8: 当前 vault 保证在最近列表里（旧 config.json 可能从没记过它）。
         s.remember_vault(&vault_path);
         if defer_vault {
@@ -2585,6 +2662,9 @@ impl AppState {
         // 默认 vault 建不出来时在这里失败：旧 vault/tabs/配置原样保留。
         self.start_vault_scan(path)?;
         self.reset_for_vault_switch();
+        // 旧 vault 的对话已在上一步写回；换成新 vault 的对话再扫描，扫描过程中
+        // 打开笔记时 `sync_ai_chat_to_active` 只会看到新 vault 的数据。
+        self.adopt_ai_chats_for_vault(path);
         while !self.step_vault_scan(usize::MAX) {}
         // step_vault_scan 已更新 config.vault_path / recent_vaults 并落盘；这里补上传入的
         //（可能是相对的）路径，并关闭弹窗。
@@ -2595,6 +2675,15 @@ impl AppState {
 
     /// 切换 Vault 前清掉与旧 vault 绑定的界面/缓存/搜索/AI 会话状态（磁盘上的笔记不动）。
     fn reset_for_vault_switch(&mut self) {
+        // AI 会话绑定在旧 vault 的笔记上：先停流式回复并把已到达的内容写回旧 vault，
+        // 此时旧 vault 根还在，`ai_chats_root` 也仍指向它。新 vault 的对话由
+        // `adopt_ai_chats_for_vault` 在清空后加载。
+        if self.ai.streaming {
+            self.stop_ai();
+            self.ai.streaming = false;
+            self.ai.task = None;
+        }
+        self.flush_ai_chat();
         self.vault = None;
         self.vault_pending = None;
         self.tabs.clear();
@@ -2630,15 +2719,6 @@ impl AppState {
         // 旧 vault 的延迟自动提交不能落到新 vault 上。
         self.git.pending = None;
         self.config.last_note = None;
-        // AI 会话绑定在旧 vault 的笔记上：先写回，再退回无笔记键。
-        if self.ai.streaming {
-            self.stop_ai();
-            self.ai.streaming = false;
-            self.ai.task = None;
-        }
-        self.flush_ai_chat();
-        self.ai_chat_key = Some(AI_CHAT_UNBOUND_KEY.to_string());
-        self.ai.messages = self.ai_chats.get(AI_CHAT_UNBOUND_KEY).cloned().unwrap_or_default();
     }
 
     /// Remember the last scan for the UI and append the `scan N notes in M ms` log line (#61).
@@ -2686,25 +2766,80 @@ impl AppState {
         }
         let unreadable = self.ensure_body_cache();
         let max_hits = self.config.search.effective_max_hits();
-        // Borrow bodies straight out of the cache instead of cloning the whole vault into
-        // a temporary map (v0.3.5: that copy doubled the peak RSS of an 8k-note search).
-        let hits = match &self.vault {
-            Some(v) => {
-                let bodies: Vec<(&str, &str)> = v
-                    .notes
-                    .iter()
-                    .filter(|n| !unreadable.contains(&n.rel))
-                    .filter_map(|n| {
-                        self.body_cache
-                            .get(n.rel.as_str())
-                            .map(|e| (n.rel.as_str(), e.body.as_str()))
-                    })
-                    .collect();
-                search::search_body(&v.notes, &bodies, &q, max_hits)
+        self.search.body_hits = self.search_bodies(&q, max_hits, &unreadable, None);
+    }
+
+    /// Body-search the cached vault bodies, borrowing them straight out of [`Self::body_cache`]
+    /// instead of cloning the whole vault into a temporary map (v0.3.5: that copy doubled the
+    /// peak RSS of an 8k-note search). `unreadable` rels are skipped and `exclude` drops one
+    /// note from the results. Read-only: nothing is read from or written to disk here beyond
+    /// [`Self::ensure_body_cache`]'s mtime/size-validated refresh.
+    fn search_bodies(
+        &self,
+        query: &str,
+        max_hits: usize,
+        unreadable: &std::collections::HashSet<String>,
+        exclude: Option<&str>,
+    ) -> Vec<SearchHit> {
+        let Some(v) = &self.vault else { return Vec::new() };
+        let bodies: Vec<(&str, &str)> = v
+            .notes
+            .iter()
+            .filter(|n| !unreadable.contains(&n.rel))
+            .filter(|n| Some(n.rel.as_str()) != exclude)
+            .filter_map(|n| self.body_cache.get(n.rel.as_str()).map(|e| (n.rel.as_str(), e.body.as_str())))
+            .collect();
+        search::search_body(&v.notes, &bodies, query, max_hits)
+    }
+
+    /// Local retrieval behind 「查笔记」: the top [`crate::ai::RELATED_TOP_K`] notes matching
+    /// `query`, one [`crate::ai::RELATED_SNIPPET_CHARS`] snippet each, deduped by rel, the
+    /// active note excluded unless [`AiState::search_include_current`] is on, and cut to
+    /// [`crate::ai::RELATED_TOTAL_CHARS`]. Returns the bundle plus the raw hit count (for the
+    /// log line). Never writes anything.
+    fn related_notes_for(&mut self, query: &str) -> (crate::ai::RelatedNotes, usize) {
+        let query = query.trim().to_string();
+        let mut bundle = crate::ai::RelatedNotes { query: query.clone(), ..Default::default() };
+        if query.is_empty() || self.vault.is_none() {
+            return (bundle, 0);
+        }
+        let unreadable = self.ensure_body_cache();
+        let exclude = if self.ai.search_include_current { None } else { self.active_note_rel() };
+        let max_hits = self.config.search.effective_max_hits();
+        let mut hits = self.search_bodies(&query, max_hits, &unreadable, exclude.as_deref());
+        // One very repetitive note can swallow the whole hit cap: widen the scan once when
+        // the first pass could not fill top-k with distinct notes.
+        let distinct = hits.iter().map(|h| h.rel.as_str()).collect::<std::collections::HashSet<_>>().len();
+        if hits.len() >= max_hits && distinct < crate::ai::RELATED_TOP_K {
+            hits = self.search_bodies(&query, search::MAX_HITS_LIMIT, &unreadable, exclude.as_deref());
+        }
+        let hit_count = hits.len();
+        let mut picked: Vec<crate::ai::RelatedNote> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for hit in &hits {
+            if picked.len() >= crate::ai::RELATED_TOP_K {
+                break;
             }
-            None => Vec::new(),
-        };
-        self.search.body_hits = hits;
+            // Same rel only once: the first (earliest) matching line wins.
+            if !seen.insert(hit.rel.as_str()) {
+                continue;
+            }
+            let snippet = match self.body_cache.get(hit.rel.as_str()) {
+                Some(entry) => crate::ai::related_snippet(&entry.body, hit.line, crate::ai::RELATED_SNIPPET_CHARS),
+                // Body over the search limit or unreadable: keep the short search snippet.
+                None => hit.snippet.clone(),
+            };
+            picked.push(crate::ai::RelatedNote {
+                rel: hit.rel.clone(),
+                title: hit.title.clone(),
+                line: hit.line,
+                snippet,
+            });
+        }
+        let (kept, truncated) = crate::ai::fit_related_budget(&picked, crate::ai::RELATED_TOTAL_CHARS);
+        bundle.notes = kept;
+        bundle.truncated = truncated;
+        (bundle, hit_count)
     }
 
     /// Schedule a body search refresh after a 150ms typing debounce (poll handles the timer).
@@ -2782,8 +2917,46 @@ impl AppState {
         self.active_tab().map(|t| t.note_path.clone())
     }
 
-    /// Write the in-memory conversation into the per-note map (and `ai-chats.json`) when it
-    /// changed. An empty conversation writes nothing: only an explicit 清空 deletes an entry.
+    /// Root the in-memory chat map is stored under: the vault it was loaded from, else the
+    /// active/pending vault, else the app dir. Never panics when no vault is open.
+    fn ai_chats_io_root(&self) -> PathBuf {
+        self.ai_chats_root
+            .clone()
+            .or_else(|| self.vault.as_ref().map(|v| v.root.clone()))
+            .or_else(|| self.vault_pending.clone())
+            .or_else(|| self.config.vault_path.as_ref().map(PathBuf::from))
+            .unwrap_or_else(|| self.app_dir.clone())
+    }
+
+    /// Load `vault_root`'s conversations and bind the UI to the active note. The previous
+    /// map must already be flushed: this replaces it without writing anything.
+    fn adopt_ai_chats_for_vault(&mut self, vault_root: &Path) {
+        self.ai_chats_root = Some(vault_root.to_path_buf());
+        self.ai_chats = load_ai_chats(vault_root);
+        let next = self.active_note_rel().unwrap_or_else(|| AI_CHAT_UNBOUND_KEY.to_string());
+        self.bind_ai_chat(next);
+    }
+
+    /// Point `ai.messages` at `next`'s conversation. Transient per-conversation UI state
+    /// does not carry over.
+    fn bind_ai_chat(&mut self, next: String) {
+        self.ai_chat_key = Some(next.clone());
+        self.ai.messages = self.ai_chats.get(&next).cloned().unwrap_or_default();
+        self.ai.reasoning_open.clear();
+        // 来源属于上一段对话的「查笔记」回答：换对话后绝不带过去。
+        self.ai.clear_sources();
+        self.ai.last_error = None;
+        self.ai.last_prompt = None;
+        self.ai.notice = None;
+        self.ai.usage = None;
+        self.ai.duration_ms = None;
+        self.ai.streaming = false;
+        self.ai.task = None;
+    }
+
+    /// Write the in-memory conversation into the per-note map (and the current vault's
+    /// `.runenote/ai-chats.json`) when it changed. An empty conversation writes nothing:
+    /// only an explicit 清空 deletes an entry.
     pub fn flush_ai_chat(&mut self) {
         let key = self.ai_chat_key.clone().unwrap_or_else(|| AI_CHAT_UNBOUND_KEY.to_string());
         let mut messages = self.ai.messages.clone();
@@ -2792,7 +2965,8 @@ impl AppState {
             return;
         }
         self.ai_chats.insert(key, messages);
-        let _ = save_ai_chats(&self.app_dir, &self.ai_chats);
+        let root = self.ai_chats_io_root();
+        let _ = save_ai_chats(&root, &self.ai_chats);
     }
 
     /// Bind `ai.messages` to the active note: flush the old conversation first, then load the
@@ -2809,17 +2983,7 @@ impl AppState {
             self.stop_ai();
         }
         self.flush_ai_chat();
-        self.ai_chat_key = Some(next.clone());
-        self.ai.messages = self.ai_chats.get(&next).cloned().unwrap_or_default();
-        // Transient per-conversation UI state does not carry over.
-        self.ai.reasoning_open.clear();
-        self.ai.last_error = None;
-        self.ai.last_prompt = None;
-        self.ai.notice = None;
-        self.ai.usage = None;
-        self.ai.duration_ms = None;
-        self.ai.streaming = false;
-        self.ai.task = None;
+        self.bind_ai_chat(next);
     }
 
     pub fn load_editor_for_active(&mut self) {
@@ -3063,7 +3227,8 @@ impl AppState {
                 // Keep the AI conversation attached to the note under its new rel.
                 if let Some(chat) = self.ai_chats.remove(rel) {
                     self.ai_chats.insert(new_rel.clone(), chat);
-                    let _ = save_ai_chats(&self.app_dir, &self.ai_chats);
+                    let root = self.ai_chats_io_root();
+                    let _ = save_ai_chats(&root, &self.ai_chats);
                 }
                 if self.ai_chat_key.as_deref() == Some(rel) {
                     self.ai_chat_key = Some(new_rel.clone());
@@ -3322,9 +3487,14 @@ impl AppState {
     }
 
     /// System prompt for the next AI request: skills + optional note + the active note's
-    /// kind guidance (empty for plain notes).
-    pub fn ai_system_prompt(&self, note: Option<&str>) -> String {
-        crate::ai::build_system_prompt_for_kind(&self.skills, note, &self.active_kind())
+    /// kind guidance (empty for plain notes), plus the 「查笔记」 `# Related Notes` section
+    /// when `related` is given. Without it the prompt is byte-identical to the plain one.
+    pub fn ai_system_prompt_with_related(
+        &self,
+        note: Option<&str>,
+        related: Option<&crate::ai::RelatedNotes>,
+    ) -> String {
+        crate::ai::build_system_prompt_with_related(&self.skills, note, &self.active_kind(), related)
     }
 
     /// Modification time of a note as recorded by the last vault scan (0 when unknown).
@@ -3669,6 +3839,39 @@ impl AppState {
         }
     }
 
+    /// Follow a link clicked inside an AI answer: internal wikilinks open the note when it
+    /// exists and only toast when it does not — unlike [`Self::open_wikilink`] this never
+    /// creates a note, because citations are AI-generated and may be hallucinated.
+    pub fn handle_ai_link(&mut self, url: &str) {
+        let url = url.trim();
+        if let Some(target) = url.strip_prefix("runenote://wikilink/") {
+            self.open_wikilink_readonly(target);
+        } else {
+            self.handle_link(url);
+        }
+    }
+
+    /// Open a `[[target]]` that exists in the vault; a missing one is reported, never created.
+    fn open_wikilink_readonly(&mut self, target: &str) {
+        let notes = self.vault.as_ref().map(|v| v.notes.clone()).unwrap_or_default();
+        let (note_part, anchor) = vault::split_wikilink_anchor(target);
+        if note_part.is_empty() {
+            if let Some(heading) = anchor {
+                if let Some(rel) = self.active_tab().map(|t| t.note_path.clone()) {
+                    self.open_note_at_heading(&rel, Some(heading));
+                }
+            }
+            return;
+        }
+        match vault::resolve_wikilink(&notes, note_part) {
+            Some(rel) => self.open_note_at_heading(&rel, anchor),
+            None => self.set_toast(format!(
+                "笔记不存在：{}",
+                crate::ai::truncate_chars(note_part, 60)
+            )),
+        }
+    }
+
     /// Queue `text` for the OS clipboard (flushed by `app::poll`) and confirm with a toast.
     pub fn copy_text(&mut self, text: impl Into<String>, label: &str) {
         let text = text.into();
@@ -3990,9 +4193,11 @@ impl AppState {
         self.ai.duration_ms = None;
         self.ai.models_open = false;
         self.ai.reasoning_open.clear();
+        self.ai.clear_sources();
         let key = self.ai_chat_key.clone().unwrap_or_else(|| AI_CHAT_UNBOUND_KEY.to_string());
         if self.ai_chats.remove(&key).is_some() {
-            let _ = save_ai_chats(&self.app_dir, &self.ai_chats);
+            let root = self.ai_chats_io_root();
+            let _ = save_ai_chats(&root, &self.ai_chats);
         }
     }
 
@@ -4035,7 +4240,10 @@ impl AppState {
             self.ai.messages.pop();
         }
         self.ai.last_error = None;
-        self.send_ai(prompt);
+        // A failed 「查笔记」 question must be retried with the very same related notes,
+        // otherwise the retry would answer without the snippets it was asked about.
+        let related = self.ai.last_related.clone();
+        self.send_ai_inner(prompt, false, related);
     }
 
     pub fn start_ai_test(&mut self) {
@@ -5268,16 +5476,63 @@ impl AppState {
     }
 
     pub fn send_ai(&mut self, prompt: String) {
-        self.send_ai_inner(prompt, false);
+        self.send_ai_inner(prompt, false, None);
     }
 
     /// Like [`Self::send_ai`], but always attaches the active note. Used by
     /// 「检查当前笔记」, which must see the note even when 附加当前笔记 is off.
     pub fn send_ai_with_note(&mut self, prompt: String) {
-        self.send_ai_inner(prompt, true);
+        self.send_ai_inner(prompt, true, None);
     }
 
-    fn send_ai_inner(&mut self, prompt: String, force_note: bool) {
+    /// AI panel 「查笔记」: search the vault for the keyword in the input box and ask the AI to
+    /// answer from the top related notes (read-only — nothing is written to any note). An
+    /// empty keyword only toasts, and zero hits never reach the AI at all.
+    pub fn send_ai_search_notes(&mut self) {
+        if self.ai.streaming {
+            return;
+        }
+        let query = self.ai.input.text.trim().to_string();
+        if query.is_empty() {
+            self.set_toast("请输入关键词");
+            return;
+        }
+        if self.vault.is_none() {
+            self.set_toast("没有打开的笔记库");
+            return;
+        }
+        let started = std::time::Instant::now();
+        let (bundle, hits) = self.related_notes_for(&query);
+        let search_ms = started.elapsed().as_millis();
+        let snippet_chars: usize = bundle.notes.iter().map(|n| n.snippet.chars().count()).sum();
+        // 只记检索元数据：关键词、命中/片段字符数与耗时，绝不写笔记正文或 API Key。
+        crate::log::log_line(
+            &self.app_dir,
+            &format!(
+                "查笔记: query={:?} hits={} notes={} snippet_chars={} truncated={} search_ms={}",
+                crate::ai::truncate_chars(&query, 80),
+                hits,
+                bundle.notes.len(),
+                snippet_chars,
+                bundle.truncated,
+                search_ms
+            ),
+        );
+        if bundle.notes.is_empty() {
+            self.set_toast("库里没找到相关笔记，试试换关键词");
+            return;
+        }
+        self.ai.input = TextEdit::new("");
+        let prompt = crate::ai::search_notes_prompt(&query);
+        self.send_ai_inner(prompt, false, Some(bundle));
+    }
+
+    fn send_ai_inner(
+        &mut self,
+        prompt: String,
+        force_note: bool,
+        related: Option<crate::ai::RelatedNotes>,
+    ) {
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() || self.ai.streaming {
             return;
@@ -5286,6 +5541,14 @@ impl AppState {
         self.ai.reasoning_open.retain(|&i| i < self.ai.messages.len());
         self.ai.messages.push(AiMessage::user(prompt.clone()));
         self.ai.last_prompt = Some(prompt.clone());
+        // 来源属于这一次提问：先清掉上一轮的，再由 `related` 重新填上（重试同样走这里）。
+        self.ai.clear_sources();
+        if let Some(r) = &related {
+            self.ai.sources = r.notes.clone();
+            self.ai.sources_truncated = r.truncated;
+            self.ai.sources_query = Some(r.query.clone());
+            self.ai.last_related = Some(r.clone());
+        }
         let note = if force_note || self.ai.include_note { Some(self.active_body()) } else { None };
         if note.as_deref().is_some_and(crate::ai::note_truncated) {
             self.set_toast(format!(
@@ -5293,7 +5556,7 @@ impl AppState {
                 crate::ai::NOTE_CHAR_LIMIT
             ));
         }
-        let system = self.ai_system_prompt(note.as_deref());
+        let system = self.ai_system_prompt_with_related(note.as_deref(), related.as_ref());
         let history: Vec<AiMessage> = self.ai.messages[..self.ai.messages.len() - 1].to_vec();
         let body = crate::ai::build_request(
             &self.config.ai.model,
@@ -7081,7 +7344,7 @@ mod ui_robust_tests {
         assert_eq!(s.ai.messages, vec![AiMessage::user("a 的问题")]);
         s.open_note("b.md");
         assert_eq!(s.ai.messages, vec![AiMessage::assistant("b 的回答")]);
-        assert_eq!(load_ai_chats(&s.app_dir).len(), 2);
+        assert_eq!(load_ai_chats(&vault_dir).len(), 2);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -7096,13 +7359,13 @@ mod ui_robust_tests {
         s.ai.messages = vec![AiMessage::user("跟着改名走")];
         s.flush_ai_chat();
         assert_eq!(s.rename_note("a.md", "b"), Some("b.md".to_string()));
-        let saved = load_ai_chats(&s.app_dir);
+        let saved = load_ai_chats(&vault_dir);
         assert!(!saved.contains_key("a.md"), "{saved:?}");
         assert_eq!(saved.get("b.md"), Some(&vec![AiMessage::user("跟着改名走")]));
         assert_eq!(s.ai.messages, vec![AiMessage::user("跟着改名走")]);
         s.ai.messages.push(AiMessage::assistant("继续"));
         s.flush_ai_chat();
-        assert_eq!(load_ai_chats(&s.app_dir)["b.md"].len(), 2);
+        assert_eq!(load_ai_chats(&vault_dir)["b.md"].len(), 2);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -7121,7 +7384,7 @@ mod ui_robust_tests {
         s.open_note("a.md");
         s.clear_ai();
         assert!(s.ai.messages.is_empty());
-        let saved = load_ai_chats(&s.app_dir);
+        let saved = load_ai_chats(&vault_dir);
         assert!(!saved.contains_key("a.md"), "{saved:?}");
         assert_eq!(saved.get("b.md"), Some(&vec![AiMessage::user("b")]));
         s.open_note("b.md");
@@ -7136,18 +7399,19 @@ mod ui_robust_tests {
         let vault_dir = s.vault.as_ref().unwrap().root.clone();
         fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
         s.refresh_vault();
-        fs::write(ai_chats_path(&s.app_dir), "{ not json").unwrap();
-        assert!(load_ai_chats(&s.app_dir).is_empty());
+        fs::create_dir_all(ai_chats_path(&vault_dir).parent().unwrap()).unwrap();
+        fs::write(ai_chats_path(&vault_dir), "{ not json").unwrap();
+        assert!(load_ai_chats(&vault_dir).is_empty());
         s.open_note("a.md");
         s.ai.messages = vec![AiMessage::user("还能聊")];
         s.flush_ai_chat();
-        assert_eq!(load_ai_chats(&s.app_dir).get("a.md"), Some(&vec![AiMessage::user("还能聊")]));
+        assert_eq!(load_ai_chats(&vault_dir).get("a.md"), Some(&vec![AiMessage::user("还能聊")]));
         fs::write(
-            ai_chats_path(&s.app_dir),
+            ai_chats_path(&vault_dir),
             r#"{"a.md":[{"role":"user","content":"ok"}],"b.md":"broken"}"#,
         )
         .unwrap();
-        let saved = load_ai_chats(&s.app_dir);
+        let saved = load_ai_chats(&vault_dir);
         assert_eq!(saved.len(), 1, "one broken entry must not drop the rest: {saved:?}");
         assert_eq!(saved["a.md"][0].content, "ok");
         let _ = fs::remove_dir_all(&root);
@@ -7165,14 +7429,16 @@ mod ui_robust_tests {
         let mut chats = BTreeMap::new();
         chats.insert("a.md".to_string(), messages);
         save_ai_chats(&dir, &chats).unwrap();
-        let mode = fs::metadata(ai_chats_path(&dir)).unwrap().permissions().mode() & 0o777;
+        let store = ai_chats_path(&dir);
+        assert_eq!(store, dir.join(".runenote").join("ai-chats.json"));
+        let mode = fs::metadata(&store).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let saved = load_ai_chats(&dir);
         let got = &saved["a.md"];
         assert_eq!(got.len(), AI_CHAT_MAX_MESSAGES);
         assert_eq!(got.first().unwrap().content, "m005", "oldest are dropped");
         assert_eq!(got.last().unwrap().content, format!("m{:03}", AI_CHAT_MAX_MESSAGES + 4));
-        let leftovers: Vec<String> = fs::read_dir(&dir)
+        let leftovers: Vec<String> = fs::read_dir(store.parent().unwrap())
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().to_string())
@@ -7193,7 +7459,7 @@ mod ui_robust_tests {
         s.ai.messages =
             (0..AI_CHAT_MAX_MESSAGES + 3).map(|i| AiMessage::user(format!("m{i:03}"))).collect();
         s.flush_ai_chat();
-        let saved = load_ai_chats(&s.app_dir);
+        let saved = load_ai_chats(&vault_dir);
         let got = &saved["a.md"];
         assert_eq!(got.len(), AI_CHAT_MAX_MESSAGES);
         assert_eq!(got.last().unwrap().content, format!("m{:03}", AI_CHAT_MAX_MESSAGES + 2));
@@ -7204,19 +7470,149 @@ mod ui_robust_tests {
     #[test]
     fn ai_chat_without_a_note_uses_the_unbound_key() {
         let (root, mut s) = state_with_vault("ai-chat-unbound");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
         s.sync_ai_chat_to_active();
         s.ai.messages = vec![AiMessage::user("没有笔记也不丢")];
         s.flush_ai_chat();
         assert_eq!(
-            load_ai_chats(&s.app_dir).get(AI_CHAT_UNBOUND_KEY),
+            load_ai_chats(&vault_dir).get(AI_CHAT_UNBOUND_KEY),
             Some(&vec![AiMessage::user("没有笔记也不丢")])
         );
         let app_dir = s.app_dir.clone();
-        let vault_dir = s.vault.as_ref().unwrap().root.clone();
         drop(s);
         let mut s = AppState::setup(app_dir, Some(vault_dir));
         s.sync_ai_chat_to_active();
         assert_eq!(s.ai.messages, vec![AiMessage::user("没有笔记也不丢")]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 对话文件在 vault 的隐藏目录里，且不会被当成笔记扫描。
+    #[test]
+    fn ai_chats_store_is_vault_scoped_and_ignored_by_the_scan() {
+        let dir = tmp("ai-chat-vault-store");
+        let mut chats = BTreeMap::new();
+        chats.insert("a.md".to_string(), vec![AiMessage::user("共享对话")]);
+        save_ai_chats(&dir, &chats).unwrap();
+        assert_eq!(ai_chats_path(&dir), dir.join(".runenote").join("ai-chats.json"));
+        assert!(dir.join(".runenote/ai-chats.json").is_file());
+        assert_eq!(load_ai_chats(&dir), chats);
+        // Even a .md dropped into the hidden store is not a vault note.
+        fs::write(dir.join(".runenote/not-a-note.md"), "# hidden\n").unwrap();
+        let (notes, dirs) = vault::scan(&dir);
+        assert!(notes.iter().all(|n| !n.rel.starts_with(".runenote")), "{notes:?}");
+        assert!(!dirs.iter().any(|d| d == ".runenote"), "{dirs:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 旧 app_dir/ai-chats.json 只迁进空 vault；已有新文件不覆盖，别的 vault 不继承。
+    #[test]
+    fn legacy_app_dir_chats_migrate_into_an_empty_vault_once() {
+        let root = tmp("ai-chat-migrate");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let legacy: BTreeMap<String, Vec<AiMessage>> =
+            BTreeMap::from([("a.md".to_string(), vec![AiMessage::user("旧对话")])]);
+        fs::write(
+            legacy_ai_chats_path(&app_dir),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let s = AppState::setup(app_dir.clone(), Some(vault_dir.clone()));
+        assert_eq!(s.ai_chats, legacy);
+        assert_eq!(load_ai_chats(&vault_dir), legacy);
+        assert!(legacy_ai_chats_path(&app_dir).exists(), "旧文件迁走不删");
+
+        // 新文件已存在：即使旧文件还有别的对话也不再覆盖。
+        let newer: BTreeMap<String, Vec<AiMessage>> =
+            BTreeMap::from([("b.md".to_string(), vec![AiMessage::user("新对话")])]);
+        save_ai_chats(&vault_dir, &newer).unwrap();
+        fs::write(
+            legacy_ai_chats_path(&app_dir),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let s = AppState::setup(app_dir.clone(), Some(vault_dir.clone()));
+        assert_eq!(s.ai_chats, newer);
+        assert_eq!(load_ai_chats(&vault_dir), newer, "existing store wins");
+
+        // 切到另一个空 vault 不继承 app_dir 的旧对话。
+        let other = root.join("vault2");
+        fs::create_dir_all(&other).unwrap();
+        let mut s = AppState::setup(app_dir.clone(), Some(vault_dir.clone()));
+        s.switch_vault(&other).unwrap();
+        assert!(s.ai_chats.is_empty(), "{:?}", s.ai_chats);
+        assert!(!ai_chats_path(&other).exists(), "no chats written into the other vault");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 两个 vault 各存各的对话；切走再切回，原来的对话还在。
+    #[test]
+    fn switching_vaults_isolates_ai_chats_and_switching_back_restores() {
+        let (root, mut s) = state_with_vault("ai-chat-vault-isolation");
+        let v1 = s.vault.as_ref().unwrap().root.clone();
+        fs::write(v1.join("a.md"), "# A\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.ai.messages = vec![AiMessage::user("vault1 问")];
+        s.flush_ai_chat();
+
+        let v2 = root.join("vault2");
+        fs::create_dir_all(&v2).unwrap();
+        fs::write(v2.join("a.md"), "# A2\n").unwrap();
+        s.switch_vault(&v2).unwrap();
+        assert!(s.ai.messages.is_empty(), "new vault starts empty: {:?}", s.ai.messages);
+        s.open_note("a.md");
+        s.ai.messages = vec![AiMessage::assistant("vault2 答")];
+        s.flush_ai_chat();
+
+        assert_eq!(load_ai_chats(&v1)["a.md"], vec![AiMessage::user("vault1 问")]);
+        assert_eq!(load_ai_chats(&v2)["a.md"], vec![AiMessage::assistant("vault2 答")]);
+
+        s.switch_vault(&v1).unwrap();
+        assert_eq!(s.ai.messages, vec![AiMessage::user("vault1 问")]);
+        assert_eq!(
+            load_ai_chats(&v2)["a.md"],
+            vec![AiMessage::assistant("vault2 答")],
+            "switching back does not touch the other vault"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 延迟扫描的启动路径也在扫描前就从待打开 vault 读对话。
+    #[test]
+    fn deferred_setup_loads_chats_from_the_pending_vault() {
+        let root = tmp("ai-chat-deferred");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let chats: BTreeMap<String, Vec<AiMessage>> =
+            BTreeMap::from([("a.md".to_string(), vec![AiMessage::user("先读再扫")])]);
+        save_ai_chats(&vault_dir, &chats).unwrap();
+        let mut s = AppState::setup_shell(app_dir, Some(vault_dir.clone()));
+        assert!(s.vault.is_none(), "the scan is deferred");
+        assert_eq!(s.ai_chats_root.as_deref(), Some(vault_dir.as_path()));
+        assert_eq!(s.ai_chats, chats);
+        assert!(s.flush_pending_vault());
+        assert!(s.vault.is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 没有任何 vault 时退回 app_dir，不 panic、不丢内存里的对话。
+    #[test]
+    fn ai_chat_without_a_vault_falls_back_to_the_app_dir() {
+        let (root, mut s) = state_with_vault("ai-chat-no-vault");
+        s.vault = None;
+        s.vault_pending = None;
+        s.config.vault_path = None;
+        s.ai_chats_root = None;
+        s.ai_chat_key = Some("a.md".to_string());
+        s.ai.messages = vec![AiMessage::user("没有 vault")];
+        s.flush_ai_chat();
+        assert_eq!(load_ai_chats(&s.app_dir)["a.md"], vec![AiMessage::user("没有 vault")]);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -7326,13 +7722,13 @@ mod ui_robust_tests {
         s.refresh_vault();
         s.open_note("r.md");
         assert_eq!(s.active_kind(), "report");
-        let report = s.ai_system_prompt(Some("# R"));
+        let report = s.ai_system_prompt_with_related(Some("# R"), None);
         assert!(report.contains("# Note Kind: report"), "{report}");
         assert!(report.contains("证据"), "{report}");
 
         s.open_note("p.md");
         assert_eq!(s.active_kind(), "note");
-        let plain = s.ai_system_prompt(Some("# P"));
+        let plain = s.ai_system_prompt_with_related(Some("# P"), None);
         assert!(!plain.contains("# Note Kind"), "{plain}");
         let _ = fs::remove_dir_all(&root);
     }
@@ -7361,6 +7757,279 @@ mod ui_robust_tests {
             "empty AI config keeps the existing error path: {:?}",
             s.ai.messages
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // P0 查笔记：本地检索 top-k（6 篇）、同一 rel 去重、默认排除当前笔记、片段与总字符预算。
+    #[test]
+    fn search_notes_retrieves_top_k_dedupes_and_excludes_the_active_note() {
+        let (root, mut s) = state_with_vault("ai-search-notes");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        for i in 0..8 {
+            fs::write(vault_dir.join(format!("n{i}.md")), format!("# N{i}\n\n紫水晶 项目 {i}\n")).unwrap();
+        }
+        // The active note repeats the keyword twice: it must still appear at most once —
+        // and by default not at all.
+        fs::write(vault_dir.join("a.md"), "# A\n\n紫水晶 项目 当前\n紫水晶 项目 再次\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        let before = fs::read_to_string(vault_dir.join("a.md")).unwrap();
+        s.ai.input = TextEdit::new(" 紫水晶 项目 ");
+        s.send_ai_search_notes();
+
+        assert_eq!(s.ai.sources.len(), crate::ai::RELATED_TOP_K, "{:?}", s.ai.sources);
+        let rels: Vec<&str> = s.ai.sources.iter().map(|n| n.rel.as_str()).collect();
+        assert!(!rels.contains(&"a.md"), "active note is excluded by default: {rels:?}");
+        let unique: std::collections::HashSet<&str> = rels.iter().copied().collect();
+        assert_eq!(unique.len(), rels.len(), "duplicate rels in {rels:?}");
+        assert_eq!(rels, vec!["n0.md", "n1.md", "n2.md", "n3.md", "n4.md", "n5.md"]);
+        assert_eq!(s.ai.sources_query.as_deref(), Some("紫水晶 项目"));
+        assert!(!s.ai.sources_truncated);
+        for n in &s.ai.sources {
+            assert!(n.snippet.contains("紫水晶 项目"), "{}: {}", n.rel, n.snippet);
+            assert!(n.snippet.chars().count() <= crate::ai::RELATED_SNIPPET_CHARS);
+            assert!(n.line >= 1);
+            assert_eq!(n.title, n.rel.trim_end_matches(".md"));
+        }
+        let total: usize = s.ai.sources.iter().map(|n| n.snippet.chars().count()).sum();
+        assert!(total <= crate::ai::RELATED_TOTAL_CHARS, "{total}");
+
+        // The question itself went out through the normal AI path (no key -> error bubble),
+        // and the keyword box was cleared.
+        assert_eq!(s.ai.messages[0].role, "user");
+        assert!(s.ai.messages[0].content.contains("紫水晶 项目"));
+        assert!(s.ai.messages.iter().any(|m| m.error && m.content.contains("API Key")));
+        assert_eq!(s.ai.input.text, "");
+        // Read-only: the vault is byte-identical afterwards.
+        assert_eq!(fs::read_to_string(vault_dir.join("a.md")).unwrap(), before);
+
+        // With the switch on, the active note joins the candidates again.
+        s.ai.search_include_current = true;
+        s.ai.input = TextEdit::new("紫水晶 项目");
+        s.send_ai_search_notes();
+        let rels: Vec<&str> = s.ai.sources.iter().map(|n| n.rel.as_str()).collect();
+        assert_eq!(rels.first().copied(), Some("a.md"), "{rels:?}");
+        assert_eq!(rels.len(), crate::ai::RELATED_TOP_K);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // P0 查笔记：命中 0 篇不调用 AI，只 toast 提示换关键词（关键词留在输入框里可改）。
+    #[test]
+    fn search_notes_zero_hits_toasts_and_never_calls_the_ai() {
+        let (root, mut s) = state_with_vault("ai-search-none");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n\n普通内容\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.ai.input = TextEdit::new("没有的词");
+        s.send_ai_search_notes();
+        assert_eq!(s.toast.as_deref(), Some("库里没找到相关笔记，试试换关键词"));
+        assert!(s.ai.messages.is_empty(), "zero hits must not reach the AI: {:?}", s.ai.messages);
+        assert!(s.ai.task.is_none());
+        assert!(!s.ai.streaming);
+        assert!(s.ai.sources.is_empty());
+        assert!(s.ai.last_related.is_none());
+        assert_eq!(s.ai.input.text, "没有的词", "the keyword stays so it can be edited");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // P0 查笔记：空输入只 toast，不发检索也不发请求。
+    #[test]
+    fn search_notes_empty_input_only_toasts() {
+        let (root, mut s) = state_with_vault("ai-search-empty");
+        s.ai.input = TextEdit::new("   ");
+        s.send_ai_search_notes();
+        assert_eq!(s.toast.as_deref(), Some("请输入关键词"));
+        assert!(s.ai.messages.is_empty());
+        assert!(s.ai.sources.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // P0 查笔记：来源不跨对话串——新提问、切换笔记都会清掉上一轮的来源。
+    #[test]
+    fn search_notes_sources_do_not_leak_across_questions_or_notes() {
+        let (root, mut s) = state_with_vault("ai-search-scope");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n\n紫水晶\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "# B\n\n紫水晶 也在\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.ai.input = TextEdit::new("紫水晶");
+        s.send_ai_search_notes();
+        assert_eq!(s.ai.sources.len(), 1);
+        assert_eq!(s.ai.sources[0].rel, "b.md");
+
+        // A plain follow-up question replaces the 来源 list (it is a different request).
+        s.send_ai("再问一个".into());
+        assert!(s.ai.sources.is_empty(), "a new question must drop the old sources");
+        assert!(s.ai.last_related.is_none(), "and the replay payload with them");
+
+        // Retrieving again, then switching notes: the other note's conversation has its own.
+        s.ai.input = TextEdit::new("紫水晶");
+        s.send_ai_search_notes();
+        assert_eq!(s.ai.sources.len(), 1);
+        s.open_note("b.md");
+        assert!(s.ai.sources.is_empty(), "sources belong to the previous note's chat");
+        assert!(s.ai.last_related.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // P0 查笔记：失败后重试复用同一批相关笔记（不会退化成没有片段的提问）。
+    #[test]
+    fn search_notes_retry_replays_the_same_related_notes() {
+        let (root, mut s) = state_with_vault("ai-search-retry");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "# B\n\n紫水晶\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.ai.input = TextEdit::new("紫水晶");
+        s.send_ai_search_notes();
+        assert_eq!(s.ai.messages.len(), 2, "user + immediate API Key error: {:?}", s.ai.messages);
+        assert!(s.ai.messages.last().unwrap().error);
+        let related = s.ai.last_related.clone().expect("payload kept for retry");
+        assert_eq!(related.query, "紫水晶");
+        assert_eq!(related.notes.len(), 1);
+        assert_eq!(related.notes[0].rel, "b.md");
+
+        s.retry_ai();
+        assert_eq!(s.ai.messages.len(), 2, "retry replaces the failed attempt");
+        assert_eq!(s.ai.sources, related.notes, "the retry carries the same sources");
+        assert_eq!(s.ai.last_related.as_ref(), Some(&related));
+        let sys = s.ai_system_prompt_with_related(None, s.ai.last_related.as_ref());
+        assert!(sys.contains("# Related Notes"), "{sys}");
+        assert!(sys.contains("[[b.md]]"), "{sys}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // P0 查笔记：检索复用 body_cache（mtime+size 校验），不重复读盘。
+    #[test]
+    fn search_notes_reuses_the_body_cache_instead_of_rereading_disk() {
+        let (root, mut s) = state_with_vault("ai-search-cache");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("c.md"), "# C\n\n紫水晶\n").unwrap();
+        s.refresh_vault();
+        s.ai.input = TextEdit::new("紫水晶");
+        s.send_ai_search_notes();
+        assert_eq!(s.ai.sources.len(), 1);
+        assert!(s.body_cache.contains_key("c.md"), "the search filled the cache");
+
+        // Change only the cached body: the file's mtime/size stay identical, so a second
+        // query must answer from the cache instead of re-reading the note.
+        s.body_cache.get_mut("c.md").unwrap().body = "只有缓存里才有的词\n".into();
+        s.ai.input = TextEdit::new("缓存里才有");
+        s.send_ai_search_notes();
+        assert_eq!(s.ai.sources.len(), 1, "{:?}", s.ai.sources);
+        assert_eq!(s.ai.sources[0].rel, "c.md");
+        assert!(s.ai.sources[0].snippet.contains("只有缓存里才有的词"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // P0 查笔记：总字符超预算时截断，并在 system prompt 与来源列表上都标注。
+    #[test]
+    fn search_notes_budget_truncation_is_flagged_in_prompt_and_state() {
+        let (root, mut s) = state_with_vault("ai-search-budget");
+        let many: Vec<crate::ai::RelatedNote> = (0..8)
+            .map(|i| crate::ai::RelatedNote {
+                rel: format!("n{i}.md"),
+                title: format!("n{i}"),
+                line: 1,
+                snippet: "字".repeat(crate::ai::RELATED_SNIPPET_CHARS),
+            })
+            .collect();
+        let (kept, truncated) = crate::ai::fit_related_budget(&many, crate::ai::RELATED_TOTAL_CHARS);
+        let total: usize = kept.iter().map(|n| n.snippet.chars().count()).sum();
+        assert!(truncated, "8 x 600 chars cannot fit the budget");
+        assert!(total <= crate::ai::RELATED_TOTAL_CHARS, "{total}");
+        assert!(kept.len() < many.len());
+
+        let bundle = crate::ai::RelatedNotes { query: "紫水晶".into(), notes: kept, truncated: true };
+        s.send_ai_inner(crate::ai::search_notes_prompt("紫水晶"), false, Some(bundle.clone()));
+        assert!(s.ai.sources_truncated, "the 来源 list is told the section was cut");
+        assert_eq!(s.ai.sources, bundle.notes);
+        let sys = s.ai_system_prompt_with_related(None, s.ai.last_related.as_ref());
+        assert!(sys.contains("# Related Notes"), "{sys}");
+        assert!(sys.contains("已截断"), "{sys}");
+        assert!(sys.contains("[[n0.md]]"), "{sys}");
+        // A bundle within budget is not flagged.
+        let ok = crate::ai::RelatedNotes { query: "q".into(), notes: many[..2].to_vec(), truncated: false };
+        s.send_ai_inner(crate::ai::search_notes_prompt("q"), false, Some(ok));
+        assert!(!s.ai.sources_truncated);
+        let sys = s.ai_system_prompt_with_related(None, s.ai.last_related.as_ref());
+        assert!(!sys.contains("已截断"), "{sys}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // P0 查笔记：日志只记关键词/命中数/片段字符数/是否截断/耗时，绝不写笔记正文。
+    #[test]
+    fn search_notes_logs_metadata_without_the_note_body() {
+        let (root, mut s) = state_with_vault("ai-search-log");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n\n紫水晶 正文里的秘密内容 SECRETBODY\n").unwrap();
+        s.refresh_vault();
+        s.ai.input = TextEdit::new("紫水晶");
+        s.send_ai_search_notes();
+        let log = fs::read_to_string(crate::log::log_path(&s.app_dir)).unwrap();
+        let line = log.lines().find(|l| l.contains("查笔记")).expect("a 查笔记 log line");
+        assert!(line.contains("query=\"紫水晶\""), "{line}");
+        assert!(line.contains("hits=1"), "{line}");
+        assert!(line.contains("notes=1"), "{line}");
+        assert!(line.contains("snippet_chars="), "{line}");
+        assert!(line.contains("truncated=false"), "{line}");
+        assert!(line.contains("search_ms="), "{line}");
+        assert!(!line.contains("SECRETBODY"), "note bodies never reach the log: {line}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // P0 查笔记：几百篇的库上仍只附 top-k，片段守预算，缓存复用后不重复读盘。
+    #[test]
+    fn search_notes_handles_a_larger_vault_within_budget() {
+        let (root, mut s) = state_with_vault("ai-search-scale");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        for i in 0..200 {
+            fs::write(vault_dir.join(format!("n{i:03}.md")), format!("# N{i}\n\n紫水晶 第 {i} 篇\n"))
+                .unwrap();
+        }
+        s.refresh_vault();
+        let started = std::time::Instant::now();
+        s.ai.input = TextEdit::new("紫水晶");
+        s.send_ai_search_notes();
+        let first = started.elapsed();
+        assert_eq!(s.ai.sources.len(), crate::ai::RELATED_TOP_K);
+        assert_eq!(s.body_cache.len(), 200, "every body is cached once");
+        let total: usize = s.ai.sources.iter().map(|n| n.snippet.chars().count()).sum();
+        assert!(total <= crate::ai::RELATED_TOTAL_CHARS, "{total}");
+        assert!(first.as_secs() < 10, "a 200-note search should be instant, took {first:?}");
+
+        // A second query reuses the cache and still returns the same top-k.
+        s.ai.input = TextEdit::new("紫水晶");
+        s.send_ai_search_notes();
+        assert_eq!(s.ai.sources.len(), crate::ai::RELATED_TOP_K);
+        assert_eq!(s.body_cache.len(), 200);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // P0 查笔记：AI 回答里的 [[rel]] 可点击打开笔记；不存在的引用只 toast，绝不新建笔记。
+    #[test]
+    fn ai_answer_wikilinks_open_existing_notes_and_never_create_one() {
+        let (root, mut s) = state_with_vault("ai-link");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        fs::write(vault_dir.join("目标.md"), "# 目标\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        let md = vault::wikilinks_to_markdown("见 [[目标.md]] 与 [[并不存在.md]]");
+        assert!(md.contains("runenote://wikilink/目标.md"), "{md}");
+        s.handle_ai_link("runenote://wikilink/目标.md");
+        assert_eq!(s.active_tab().unwrap().note_path, "目标.md");
+
+        s.handle_ai_link("runenote://wikilink/并不存在.md");
+        assert!(s.toast.as_deref().unwrap_or("").contains("笔记不存在"), "{:?}", s.toast);
+        assert!(!vault_dir.join("并不存在.md").exists(), "an AI citation never writes a note");
+        assert_eq!(s.vault.as_ref().unwrap().notes.len(), 2);
+        // External links keep the existing preview behaviour (copied, never opened).
+        s.handle_ai_link("https://example.com/x");
+        assert_eq!(s.clipboard_copy.as_deref(), Some("https://example.com/x"));
         let _ = fs::remove_dir_all(&root);
     }
 

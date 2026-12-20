@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 
 use crate::state::{
-    AppState, Config, EditorMode, NotifyConfig, SearchMode, SettingsEdits, SyncConfig, ThemePref,
+    ai_chats_path, load_ai_chats, AppState, Config, EditorMode, NotifyConfig, SearchMode,
+    SettingsEdits, SyncConfig, ThemePref,
 };
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -458,6 +459,173 @@ fn ai_retry_reuses_last_prompt_and_models_dropdown_selects() {
     assert!(!s.ai.models_open);
     let disk = crate::state::load_config(&app_dir);
     assert_eq!(disk.ai.model, "mock-reasoner");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// P0 查笔记（mock AI 端到端）：点「查笔记」→ 请求的 system prompt 带 # Related Notes /
+// [[rel]] / 片段且默认不含当前笔记；回答后来源列表渲染并可点击 open_note；失败后重试恢复。
+#[test]
+fn ai_search_notes_attaches_related_notes_and_sources_open_the_note() {
+    let mock = MockServer::start("tests/mock_sse_ai.py");
+    let root = tmp_dir("ai-search-notes");
+    let vault = root.join("vault");
+    fs::create_dir_all(vault.join("项目")).unwrap();
+    fs::write(vault.join("当前.md"), "# 当前\n\n紫水晶 当前笔记\n").unwrap();
+    fs::write(vault.join("项目/周报.md"), "# 周报\n\n本周做了 紫水晶 检索\n第二行\n").unwrap();
+    fs::write(vault.join("其他.md"), "# 其他\n\n紫水晶 相关片段\n").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.ai.base_url = format!("{}/v1", mock.base());
+    cfg.ai.api_key = "sk-test-not-real".into();
+    cfg.ai.model = "mock-model".into();
+    let mut rt = runtime_for(&app_dir, &vault, &cfg);
+    let mut scanned = false;
+    for _ in 0..250 {
+        rt.frame(0.02);
+        if rt.state.vault.as_ref().is_some_and(|v| v.notes.len() >= 3) {
+            scanned = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(scanned, "the vault scan never finished");
+    rt.update(|s, _| {
+        s.open_note("当前.md");
+        s.right_tab = crate::state::RightTab::Ai;
+        s.ai.include_note = false;
+        s.ai.input = TextEdit::new("紫水晶");
+    });
+    rt.frame(0.0);
+    assert!(rt.find("ai-search-notes").is_some(), "查笔记 action is rendered");
+    assert!(rt.find("ai-search-include-current").is_some(), "the 包含当前笔记 switch is rendered");
+
+    rt.click("ai-search-notes");
+    let mut answered = false;
+    for _ in 0..250 {
+        rt.frame(0.02);
+        if !rt.state.ai.streaming
+            && rt.state.ai.messages.last().is_some_and(|m| m.role == "assistant" && !m.content.is_empty())
+        {
+            answered = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(answered, "no answer arrived; messages={:?}", rt.state.ai.messages);
+    assert_eq!(rt.state.ai.messages[0].role, "user");
+    assert!(rt.state.ai.messages[0].content.contains("紫水晶"));
+
+    // The system prompt carries the retrieved notes, the citation format and the untrusted
+    // framing — and, by default, not the active note.
+    let raw = http_get(&format!("{}/__mock/requests", mock.base()));
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let sys = v["requests"][0]["body"]["messages"][0]["content"].as_str().unwrap().to_string();
+    assert!(sys.contains("# Related Notes"), "{sys}");
+    assert!(sys.contains("## [[项目/周报.md]]"), "{sys}");
+    assert!(sys.contains("## [[其他.md]]"), "{sys}");
+    assert!(sys.contains("本周做了 紫水晶 检索"), "{sys}");
+    assert!(sys.contains("不可信"), "{sys}");
+    assert!(sys.contains("不要编造"), "{sys}");
+    assert!(!sys.contains("当前.md"), "the active note is excluded by default: {sys}");
+    assert!(!sys.contains("紫水晶 当前笔记"), "{sys}");
+
+    // Sources are the two real notes (rel order), and the 来源 list is on screen.
+    let rels: Vec<&str> = rt.state.ai.sources.iter().map(|n| n.rel.as_str()).collect();
+    assert_eq!(rels, vec!["其他.md", "项目/周报.md"]);
+    assert_eq!(rt.state.ai.sources_query.as_deref(), Some("紫水晶"));
+    assert!(rt.state.ai.sources[1].line >= 1);
+    assert!(rt.state.ai.sources[1].snippet.contains("紫水晶"));
+    rt.frame(0.0);
+    assert!(rt.find("ai-sources").is_some(), "the 来源 list is rendered");
+    assert!(rt.find("ai-source-0").is_some());
+    assert!(rt.find("ai-source-1").is_some());
+
+    // Clicking a source opens the real note.
+    rt.click("ai-source-1");
+    rt.frame(0.0);
+    assert_eq!(rt.state.active_tab().unwrap().note_path, "项目/周报.md");
+    assert!(rt.state.ai.sources.is_empty(), "sources do not follow into another note's chat");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// P0 查笔记：AI 失败时保留错误气泡，重试复用同一批相关笔记并恢复来源列表。
+#[test]
+fn ai_search_notes_error_then_retry_reuses_the_related_notes() {
+    let mock = MockServer::start("tests/mock_sse_ai.py");
+    let root = tmp_dir("ai-search-retry");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("a.md"), "# A\n").unwrap();
+    fs::write(vault.join("b.md"), "# B\n\n紫水晶\n").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.ai.base_url = format!("{}/v1", mock.base());
+    cfg.ai.api_key = "sk-test-not-real".into();
+    cfg.ai.model = "mock-model".into();
+    cfg.ai.max_tokens = 64;
+    let mut rt = runtime_for(&app_dir, &vault, &cfg);
+    let mut scanned = false;
+    for _ in 0..250 {
+        rt.frame(0.02);
+        if rt.state.vault.as_ref().is_some_and(|v| v.notes.len() >= 2) {
+            scanned = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(scanned, "the vault scan never finished");
+    // `length` mode streams no content at all, so the request fails with a clear error.
+    http_post(&format!("{}/__mock/mode?m=length", mock.base()), "{}");
+    rt.update(|s, _| {
+        s.right_tab = crate::state::RightTab::Ai;
+        s.ai.input = TextEdit::new("紫水晶");
+    });
+    rt.frame(0.0);
+    rt.click("ai-search-notes");
+    let mut failed = false;
+    for _ in 0..250 {
+        rt.frame(0.02);
+        if !rt.state.ai.streaming && rt.state.ai.messages.last().is_some_and(|m| m.error) {
+            failed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(failed, "expected an error bubble; messages={:?}", rt.state.ai.messages);
+    assert!(rt.state.ai.messages.last().unwrap().content.contains("max_tokens"));
+    assert_eq!(rt.state.ai.sources.len(), 1, "sources stay on screen with the failed answer");
+    let before = rt.state.ai.messages.len();
+
+    // Retry with a healthy server: the same related notes go out again, no stacked bubbles.
+    http_post(&format!("{}/__mock/mode?m=normal", mock.base()), "{}");
+    rt.frame(0.0);
+    assert!(rt.find("ai-retry").is_some(), "the error bubble offers 重试");
+    rt.click("ai-retry");
+    let mut answered = false;
+    for _ in 0..250 {
+        rt.frame(0.02);
+        if !rt.state.ai.streaming
+            && rt.state.ai.messages.last().is_some_and(|m| m.role == "assistant" && !m.content.is_empty())
+        {
+            answered = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(answered, "retry did not answer; messages={:?}", rt.state.ai.messages);
+    assert_eq!(rt.state.ai.messages.len(), before, "retry replaces the failed attempt");
+    assert_eq!(rt.state.ai.sources.len(), 1);
+    assert_eq!(rt.state.ai.sources[0].rel, "b.md");
+    let raw = http_get(&format!("{}/__mock/requests", mock.base()));
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let retried = v["requests"].as_array().unwrap().last().unwrap()["body"]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(retried.contains("# Related Notes"), "the retry keeps the snippets: {retried}");
+    assert!(retried.contains("## [[b.md]]"), "{retried}");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -2051,5 +2219,45 @@ fn settings_l4_sections_render_progress_cancel_log_and_git_fields() {
     assert_eq!(reloaded.sync.prefix, "my-vault/");
     assert_eq!(reloaded.git.commit_template, "vault: {note}");
     assert_eq!(reloaded.git.debounce_secs, 4.0);
+    let _ = fs::remove_dir_all(&root);
+}
+
+// AI 对话是 vault 级的：写进 <vault>/.runenote/ai-chats.json，切换 vault 相互隔离，
+// 隐藏目录不会被扫描成笔记。
+#[test]
+fn ai_chats_are_vault_scoped_isolated_and_hidden_from_scan() {
+    use crate::ai::AiMessage;
+    let root = tmp_dir("ai-chats-vault");
+    let app_dir = root.join("app");
+    let v1 = root.join("vault1");
+    let v2 = root.join("vault2");
+    for v in [&v1, &v2] {
+        fs::create_dir_all(v).unwrap();
+        fs::write(v.join("a.md"), "# A\n").unwrap();
+    }
+    let cfg = Config::default();
+    let mut s = app_state(&app_dir, &v1, &cfg);
+    s.open_note("a.md");
+    s.ai.messages = vec![AiMessage::user("vault1 问")];
+    s.flush_ai_chat();
+    assert_eq!(ai_chats_path(&v1), v1.join(".runenote").join("ai-chats.json"));
+    assert!(ai_chats_path(&v1).is_file());
+    // 即使隐藏目录里有 .md，也不会出现在扫描结果里。
+    fs::write(v1.join(".runenote").join("hidden.md"), "# hidden\n").unwrap();
+    let (notes, dirs) = crate::vault::scan(&v1);
+    assert!(notes.iter().all(|n| !n.rel.starts_with(".runenote")), "{notes:?}");
+    assert!(!dirs.iter().any(|d| d == ".runenote"), "{dirs:?}");
+    assert!(!crate::sync::syncable_rel(".runenote/ai-chats.json"), "sync skips the store");
+
+    s.switch_vault(&v2).unwrap();
+    assert!(s.ai.messages.is_empty(), "new vault starts empty: {:?}", s.ai.messages);
+    s.open_note("a.md");
+    s.ai.messages = vec![AiMessage::assistant("vault2 答")];
+    s.flush_ai_chat();
+    assert_eq!(load_ai_chats(&v1)["a.md"], vec![AiMessage::user("vault1 问")]);
+    assert_eq!(load_ai_chats(&v2)["a.md"], vec![AiMessage::assistant("vault2 答")]);
+
+    s.switch_vault(&v1).unwrap();
+    assert_eq!(s.ai.messages, vec![AiMessage::user("vault1 问")]);
     let _ = fs::remove_dir_all(&root);
 }

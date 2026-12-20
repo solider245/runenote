@@ -928,6 +928,56 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // P0 查笔记：AI 回答里的 [[rel]] 渲染成可点击链接，点开就跳到那篇笔记；来源列表同理。
+    #[test]
+    fn ai_answer_citations_and_sources_are_clickable() {
+        let (root, mut rt) = runtime("ai-citations");
+        rt.update(|s, _| {
+            s.right_tab = crate::state::RightTab::Ai;
+            s.open_note("b.md");
+            s.ai.messages = vec![
+                crate::ai::AiMessage::user("查笔记：紫水晶"),
+                crate::ai::AiMessage::assistant("依据 [[a.md]] 的说明，见下。"),
+            ];
+            s.ai.sources = vec![crate::ai::RelatedNote {
+                rel: "a.md".into(),
+                title: "a".into(),
+                line: 3,
+                snippet: "紫水晶".into(),
+            }];
+            s.ai.sources_query = Some("紫水晶".into());
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_tab().unwrap().note_path, "b.md");
+        // The citation became a link the renderer can route back to the vault.
+        let (x, y) = rt.find("runenote://wikilink/a.md").expect("[[a.md]] rendered as a link");
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.link_hover, None, "internal citations get no hover target");
+        rt.click("runenote://wikilink/a.md");
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_tab().unwrap().note_path, "a.md", "the citation opened the note");
+
+        // The 来源 list renders rel + line + snippet and clicking it opens the note too.
+        rt.update(|s, _| {
+            s.open_note("b.md");
+            s.ai.sources = vec![crate::ai::RelatedNote {
+                rel: "a.md".into(),
+                title: "a".into(),
+                line: 3,
+                snippet: "紫水晶".into(),
+            }];
+        });
+        rt.frame(0.0);
+        assert!(rt.find("ai-sources-header").is_some());
+        assert!(rt.find("ai-source-0").is_some());
+        assert!(rt.find("ai-sources-hint").is_some(), "引用由 AI 生成，请点击核对");
+        rt.click("ai-source-0");
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_tab().unwrap().note_path, "a.md");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // #77: empty vault 首屏显示「新建第一篇笔记」CTA，点它能新建笔记。
     #[test]
     fn empty_vault_shows_new_first_note_cta() {
