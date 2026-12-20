@@ -262,3 +262,10 @@ scripts/gui-smoke/macos-update-e2e.sh --old-version 0.3.0 --new-version 0.3.1 --
 - mac `0.3.3 → 0.3.4`：`macos-update-e2e.sh` **PASS**（current=0.3.4, previous=0.3.3, pid 97913；证据 `out/gui/v0.3.4-update-mac/`）。
 - P16 `0.3.3 → 0.3.4`：隔离 `p16-update-e2e.ps1` **PASS**（click 978,1118，old 14412 → new 32504；证据 `out/gui/v0.3.4-update-p16/`）；正式 bin 已换装官方 0.3.4（sha `769485af…`，current=0.3.4 previous=0.3.3）。
 - Linux GUI 点击更新 E2E 仍未重跑（手工 current + 动态 launcher/sync service 验证成功）；P16 真实剪贴板自动注入仍 blocked（见 §3.7），建议人工在 P16 上按 Ctrl+V 确认一次。
+
+
+### 3.9 v0.3.5 更新验证（2026-12-20 11:5x）
+
+- mac `0.3.4 → 0.3.5`：`macos-update-e2e.sh` **PASS**（current=0.3.5, previous=0.3.4, pid 40667；证据 `out/gui/v0.3.5-update-mac/`）。
+- P16 `0.3.4 → 0.3.5`：隔离 `p16-update-e2e.ps1` **PASS**（old-pid 31408 → new-pid 34236；证据 `out/gui/v0.3.5-update-p16/`）；正式 bin 换装官方 0.3.5（sha `9c377b11…`，current=0.3.5 previous=0.3.4）。
+- `runenote conflicts` 只读冲突清单已上线（P16 现有 4 个历史副本仍保留未删）。

@@ -43,4 +43,4 @@
 - L3 sync 增量哈希：500 篇无变更轮 **1.8–2.4s → 58–95ms（−96–97%）**；15 新测试（`docs/PERF-v0.3.5-sync.md`）。
 - L4 plugins remove：新增 14 测试，plugins 61 passed；CLI 实测 dry-run 不删、真实删保留 plugin-data、`--purge-data` 才删。
 - L5 capture/conflicts：capture --clipboard（注入/超时/空/失败）与 conflicts JSON 实测通过；新增 15 测试。
-- 发布：待 tag/Release/R2/三端升级记录。
+- 发布与落机：tag `v0.3.5`（`e4433eb`）；Release run `50577630858`；R2 latest sha `7f5dca90…`；Hub/三端均 0.3.5（Hub 旧备份 `bin/runenote.bak-20261220-115635`）；mac/P16 `0.3.4→0.3.5` 更新 E2E PASS；三端 sync seq24/0 conflicts；最新备份 `115756` 上传 R2 sha `b935e924…`；恢复演练 66 文件 sha 一致、/health notes15/seq24/version0.3.5。

@@ -4,6 +4,8 @@
 
 基线：`cargo test` **670 passed / 4 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（228 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
 
+- 发布与落机：tag `v0.3.5`（`e4433eb`）；Release run `50577630858` success；assets sha Linux `c85a2e2e…` / mac `20001bf6…` / Windows `9c377b11…`；`check_release_assets.sh 0.3.5` 全过；R2 latest.json sha `7f5dca90…`。Hub 升级 0.3.5（旧二进制 `bin/runenote.bak-20261220-115635`）→ health notes15/seq24/version0.3.5；三端升级 0.3.5（previous=0.3.4）；mac/P16 `0.3.4→0.3.5` 更新 E2E PASS；三端 sync 收敛 seq24 / 0 conflicts；最新备份 `runenote-hub-20261220-115756.tar.gz` 经 hub-offsite.sh 上传 R2 回读 sha `b935e924…` 一致；恢复演练 66 文件 sha256 与线上一致、临时端口 `/health` = notes15/seq24/version0.3.5。
+
 ### 性能 / 规模收口 + 插件生命周期
 
 - **搜索内存优化（L1）**：`ensure_body_cache` 原地刷新，`refresh_search` 借用 `body_cache`（不再克隆全库 body），`search_body` 泛型化 + 标题 HashMap 去 O(n²) 查标题。8,000 篇 search 峰值 RSS **361MB → 281MB（−22%）**；时间在噪声内未宣称加速（`docs/PERF-v0.3.5-search.md`）。
