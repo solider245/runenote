@@ -6,6 +6,13 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod ai;
+mod ai_config;
+mod ai_confirm;
+mod ai_vision;
+mod embed;
+mod layout;
+mod links;
+mod views;
 mod app;
 #[cfg(test)]
 mod acceptance_tests;
