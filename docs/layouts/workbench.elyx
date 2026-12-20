@@ -1,0 +1,1317 @@
+import "./tokens.elyx" as theme
+import "./kit.elyx" as kit
+
+screen = frame {
+  doc: "默认布局 workbench：240px 文件树（视图 + 文件夹）/ 阅读列（标签页 + 预览正文）/ 320px 上下文栏（链接页签激活，四段列表）。",
+  width: 1280px,
+  height: 800px,
+  layout: {stack: {direction: .column}},
+  fill: theme.colors.bg,
+  overflow: .clip,
+  children: [ribbon, mainRow]
+}
+
+// ---------------- 顶部 ribbon ----------------
+ribbon = frame {
+  width: 100%,
+  height: 40px,
+  layout: {stack: {justify-content: .space-between, align-items: .center}},
+  fill: theme.colors.bg-warm,
+  border: {color: theme.colors.border, sides: .bottom},
+  padding: [0px, 12px],
+  children: [brand, searchBox, statusGroup]
+}
+
+brand = frame {
+  layout: {stack: {align-items: .center, item-gap: 8px}},
+  children: [appMark, appName, vaultChip]
+}
+
+appMark = frame {
+  width: 20px,
+  height: 20px,
+  layout: {stack: {justify-content: .center, align-items: .center}},
+  fill: theme.colors.accent,
+  corner-radius: 5px,
+  children: appMarkText
+}
+
+appMarkText = text {
+  fill: theme.colors.white,
+  contents: "R",
+  font-size: 11,
+  font-style: "Bold"
+}
+
+appName = text {
+  fill: theme.colors.fg,
+  contents: "RuneNote",
+  font-size: 13,
+  font-style: "Medium"
+}
+
+vaultChip = frame {
+  height: 19px,
+  layout: {stack: {align-items: .center}},
+  fill: theme.colors.accent-soft,
+  corner-radius: 4px,
+  padding: [0px, 6px],
+  children: vaultChipText
+}
+
+vaultChipText = text {
+  fill: theme.colors.accent,
+  contents: "主库",
+  font-size: 10
+}
+
+searchBox = frame {
+  width: 300px,
+  height: 26px,
+  layout: {stack: {align-items: .center, item-gap: 6px}},
+  fill: rgb(94.5098%, 93.7255%, 95.6863%),
+  border: rgb(90.1961%, 88.6274%, 92.549%),
+  corner-radius: 6px,
+  padding: [0px, 8px],
+  children: [searchHint, searchKbd]
+}
+
+searchHint = text {
+  width: 100%,
+  fill: theme.colors.faint,
+  contents: "搜索笔记、命令…",
+  font-size: 11.5
+}
+
+searchKbd = text {
+  fill: theme.colors.faint,
+  contents: "⌘K",
+  font-size: 9.5
+}
+
+statusGroup = frame {
+  layout: {stack: {align-items: .center, item-gap: 10px}},
+  children: [syncItem, aiItem, sep1, themeText, settingsText]
+}
+
+syncItem = frame : kit.statusItem {
+  label {
+    contents: "已同步 12:04"
+  }
+}
+
+aiItem = frame : kit.statusItem {
+  mark {
+    fill[0].color: theme.colors.accent
+  }
+
+  label {
+    contents: "AI 就绪"
+  }
+}
+
+sep1 = frame {
+  width: 1px,
+  height: 12px,
+  fill: theme.colors.border
+}
+
+themeText = text {
+  fill: theme.colors.muted,
+  contents: "浅色",
+  font-size: 10.5
+}
+
+settingsText = text {
+  fill: theme.colors.muted,
+  contents: "设置",
+  font-size: 10.5
+}
+
+// ---------------- 主体三栏 ----------------
+mainRow = frame {
+  width: 100%,
+  height: 760px,
+  layout: {stack: {}},
+  children: [sidebar, center, rightPanel]
+}
+
+// ---------------- 左：文件树 240 ----------------
+sidebar = frame {
+  width: 240px,
+  height: 100%,
+  fill: theme.colors.sidebar,
+  border: theme.colors.border,
+  children: [sideTop, sideFoot]
+}
+
+sideTop = frame {
+  left: 0px,
+  top: 0px,
+  width: 100%,
+  layout: {stack: {direction: .column}},
+  children: [sideHead, viewsBlock, sideRule, treeBlock, tagsBlock]
+}
+
+sideHead = frame {
+  width: 100%,
+  height: 38px,
+  layout: {stack: {justify-content: .space-between, align-items: .center}},
+  padding: [0px, 10px],
+  children: [sideTitle, newChip]
+}
+
+sideTitle = text {
+  fill: theme.colors.fg,
+  contents: "文件",
+  font-size: 12,
+  font-style: "Medium"
+}
+
+newChip = frame {
+  height: 20px,
+  layout: {stack: {align-items: .center}},
+  fill: rgb(92.549%, 91.7647%, 94.1176%),
+  corner-radius: 4px,
+  padding: [0px, 6px],
+  children: newChipText
+}
+
+newChipText = text {
+  fill: theme.colors.muted,
+  contents: "＋ 新建",
+  font-size: 10
+}
+
+viewsBlock = frame {
+  width: 100%,
+  layout: {stack: {direction: .column, item-gap: 1px}},
+  padding: [2px, 8px, 8px],
+  children: [viewHead, recentView, dailyView, designView]
+}
+
+viewHead = frame {
+  width: 100%,
+  height: 22px,
+  layout: {stack: {justify-content: .space-between, align-items: .center}},
+  padding: [0px, 2px],
+  children: [viewLabel, viewAdd]
+}
+
+viewLabel = text : kit.sectionLabel {
+  contents: "视图"
+}
+
+viewAdd = text {
+  fill: theme.colors.faint,
+  contents: "＋",
+  font-size: 11
+}
+
+recentView = frame {
+  width: 100%,
+  height: 24px,
+  layout: {stack: {align-items: .center, item-gap: 6px}},
+  corner-radius: 5px,
+  padding: [0px, 8px],
+  children: [recentMark, recentLabel, recentCount]
+}
+
+recentMark = shape {
+  width: 5px,
+  height: 5px,
+  fill: rgb(78.8235%, 76.0784%, 83.9216%),
+  type: .rect,
+  corner-radius: 1px
+}
+
+recentLabel = text {
+  width: 100%,
+  fill: theme.colors.fg-body,
+  contents: "最近打开",
+  font-size: 12
+}
+
+recentCount = text {
+  fill: theme.colors.faint,
+  contents: "12",
+  font-size: 9.5
+}
+
+dailyView = frame {
+  width: 100%,
+  height: 24px,
+  layout: {stack: {align-items: .center, item-gap: 6px}},
+  corner-radius: 5px,
+  padding: [0px, 8px],
+  children: [dailyMark, dailyLabel, dailyCount]
+}
+
+dailyMark = shape {
+  width: 5px,
+  height: 5px,
+  fill: rgb(78.8235%, 76.0784%, 83.9216%),
+  type: .rect,
+  corner-radius: 1px
+}
+
+dailyLabel = text {
+  width: 100%,
+  fill: theme.colors.fg-body,
+  contents: "本周日记",
+  font-size: 12
+}
+
+dailyCount = text {
+  fill: theme.colors.faint,
+  contents: "7",
+  font-size: 9.5
+}
+
+designView = frame {
+  width: 100%,
+  height: 24px,
+  layout: {stack: {align-items: .center, item-gap: 6px}},
+  fill: theme.colors.accent-soft,
+  corner-radius: 5px,
+  padding: [0px, 8px],
+  children: [designMark, designLabel, designCount]
+}
+
+designMark = shape {
+  width: 5px,
+  height: 5px,
+  fill: theme.colors.accent,
+  type: .rect,
+  corner-radius: 1px
+}
+
+designLabel = text {
+  width: 100%,
+  fill: theme.colors.accent,
+  contents: "设计 · 布局",
+  font-size: 12,
+  font-style: "Medium"
+}
+
+designCount = text {
+  fill: theme.colors.accent,
+  contents: "18",
+  font-size: 9.5
+}
+
+sideRule = shape {
+  width: 100%,
+  height: 1px,
+  fill: theme.colors.border-soft,
+  type: .rect
+}
+
+treeBlock = frame {
+  width: 100%,
+  layout: {stack: {direction: .column, item-gap: 1px}},
+  padding: [4px, 8px],
+  children: [
+    treeHead,
+    inboxRow,
+    projectsRow,
+    runeFolder,
+    activeFile,
+    aiConfigFile,
+    confirmFile,
+    shortcutsFile,
+    clientFolder,
+    areasRow,
+    resourcesRow,
+    archiveRow,
+    dailyRow
+  ]
+}
+
+treeHead = frame {
+  width: 100%,
+  height: 22px,
+  layout: {stack: {justify-content: .space-between, align-items: .center}},
+  padding: [0px, 2px],
+  children: [treeLabel, treeSort]
+}
+
+treeLabel = text : kit.sectionLabel {
+  contents: "文件夹"
+}
+
+treeSort = text {
+  fill: theme.colors.faint,
+  contents: "名称",
+  font-size: 9
+}
+
+inboxRow = frame : kit.folderRow {
+  chevron {
+    contents: "▸"
+  }
+
+  label {
+    contents: "00-Inbox"
+  }
+
+  count {
+    contents: "3"
+  }
+}
+
+projectsRow = frame : kit.folderRow {
+  label {
+    contents: "10-Projects"
+  }
+
+  count {
+    contents: "24"
+  }
+}
+
+runeFolder = frame : kit.folderRow {
+  padding-left: 20px,
+
+  label {
+    contents: "RuneNote"
+  }
+
+  count {
+    contents: "12"
+  }
+}
+
+activeFile = frame : kit.fileRow {
+  padding-left: 36px,
+  fill[0].color: theme.colors.accent-soft,
+
+  meta {
+    fill[0].color: theme.colors.accent,
+    contents: "M",
+    display: .visible
+  }
+
+  label {
+    fill[0].color: theme.colors.accent,
+    contents: "布局三套设计.md",
+    font-style: "Medium"
+  }
+}
+
+aiConfigFile = frame : kit.fileRow {
+  padding-left: 36px,
+
+  label {
+    contents: "AI 模型配置.md"
+  }
+}
+
+confirmFile = frame : kit.fileRow {
+  padding-left: 36px,
+
+  label {
+    contents: "双确认流程.md"
+  }
+}
+
+shortcutsFile = frame : kit.fileRow {
+  padding-left: 36px,
+
+  label {
+    contents: "快捷键清单.md"
+  }
+}
+
+clientFolder = frame : kit.folderRow {
+  padding-left: 20px,
+
+  chevron {
+    contents: "▸"
+  }
+
+  label {
+    contents: "客户"
+  }
+
+  count {
+    contents: "5"
+  }
+}
+
+areasRow = frame : kit.folderRow {
+  chevron {
+    contents: "▸"
+  }
+
+  label {
+    contents: "20-Areas"
+  }
+
+  count {
+    contents: "8"
+  }
+}
+
+resourcesRow = frame : kit.folderRow {
+  chevron {
+    contents: "▸"
+  }
+
+  label {
+    contents: "30-Resources"
+  }
+
+  count {
+    contents: "56"
+  }
+}
+
+archiveRow = frame : kit.folderRow {
+  chevron {
+    contents: "▸"
+  }
+
+  label {
+    contents: "40-Archive"
+  }
+
+  count {
+    contents: "211"
+  }
+}
+
+dailyRow = frame : kit.folderRow {
+  chevron {
+    contents: "▸"
+  }
+
+  label {
+    contents: "99-Daily"
+  }
+
+  count {
+    contents: "365"
+  }
+}
+
+tagsBlock = frame {
+  width: 100%,
+  layout: {stack: {direction: .column, item-gap: 1px}},
+  padding: [4px, 8px],
+  children: [tagsHead, tagRow1, tagRow2, tagRow3]
+}
+
+tagsHead = frame {
+  width: 100%,
+  height: 22px,
+  layout: {stack: {align-items: .center}},
+  padding: [0px, 2px],
+  children: tagsLabel
+}
+
+tagsLabel = text : kit.sectionLabel {
+  contents: "标签"
+}
+
+tagRow1 = frame {
+  width: 100%,
+  height: 23px,
+  layout: {stack: {align-items: .center, item-gap: 6px}},
+  padding: [0px, 8px],
+  children: [tagMark1, tagName1, tagCount1]
+}
+
+tagMark1 = shape {
+  width: 5px,
+  height: 5px,
+  fill: theme.colors.accent,
+  type: .ellipse
+}
+
+tagName1 = text {
+  width: 100%,
+  fill: theme.colors.fg-body,
+  contents: "#设计",
+  font-size: 11.5
+}
+
+tagCount1 = text {
+  fill: theme.colors.faint,
+  contents: "18",
+  font-size: 9.5
+}
+
+tagRow2 = frame {
+  width: 100%,
+  height: 23px,
+  layout: {stack: {align-items: .center, item-gap: 6px}},
+  padding: [0px, 8px],
+  children: [tagMark2, tagName2, tagCount2]
+}
+
+tagMark2 = shape {
+  width: 5px,
+  height: 5px,
+  fill: rgb(54.1176%, 64.3137%, 78.4314%),
+  type: .ellipse
+}
+
+tagName2 = text {
+  width: 100%,
+  fill: theme.colors.fg-body,
+  contents: "#布局",
+  font-size: 11.5
+}
+
+tagCount2 = text {
+  fill: theme.colors.faint,
+  contents: "9",
+  font-size: 9.5
+}
+
+tagRow3 = frame {
+  width: 100%,
+  height: 23px,
+  layout: {stack: {align-items: .center, item-gap: 6px}},
+  padding: [0px, 8px],
+  children: [tagMark3, tagName3, tagCount3]
+}
+
+tagMark3 = shape {
+  width: 5px,
+  height: 5px,
+  fill: rgb(69.0196%, 54.1176%, 35.2941%),
+  type: .ellipse
+}
+
+tagName3 = text {
+  width: 100%,
+  fill: theme.colors.fg-body,
+  contents: "#AI",
+  font-size: 11.5
+}
+
+tagCount3 = text {
+  fill: theme.colors.faint,
+  contents: "32",
+  font-size: 9.5
+}
+
+sideFoot = frame {
+  left: 0px,
+  bottom: 0px,
+  width: 100%,
+  height: 30px,
+  layout: {stack: {justify-content: .space-between, align-items: .center}},
+  fill: rgb(94.5098%, 93.7255%, 95.2941%),
+  border: {color: theme.colors.border, sides: .top},
+  padding: [0px, 10px],
+  children: [footLeft, footRight]
+}
+
+footLeft = text {
+  fill: theme.colors.muted,
+  contents: "8126 篇 · 索引就绪",
+  font-size: 9.5
+}
+
+footRight = text {
+  fill: theme.colors.faint,
+  contents: "v0.4.0",
+  font-size: 9.5
+}
+
+// ---------------- 中：标签页 + 阅读列 720 ----------------
+center = frame {
+  width: 720px,
+  height: 100%,
+  layout: {stack: {direction: .column}},
+  fill: theme.colors.bg,
+  children: [tabStrip, crumbBar, noteArea]
+}
+
+tabStrip = frame {
+  width: 100%,
+  height: 36px,
+  layout: {stack: {justify-content: .space-between, align-items: .center}},
+  fill: rgb(96.8627%, 96.0784%, 98.0392%),
+  border: {color: theme.colors.border, sides: .bottom},
+  padding: [0px, 8px],
+  children: [tabGroup, tabActions]
+}
+
+tabGroup = frame {
+  layout: {stack: {align-items: .center, item-gap: 4px}},
+  children: [activeTab, tab2, tab3, newTab]
+}
+
+activeTab = frame : kit.tabChip {
+  fill[0].color: theme.colors.white,
+
+  label {
+    fill[0].color: theme.colors.fg,
+    contents: "布局三套设计",
+    font-style: "Medium"
+  }
+}
+
+tab2 = frame : kit.tabChip {
+  label {
+    contents: "AI 模型配置"
+  }
+}
+
+tab3 = frame : kit.tabChip {
+  label {
+    contents: "周报-12-19"
+  }
+}
+
+newTab = frame {
+  width: 26px,
+  height: 26px,
+  layout: {stack: {justify-content: .center, align-items: .center}},
+  corner-radius: 5px,
+  children: newTabText
+}
+
+newTabText = text {
+  fill: theme.colors.faint,
+  contents: "＋",
+  font-size: 13
+}
+
+tabActions = frame {
+  layout: {stack: {align-items: .center, item-gap: 8px}},
+  children: tabMore
+}
+
+tabMore = text {
+  fill: theme.colors.faint,
+  contents: "⋯",
+  font-size: 13
+}
+
+crumbBar = frame {
+  width: 100%,
+  height: 30px,
+  layout: {stack: {justify-content: .space-between, align-items: .center}},
+  border: {color: theme.colors.border, sides: .bottom},
+  padding: [0px, 12px],
+  children: [crumbs, crumbRight]
+}
+
+crumbs = text {
+  fill: theme.colors.faint,
+  contents: "10-Projects  /  RuneNote  /  布局三套设计.md",
+  font-size: 10.5
+}
+
+crumbRight = frame {
+  layout: {stack: {align-items: .center, item-gap: 8px}},
+  children: [previewChip, moreText]
+}
+
+previewChip = frame {
+  height: 18px,
+  layout: {stack: {align-items: .center}},
+  fill: theme.colors.green-soft,
+  corner-radius: 4px,
+  padding: [0px, 6px],
+  children: previewText
+}
+
+previewText = text {
+  fill: theme.colors.green,
+  contents: "预览 · ⌘E",
+  font-size: 9.5
+}
+
+moreText = text {
+  fill: theme.colors.faint,
+  contents: "⋯",
+  font-size: 12
+}
+
+noteArea = frame {
+  width: 100%,
+  height: 694px,
+  layout: {stack: {direction: .column}},
+  padding: [30px, 48px],
+  children: noteInner
+}
+
+noteInner = frame {
+  width: 100%,
+  layout: {stack: {direction: .column, item-gap: 10px}},
+  children: [
+    noteTitle1,
+    metaRow,
+    gap1,
+    leadPara,
+    h2One,
+    paraOne,
+    bullet1,
+    bullet2,
+    bullet3,
+    quoteBox,
+    h2Two,
+    paraTwo,
+    calloutBox,
+    h2Three,
+    kbdRow,
+    footerHint
+  ]
+}
+
+noteTitle1 = text : kit.noteTitle {
+  width: 100%,
+  contents: "三套布局：工作台、沉浸阅读与创作"
+}
+
+metaRow = frame {
+  width: 100%,
+  layout: {stack: {align-items: .center, item-gap: 6px}},
+  children: [
+    metaAuthor,
+    metaDot1,
+    metaDate,
+    metaDot2,
+    metaRead,
+    tagChip1,
+    tagChip2
+  ]
+}
+
+metaAuthor = text {
+  fill: theme.colors.muted,
+  contents: "Solider",
+  font-size: 10.5
+}
+
+metaDot1 = shape {
+  width: 3px,
+  height: 3px,
+  fill: theme.colors.ghost,
+  type: .ellipse
+}
+
+metaDate = text {
+  fill: theme.colors.muted,
+  contents: "2026-12-20",
+  font-size: 10.5
+}
+
+metaDot2 = shape {
+  width: 3px,
+  height: 3px,
+  fill: theme.colors.ghost,
+  type: .ellipse
+}
+
+metaRead = text {
+  fill: theme.colors.muted,
+  contents: "3 分钟阅读",
+  font-size: 10.5
+}
+
+tagChip1 = frame : kit.chip {
+  fill[0].color: rgb(94.1176%, 92.9412%, 95.6863%),
+
+  label {
+    fill[0].color: theme.colors.muted,
+    contents: "#设计"
+  }
+}
+
+tagChip2 = frame : kit.chip {
+  fill[0].color: rgb(94.1176%, 92.9412%, 95.6863%),
+
+  label {
+    fill[0].color: theme.colors.muted,
+    contents: "#布局"
+  }
+}
+
+gap1 = frame {
+  width: 100%,
+  height: 6px
+}
+
+leadPara = text : kit.noteBody {
+  width: 100%,
+  contents: "v0.4.0 把界面拆成三套可切换的布局，共用同一份 layouts.json。默认打开已有笔记是预览，新建笔记才进入编辑。",
+  font-size: 14,
+  fill[0].color: rgb(26.6667%, 26.6667%, 26.6667%)
+}
+
+h2One = text : kit.noteH2 {
+  width: 100%,
+  contents: "1. 默认 · 阅读工作台"
+}
+
+paraOne = text : kit.noteBody {
+  width: 100%,
+  contents: "左侧文件树 240px，中间是标签页与阅读列，右侧上下文栏 320px。链接页签默认激活，四段分别是出链、反链、未链接提及与相关笔记。"
+}
+
+bullet1 = frame {
+  width: 100%,
+  layout: {stack: {item-gap: 8px}},
+  children: [bulletDot1, bulletText1]
+}
+
+bulletDot1 = shape {
+  left: 1px,
+  top: 8px,
+  width: 4px,
+  height: 4px,
+  ignore-stack: .true,
+  fill: theme.colors.accent,
+  type: .ellipse
+}
+
+bulletText1 = text : kit.noteBody {
+  width: 100%,
+  contents: "workbench：看为主、改为辅；顶部 ribbon 可收起。"
+}
+
+bullet2 = frame {
+  width: 100%,
+  layout: {stack: {item-gap: 8px}},
+  children: [bulletDot2, bulletText2]
+}
+
+bulletDot2 = shape {
+  left: 1px,
+  top: 8px,
+  width: 4px,
+  height: 4px,
+  ignore-stack: .true,
+  fill: theme.colors.accent,
+  type: .ellipse
+}
+
+bulletText2 = text : kit.noteBody {
+  width: 100%,
+  contents: "reading：隐藏两侧栏，760px 阅读列，AI 与链接按需呼出。"
+}
+
+bullet3 = frame {
+  width: 100%,
+  layout: {stack: {item-gap: 8px}},
+  children: [bulletDot3, bulletText3]
+}
+
+bulletDot3 = shape {
+  left: 1px,
+  top: 8px,
+  width: 4px,
+  height: 4px,
+  ignore-stack: .true,
+  fill: theme.colors.accent,
+  type: .ellipse
+}
+
+bulletText3 = text : kit.noteBody {
+  width: 100%,
+  contents: "studio：编辑/预览 50/50 分栏，右侧 AI 面板 380px。"
+}
+
+quoteBox = frame {
+  width: 100%,
+  layout: {stack: {direction: .column}},
+  fill: rgb(98.0392%, 97.2549%, 99.2157%),
+  border: {color: theme.colors.accent-mid, width: 3px, sides: .left},
+  padding: [9px, 14px],
+  children: quoteText
+}
+
+quoteText = text : kit.noteQuote {
+  width: 100%,
+  contents: "「相关笔记」优先用 embedding 排序；没有索引时退回关键词，并在条目上标注来源。"
+}
+
+h2Two = text : kit.noteH2 {
+  width: 100%,
+  contents: "2. 默认预览，而不是默认编辑"
+}
+
+paraTwo = text : kit.noteBody {
+  width: 100%,
+  contents: "打开已有笔记先看到渲染后的正文，⌘E 随时切到编辑。新建空白笔记与每日笔记直接进入编辑，避免对着空预览发呆。"
+}
+
+calloutBox = frame {
+  width: 100%,
+  layout: {stack: {align-items: .center, item-gap: 8px}},
+  fill: theme.colors.amber-soft,
+  corner-radius: 6px,
+  padding: [8px, 12px],
+  children: [calloutMark, calloutText]
+}
+
+calloutMark = shape {
+  width: 5px,
+  height: 5px,
+  fill: theme.colors.amber,
+  type: .ellipse
+}
+
+calloutText = text {
+  width: 100%,
+  fill: rgb(47.8431%, 35.2941%, 7.0588%),
+  contents: "设置里可以改成「所有笔记默认编辑」，但默认值仍是预览。",
+  font-size: 11.5
+}
+
+h2Three = text : kit.noteH2 {
+  width: 100%,
+  contents: "3. 快捷键"
+}
+
+kbdRow = frame {
+  width: 100%,
+  layout: {stack: {align-items: .center, item-gap: 8px}},
+  children: [kbdE, kbdB, kbdJ, kbdI, kbdK]
+}
+
+kbdE = frame : kit.kbd {
+  label {
+    contents: "⌘E 预览/编辑"
+  }
+}
+
+kbdB = frame : kit.kbd {
+  label {
+    contents: "⌘B 文件树"
+  }
+}
+
+kbdJ = frame : kit.kbd {
+  label {
+    contents: "⌘J 链接"
+  }
+}
+
+kbdI = frame : kit.kbd {
+  label {
+    contents: "⌘I AI"
+  }
+}
+
+kbdK = frame : kit.kbd {
+  label {
+    contents: "⌘K 命令"
+  }
+}
+
+footerHint = text {
+  width: 100%,
+  fill: theme.colors.faint,
+  contents: "双击正文进入编辑 · 点击链接打开对应笔记 · 所有写回先出 diff",
+  font-size: 10
+}
+
+// ---------------- 右：上下文栏 320 ----------------
+rightPanel = frame {
+  width: 320px,
+  height: 100%,
+  layout: {stack: {direction: .column}},
+  fill: theme.colors.panel,
+  border: theme.colors.border,
+  children: [panelTabs, panelBody]
+}
+
+panelTabs = frame {
+  width: 100%,
+  height: 34px,
+  layout: {stack: {}},
+  border: {color: theme.colors.border, sides: .bottom},
+  children: [linksTab, aiTab, outlineTab]
+}
+
+linksTab = frame : kit.panelTab {
+  width: 33.33%,
+
+  label {
+    fill[0].color: theme.colors.accent,
+    contents: "链接",
+    font-style: "Medium"
+  }
+
+  indicator {
+    display: .visible
+  }
+}
+
+aiTab = frame : kit.panelTab {
+  width: 33.33%,
+
+  label {
+    contents: "AI"
+  }
+}
+
+outlineTab = frame : kit.panelTab {
+  width: 33.33%,
+
+  label {
+    contents: "大纲"
+  }
+}
+
+panelBody = frame {
+  width: 100%,
+  height: 726px,
+  layout: {stack: {direction: .column, justify-content: .space-between}},
+  padding: [8px, 10px, 10px],
+  children: [panelStack, panelFoot]
+}
+
+panelStack = frame {
+  width: 100%,
+  layout: {stack: {direction: .column, item-gap: 12px}},
+  children: [outSection, backSection, mentionSection, relatedSection]
+}
+
+// 出链
+outSection = frame {
+  width: 100%,
+  layout: {stack: {direction: .column, item-gap: 1px}},
+  children: [outHead, out1, out2, out3, out4]
+}
+
+outHead = frame {
+  width: 100%,
+  height: 20px,
+  layout: {stack: {justify-content: .space-between, align-items: .center}},
+  padding: [0px, 4px],
+  children: [outHeadLabel, outHeadCount]
+}
+
+outHeadLabel = text : kit.sectionLabel {
+  contents: "出链"
+}
+
+outHeadCount = text : kit.microText {
+  contents: "4"
+}
+
+out1 = frame : kit.linkRow {
+  title {
+    contents: "layouts.json"
+  }
+
+  meta {
+    contents: "配置 · 第 12 行"
+  }
+}
+
+out2 = frame : kit.linkRow {
+  title {
+    contents: "沉浸阅读"
+  }
+
+  meta {
+    contents: "布局预设 · reading"
+  }
+}
+
+out3 = frame : kit.linkRow {
+  title {
+    contents: "创作 · AI 工作台"
+  }
+
+  meta {
+    contents: "布局预设 · studio"
+  }
+}
+
+out4 = frame : kit.linkRow {
+  title {
+    contents: "双确认"
+  }
+
+  meta {
+    contents: "流程 · 发送前 + 应用前"
+  }
+}
+
+// 反链
+backSection = frame {
+  width: 100%,
+  layout: {stack: {direction: .column, item-gap: 1px}},
+  children: [backHead, back1, back2, backAll]
+}
+
+backHead = frame {
+  width: 100%,
+  height: 20px,
+  layout: {stack: {justify-content: .space-between, align-items: .center}},
+  padding: [0px, 4px],
+  children: [backHeadLabel, backHeadCount]
+}
+
+backHeadLabel = text : kit.sectionLabel {
+  contents: "反链"
+}
+
+backHeadCount = text : kit.microText {
+  contents: "12"
+}
+
+back1 = frame : kit.linkRow {
+  title {
+    contents: "PLAN-v0.4.0：三套布局与双确认"
+  }
+
+  meta {
+    contents: "今天 20:15 · docs/"
+  }
+}
+
+back2 = frame : kit.linkRow {
+  title {
+    contents: "RuneNote v0.4.0 发布清单"
+  }
+
+  meta {
+    contents: "昨天 · release-meta"
+  }
+}
+
+backAll = frame {
+  width: 100%,
+  height: 20px,
+  layout: {stack: {align-items: .center}},
+  padding: [0px, 8px],
+  children: backAllText
+}
+
+backAllText = text {
+  fill: theme.colors.accent,
+  contents: "查看全部 12 条 →",
+  font-size: 10.5
+}
+
+// 未链接提及
+mentionSection = frame {
+  width: 100%,
+  layout: {stack: {direction: .column, item-gap: 1px}},
+  children: [mentionHead, mention1, mention2]
+}
+
+mentionHead = frame {
+  width: 100%,
+  height: 20px,
+  layout: {stack: {justify-content: .space-between, align-items: .center}},
+  padding: [0px, 4px],
+  children: [mentionHeadLabel, mentionHeadCount]
+}
+
+mentionHeadLabel = text : kit.sectionLabel {
+  contents: "未链接提及"
+}
+
+mentionHeadCount = text : kit.microText {
+  contents: "3"
+}
+
+mention1 = frame : kit.linkRow {
+  title {
+    contents: "周报-2026-12-19"
+  }
+
+  meta {
+    contents: "「…右侧 320px 的链接页签…」第 42 行"
+  }
+}
+
+mention2 = frame : kit.linkRow {
+  title {
+    contents: "布局评审记录"
+  }
+
+  meta {
+    contents: "「…workbench 与 studio 的宽度差…」第 8 行"
+  }
+}
+
+// 相关笔记
+relatedSection = frame {
+  width: 100%,
+  layout: {stack: {direction: .column, item-gap: 1px}},
+  children: [relatedHead, related1, related2, related3]
+}
+
+relatedHead = frame {
+  width: 100%,
+  height: 20px,
+  layout: {stack: {justify-content: .space-between, align-items: .center}},
+  padding: [0px, 4px],
+  children: [relatedHeadLabel, relatedHeadCount]
+}
+
+relatedHeadLabel = text : kit.sectionLabel {
+  contents: "相关笔记"
+}
+
+relatedHeadCount = text : kit.microText {
+  contents: "语义 · top 3"
+}
+
+related1 = frame : kit.linkRow {
+  meta {
+    fill[0].color: theme.colors.accent,
+    contents: "语义 0.92 · embedding"
+  }
+
+  title {
+    contents: "布局切换命令设计"
+  }
+}
+
+related2 = frame : kit.linkRow {
+  meta {
+    fill[0].color: theme.colors.accent,
+    contents: "语义 0.87 · embedding"
+  }
+
+  title {
+    contents: "AI 双确认交互稿"
+  }
+}
+
+related3 = frame : kit.linkRow {
+  title {
+    contents: "虚拟视图 v1 规范"
+  }
+
+  meta {
+    contents: "关键词 0.81 · fallback"
+  }
+}
+
+panelFoot = frame {
+  width: 100%,
+  layout: {stack: {direction: .column, item-gap: 2px}},
+  border: {color: theme.colors.border-soft, sides: .top},
+  padding: [6px, 4px, 0px],
+  children: [panelFootText, panelFootSub]
+}
+
+panelFootText = text {
+  width: 100%,
+  fill: theme.colors.muted,
+  contents: "点击条目打开笔记 · 转换为链接前预览 diff",
+  font-size: 9.5
+}
+
+panelFootSub = text {
+  width: 100%,
+  fill: theme.colors.faint,
+  contents: "未建索引时「相关」退回关键词，并标注来源",
+  font-size: 9
+}

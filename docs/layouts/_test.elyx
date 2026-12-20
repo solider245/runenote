@@ -1,0 +1,19 @@
+file {}
+
+hi = text {
+  contents: "RuneNote 测试 — 中文 UI 字体检查 [[笔记]]",
+  font-size: 20,
+  left: 40px,
+  top: 40px
+}
+
+box = frame {
+  width: 300px,
+  height: 200px,
+  left: 40px,
+  top: 100px,
+  fill: #f6f6f6,
+  border: {color: #e0e0e0, width: 1px},
+  corner-radius: 8px,
+  children: [hi]
+}

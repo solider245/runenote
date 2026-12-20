@@ -1,0 +1,542 @@
+import "./tokens.elyx" as theme
+import "./kit.elyx" as kit
+
+screen = frame {
+  doc: "沉浸阅读 reading：隐藏两侧栏与标签栏，760px 居中阅读列；左右只留抽屉提示，AI 与链接按快捷键呼出。",
+  width: 1280px,
+  height: 800px,
+  fill: theme.colors.bg,
+  overflow: .clip,
+  children: [
+    topBar,
+    readingArea,
+    leftHint,
+    rightHint,
+    progressTrack,
+    progressFill
+  ]
+}
+
+// ---------------- 极简顶栏 ----------------
+topBar = frame {
+  left: 0px,
+  top: 0px,
+  width: 100%,
+  height: 36px,
+  layout: {stack: {justify-content: .space-between, align-items: .center}},
+  fill: theme.colors.bg,
+  border: {color: theme.colors.border-soft, sides: .bottom},
+  padding: [0px, 16px],
+  children: [topLeft, topCenter, topRight]
+}
+
+topLeft = frame {
+  layout: {stack: {align-items: .center, item-gap: 8px}},
+  children: [markSmall, brandSmall, navSep, navBack, navForward]
+}
+
+markSmall = frame {
+  width: 16px,
+  height: 16px,
+  layout: {stack: {justify-content: .center, align-items: .center}},
+  fill: theme.colors.accent,
+  corner-radius: 4px,
+  children: markSmallText
+}
+
+markSmallText = text {
+  fill: theme.colors.white,
+  contents: "R",
+  font-size: 9,
+  font-style: "Bold"
+}
+
+brandSmall = text {
+  fill: theme.colors.muted,
+  contents: "RuneNote",
+  font-size: 11
+}
+
+navSep = frame {
+  width: 1px,
+  height: 12px,
+  fill: theme.colors.border
+}
+
+navBack = text {
+  fill: theme.colors.faint,
+  contents: "‹",
+  font-size: 14
+}
+
+navForward = text {
+  fill: theme.colors.faint,
+  contents: "›",
+  font-size: 14
+}
+
+topCenter = text {
+  fill: theme.colors.faint,
+  contents: "10-Projects / RuneNote / 三套布局设计.md",
+  font-size: 10
+}
+
+topRight = frame {
+  layout: {stack: {align-items: .center, item-gap: 8px}},
+  children: [topKbd, topCmd, topSep, exitHint]
+}
+
+topKbd = frame : kit.kbd {
+  label {
+    contents: "⌘K"
+  }
+}
+
+topCmd = text {
+  fill: theme.colors.faint,
+  contents: "命令",
+  font-size: 10
+}
+
+topSep = frame {
+  width: 1px,
+  height: 12px,
+  fill: theme.colors.border
+}
+
+exitHint = text {
+  fill: theme.colors.faint,
+  contents: "退出沉浸  ⌘⇧R",
+  font-size: 10
+}
+
+// ---------------- 阅读区 ----------------
+readingArea = frame {
+  left: 0px,
+  top: 36px,
+  width: 100%,
+  height: 764px,
+  layout: {stack: {direction: .column, align-items: .center}},
+  padding: [26px, 0px, 0px],
+  children: readingColumn
+}
+
+readingColumn = frame {
+  width: 760px,
+  layout: {stack: {direction: .column, item-gap: 8px}},
+  children: [
+    eyebrow,
+    title,
+    metaRow,
+    titleRule,
+    gapLead,
+    lead,
+    h1,
+    p1,
+    p2,
+    bulletList,
+    quoteBox,
+    h2,
+    p3,
+    h3,
+    p4,
+    kbdWrap,
+    endMark
+  ]
+}
+
+eyebrow = text {
+  fill: theme.colors.faint,
+  contents: "笔记 · 预览 · 10-Projects / RuneNote",
+  font-size: 10.5,
+  letter-spacing: 2%
+}
+
+title = text {
+  width: 100%,
+  fill: theme.colors.fg,
+  contents: "三套布局：工作台、沉浸阅读与创作",
+  font-size: 30,
+  font-style: "Bold",
+  line-height: 1.35
+}
+
+metaRow = frame {
+  width: 100%,
+  layout: {stack: {align-items: .center, item-gap: 6px}},
+  children: [author, dot1, date, dot2, readTime, tag1, tag2]
+}
+
+author = text {
+  fill: theme.colors.muted,
+  contents: "Solider",
+  font-size: 10.5
+}
+
+dot1 = shape {
+  width: 3px,
+  height: 3px,
+  fill: theme.colors.ghost,
+  type: .ellipse
+}
+
+date = text {
+  fill: theme.colors.muted,
+  contents: "2026-12-20",
+  font-size: 10.5
+}
+
+dot2 = shape {
+  width: 3px,
+  height: 3px,
+  fill: theme.colors.ghost,
+  type: .ellipse
+}
+
+readTime = text {
+  fill: theme.colors.muted,
+  contents: "3 分钟阅读",
+  font-size: 10.5
+}
+
+tag1 = frame : kit.chip {
+  fill[0].color: rgb(94.1176%, 92.9412%, 95.6863%),
+
+  label {
+    fill[0].color: theme.colors.muted,
+    contents: "#设计"
+  }
+}
+
+tag2 = frame : kit.chip {
+  fill[0].color: rgb(94.1176%, 92.9412%, 95.6863%),
+
+  label {
+    fill[0].color: theme.colors.muted,
+    contents: "#布局"
+  }
+}
+
+titleRule = shape {
+  width: 100%,
+  height: 1px,
+  fill: theme.colors.border-soft,
+  type: .rect
+}
+
+gapLead = frame {
+  width: 100%,
+  height: 6px
+}
+
+lead = text {
+  width: 100%,
+  fill: rgb(22.7451%, 22.7451%, 22.7451%),
+  contents: "同一份 layouts.json，三种界面密度。工作台负责看，沉浸阅读负责专注，创作工作台把 AI 放到手边。",
+  font-size: 16,
+  line-height: 1.8
+}
+
+h1 = text {
+  top: 10px,
+  width: 100%,
+  fill: theme.colors.fg,
+  contents: "为什么是三套，而不是一堆开关",
+  font-size: 19,
+  font-style: "Bold"
+}
+
+p1 = text {
+  width: 100%,
+  fill: theme.colors.fg-body,
+  contents: "布局不是主题皮肤，而是信息密度的预设。workbench 保留文件树、标签页与上下文栏；reading 把两侧收进抽屉；studio 把中间一分为二，并给 AI 380px 的固定位置。",
+  font-size: 15,
+  line-height: 1.85
+}
+
+p2 = text {
+  width: 100%,
+  fill: theme.colors.fg-body,
+  contents: "三套预设都能局部覆盖：宽度、显隐、中栏模式与分栏比例。改完会 clamp 到安全范围，坏 JSON 自动回退内置值，不需要重启就能在命令面板里切换。",
+  font-size: 15,
+  line-height: 1.85
+}
+
+bulletList = frame {
+  width: 100%,
+  layout: {stack: {direction: .column, item-gap: 6px}},
+  padding: [0px, 0px, 0px, 14px],
+  children: [li1, li2, li3]
+}
+
+li1 = frame {
+  width: 100%,
+  layout: {stack: {item-gap: 8px}},
+  children: [liDot1, liText1]
+}
+
+liDot1 = shape {
+  left: 1px,
+  top: 9px,
+  width: 4px,
+  height: 4px,
+  ignore-stack: .true,
+  fill: theme.colors.accent,
+  type: .ellipse
+}
+
+liText1 = text {
+  width: 100%,
+  fill: theme.colors.fg-body,
+  contents: "workbench · 240 / 320：看为主，改为辅",
+  font-size: 14.5,
+  line-height: 1.7
+}
+
+li2 = frame {
+  width: 100%,
+  layout: {stack: {item-gap: 8px}},
+  children: [liDot2, liText2]
+}
+
+liDot2 = shape {
+  left: 1px,
+  top: 9px,
+  width: 4px,
+  height: 4px,
+  ignore-stack: .true,
+  fill: theme.colors.accent,
+  type: .ellipse
+}
+
+liText2 = text {
+  width: 100%,
+  fill: theme.colors.fg-body,
+  contents: "reading · 760 阅读列：两侧抽屉按需呼出",
+  font-size: 14.5,
+  line-height: 1.7
+}
+
+li3 = frame {
+  width: 100%,
+  layout: {stack: {item-gap: 8px}},
+  children: [liDot3, liText3]
+}
+
+liDot3 = shape {
+  left: 1px,
+  top: 9px,
+  width: 4px,
+  height: 4px,
+  ignore-stack: .true,
+  fill: theme.colors.accent,
+  type: .ellipse
+}
+
+liText3 = text {
+  width: 100%,
+  fill: theme.colors.fg-body,
+  contents: "studio · 220 / 380：编辑、预览与 AI 同屏",
+  font-size: 14.5,
+  line-height: 1.7
+}
+
+quoteBox = frame {
+  width: 100%,
+  layout: {stack: {direction: .column}},
+  fill: rgb(98.0392%, 97.2549%, 99.2157%),
+  border: {color: theme.colors.accent-mid, width: 3px, sides: .left},
+  padding: [10px, 16px],
+  children: quoteText
+}
+
+quoteText = text {
+  width: 100%,
+  fill: theme.colors.muted,
+  contents: "默认打开已有笔记是预览；新建空白笔记与每日笔记才直接进入编辑。⌘E 始终可切换。",
+  font-size: 14,
+  line-height: 1.75
+}
+
+h2 = text {
+  top: 10px,
+  width: 100%,
+  fill: theme.colors.fg,
+  contents: "默认预览，而不是默认编辑",
+  font-size: 19,
+  font-style: "Bold"
+}
+
+p3 = text {
+  width: 100%,
+  fill: theme.colors.fg-body,
+  contents: "打开一篇写了三年的笔记，第一眼应该是内容，而不是光标。预览态下正文可选中、链接可点、AI 可以读；想改的时候再按 ⌘E。新建空白笔记没有内容可看，所以直接进入编辑。",
+  font-size: 15,
+  line-height: 1.85
+}
+
+h3 = text {
+  top: 10px,
+  width: 100%,
+  fill: theme.colors.fg,
+  contents: "快捷键是布局的一部分",
+  font-size: 19,
+  font-style: "Bold"
+}
+
+p4 = text {
+  width: 100%,
+  fill: theme.colors.fg-body,
+  contents: "沉浸阅读不显示侧栏，但命令仍然可达：",
+  font-size: 15,
+  line-height: 1.85
+}
+
+kbdWrap = frame {
+  width: 100%,
+  layout: {
+    stack: {align-items: .center, item-gap: 8px, wrap: .true, line-gap: 8px}
+  },
+  children: [rKbdB, rKbdJ, rKbdI, rKbdK, rKbdE]
+}
+
+rKbdB = frame : kit.kbd {
+  label {
+    contents: "⌘B 文件树"
+  }
+}
+
+rKbdJ = frame : kit.kbd {
+  label {
+    contents: "⌘J 链接"
+  }
+}
+
+rKbdI = frame : kit.kbd {
+  label {
+    contents: "⌘I AI"
+  }
+}
+
+rKbdK = frame : kit.kbd {
+  label {
+    contents: "⌘K 命令"
+  }
+}
+
+rKbdE = frame : kit.kbd {
+  label {
+    contents: "⌘E 预览/编辑"
+  }
+}
+
+endMark = text {
+  width: 100%,
+  fill: theme.colors.faint,
+  contents: "·  所有 AI 写回都要经过 diff 确认  ·",
+  font-size: 10,
+  align: .center
+}
+
+// ---------------- 两侧低调抽屉提示 ----------------
+leftHint = frame {
+  left: 16px,
+  top: 380px,
+  layout: {stack: {direction: .column, align-items: .center, item-gap: 4px}},
+  children: [leftPill, leftCaption]
+}
+
+leftPill = frame {
+  height: 26px,
+  layout: {stack: {align-items: .center, item-gap: 6px}},
+  fill: theme.colors.bg-warm,
+  border: theme.colors.border-soft,
+  corner-radius: 13px,
+  padding: [0px, 10px],
+  children: [leftPillText, leftPillKbd]
+}
+
+leftPillText = text {
+  fill: theme.colors.muted,
+  contents: "文件树",
+  font-size: 10
+}
+
+leftPillKbd = text {
+  fill: theme.colors.faint,
+  contents: "⌘B",
+  font-size: 9
+}
+
+leftCaption = text {
+  fill: theme.colors.ghost,
+  contents: "抽屉 · 按需呼出",
+  font-size: 8.5
+}
+
+rightHint = frame {
+  top: 380px,
+  right: 16px,
+  layout: {stack: {direction: .column, align-items: .center, item-gap: 4px}},
+  children: [rightPill, rightCaption]
+}
+
+rightPill = frame {
+  height: 26px,
+  layout: {stack: {align-items: .center, item-gap: 6px}},
+  fill: theme.colors.bg-warm,
+  border: theme.colors.border-soft,
+  corner-radius: 13px,
+  padding: [0px, 10px],
+  children: [rightPillLink, rightPillDot, rightPillAi, rightPillKbd]
+}
+
+rightPillLink = text {
+  fill: theme.colors.muted,
+  contents: "链接",
+  font-size: 10
+}
+
+rightPillDot = shape {
+  width: 2px,
+  height: 2px,
+  fill: theme.colors.ghost,
+  type: .ellipse
+}
+
+rightPillAi = text {
+  fill: theme.colors.muted,
+  contents: "AI",
+  font-size: 10
+}
+
+rightPillKbd = text {
+  fill: theme.colors.faint,
+  contents: "⌘J · ⌘I",
+  font-size: 9
+}
+
+rightCaption = text {
+  fill: theme.colors.ghost,
+  contents: "右侧抽屉 · 按需呼出",
+  font-size: 8.5
+}
+
+// ---------------- 阅读进度 ----------------
+progressTrack = shape {
+  left: 0px,
+  bottom: 0px,
+  width: 100%,
+  height: 2px,
+  fill: rgb(94.1176%, 92.9412%, 95.6863%),
+  type: .rect
+}
+
+progressFill = shape {
+  left: 0px,
+  bottom: 0px,
+  width: 42%,
+  height: 2px,
+  fill: theme.colors.accent,
+  type: .rect
+}

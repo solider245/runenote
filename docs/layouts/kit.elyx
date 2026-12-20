@@ -1,0 +1,310 @@
+import "./tokens.elyx" as theme
+
+// ---------- 文字样式 ----------
+export uiText = text {
+  fill: theme.colors.fg,
+  contents: "",
+  font-size: 13
+}
+
+export rowText = text {
+  fill: theme.colors.fg,
+  contents: "",
+  font-size: 12.5
+}
+
+export mutedText = text {
+  fill: theme.colors.muted,
+  contents: "",
+  font-size: 12
+}
+
+export tinyText = text {
+  fill: theme.colors.faint,
+  contents: "",
+  font-size: 10.5
+}
+
+export microText = text {
+  fill: theme.colors.faint,
+  contents: "",
+  font-size: 9.5
+}
+
+export sectionLabel = text {
+  fill: theme.colors.faint,
+  contents: "分组",
+  font-size: 10.5,
+  font-style: "Medium",
+  letter-spacing: 4%
+}
+
+export panelTabText = text {
+  fill: theme.colors.muted,
+  contents: "",
+  font-size: 12.5
+}
+
+export tabText = text {
+  fill: theme.colors.muted,
+  contents: "",
+  font-size: 12
+}
+
+export codeText = text {
+  fill: theme.colors.fg-body,
+  contents: "",
+  font-size: 11,
+  font-family: "JetBrainsMono NF"
+}
+
+export noteTitle = text {
+  fill: theme.colors.fg,
+  contents: "",
+  font-size: 24,
+  font-style: "Bold"
+}
+
+export noteH2 = text {
+  fill: theme.colors.fg,
+  contents: "",
+  font-size: 16,
+  font-style: "Bold"
+}
+
+export noteBody = text {
+  fill: theme.colors.fg-body,
+  contents: "",
+  font-size: 13.5,
+  line-height: 1.7
+}
+
+export noteQuote = text {
+  fill: theme.colors.muted,
+  contents: "",
+  font-size: 13,
+  line-height: 1.6
+}
+
+// ---------- 形状 ----------
+export dot = shape {
+  width: 6px,
+  height: 6px,
+  fill: theme.colors.accent,
+  type: .ellipse
+}
+
+export divider = shape {
+  width: 100%,
+  height: 1px,
+  fill: theme.colors.border-soft,
+  type: .rect
+}
+
+// ---------- 文件树 ----------
+export folderRow = frame {
+  width: 100%,
+  height: 26px,
+  layout: {stack: {align-items: .center, item-gap: 6px}},
+  corner-radius: 5px,
+  padding: [0px, 8px],
+  children: [chevron, mark, label, count],
+
+  chevron = text {
+    fill: theme.colors.faint,
+    contents: "▾",
+    font-size: 9
+  }
+
+  mark = frame {
+    width: 12px,
+    height: 9px,
+    fill: theme.colors.accent-mid,
+    corner-radius: 2px
+  }
+
+  label = text : rowText {
+    contents: "文件夹"
+  }
+
+  count = text : microText {
+    contents: "0"
+  }
+}
+
+export fileRow = frame {
+  width: 100%,
+  height: 26px,
+  layout: {stack: {align-items: .center, item-gap: 6px}},
+  corner-radius: 5px,
+  padding: [0px, 8px],
+  children: [mark, label, meta],
+
+  mark = frame {
+    width: 9px,
+    height: 11px,
+    fill: theme.colors.white,
+    border: theme.colors.ghost,
+    corner-radius: 2px
+  }
+
+  label = text : rowText {
+    contents: "笔记.md"
+  }
+
+  meta = text : microText {
+    display: .none,
+    contents: ""
+  }
+}
+
+// ---------- 标签 / 页签 ----------
+export tabChip = frame {
+  height: 30px,
+  layout: {stack: {align-items: .center, item-gap: 6px}},
+  fill: rgb(94.5098%, 93.7255%, 95.6863%),
+  corner-radius: 6px,
+  padding: [0px, 10px],
+  children: [label, close],
+
+  label = text : tabText {
+    contents: "标签"
+  }
+
+  close = text {
+    fill: theme.colors.faint,
+    contents: "×",
+    font-size: 11
+  }
+}
+
+export panelTab = frame {
+  height: 34px,
+  layout: {stack: {justify-content: .center, align-items: .center}},
+  padding: [0px, 10px],
+  children: [label, indicator],
+
+  label = text : panelTabText {
+    contents: "页签"
+  }
+
+  indicator = shape {
+    left: 0px,
+    bottom: 0px,
+    width: 100%,
+    height: 2px,
+    display: .none,
+    ignore-stack: .true,
+    fill: theme.colors.accent,
+    type: .rect
+  }
+}
+
+// ---------- 链接条目 ----------
+export linkRow = frame {
+  width: 100%,
+  layout: {stack: {direction: .column, item-gap: 1px}},
+  corner-radius: 5px,
+  padding: [4px, 8px],
+  children: [title, meta],
+
+  title = text : rowText {
+    contents: "链接"
+  }
+
+  meta = text : microText {
+    contents: "来源"
+  }
+}
+
+// ---------- 小件 ----------
+export chip = frame {
+  height: 16px,
+  layout: {stack: {align-items: .center}},
+  fill: theme.colors.accent-soft,
+  corner-radius: 4px,
+  padding: [0px, 5px],
+  children: label,
+
+  label = text {
+    fill: theme.colors.accent,
+    contents: "语义",
+    font-size: 9
+  }
+}
+
+export kbd = frame {
+  height: 18px,
+  layout: {stack: {align-items: .center}},
+  fill: rgb(95.6863%, 94.902%, 96.4706%),
+  border: theme.colors.border-soft,
+  corner-radius: 4px,
+  padding: [0px, 5px],
+  children: label,
+
+  label = text {
+    fill: theme.colors.muted,
+    contents: "⌘K",
+    font-size: 9.5
+  }
+}
+
+export statusItem = frame {
+  layout: {stack: {align-items: .center, item-gap: 4px}},
+  children: [mark, label],
+
+  mark = shape {
+    width: 5px,
+    height: 5px,
+    fill: theme.colors.green,
+    type: .ellipse
+  }
+
+  label = text : tinyText {
+    contents: "状态"
+  }
+}
+
+export pillButton = frame {
+  height: 22px,
+  layout: {stack: {justify-content: .center, align-items: .center}},
+  fill: theme.colors.accent,
+  corner-radius: 5px,
+  padding: [0px, 8px],
+  children: label,
+
+  label = text {
+    fill: theme.colors.white,
+    contents: "发送",
+    font-size: 11
+  }
+}
+
+// 编辑器里的一行：行号 + 代码 + 可选光标
+export codeRow = frame {
+  width: 100%,
+  height: 20px,
+  layout: {stack: {align-items: .center, item-gap: 10px}},
+  padding: [0px, 12px],
+  children: [num, code, caret],
+
+  num = text {
+    width: 14px,
+    fill: rgb(70.9804%, 69.0196%, 74.1176%),
+    contents: "1",
+    font-size: 9,
+    font-family: "JetBrainsMono NF",
+    align: .right
+  }
+
+  code = text : codeText {
+    contents: "// code"
+  }
+
+  caret = frame {
+    width: 1.5px,
+    height: 14px,
+    display: .none,
+    fill: theme.colors.accent
+  }
+}

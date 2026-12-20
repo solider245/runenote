@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://runenote.local/schemas/ai-config.schema.json",
+  "title": "RuneNote AI config",
+  "description": "config.json 中 ai 段的结构。运行时对未知字段是宽容的（前向兼容），本 schema 故意使用 additionalProperties: false 以便发现拼写错误。空 model 表示该角色禁用；embedding/vision 的空 base_url/api_key 继承顶层。",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "base_url": {
+      "type": "string",
+      "default": "https://api.openai.com/v1",
+      "description": "chat 的 OpenAI 兼容地址，同时是 embedding/vision 的默认地址。建议不带末尾斜杠。"
+    },
+    "api_key": {
+      "type": "string",
+      "default": "",
+      "description": "chat 的 API key，同时是 embedding/vision 的默认 key。只写进 config.json（0600），不要写进文档、对话或日志。"
+    },
+    "model": {
+      "type": "string",
+      "default": "gpt-4o-mini",
+      "description": "chat 模型。为空时 chat 禁用；embedding/vision 不会继承这个值。"
+    },
+    "max_tokens": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000,
+      "default": 4096,
+      "description": "单次回复的最大 token 数。0 在运行时会回退到默认值，过大值会被 clamp。"
+    },
+    "temperature": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 2,
+      "default": 0.7,
+      "description": "采样温度 0..=2。非有限值在运行时会回退到默认值。"
+    },
+    "confirm_before_send": {
+      "type": "boolean",
+      "default": true,
+      "description": "发送前是否确认。应用前的 diff 确认不受此开关控制，始终强制。"
+    },
+    "embedding": {
+      "$ref": "#/$defs/role",
+      "description": "向量模型。空 model 禁用；空 base_url/api_key 继承顶层。"
+    },
+    "vision": {
+      "$ref": "#/$defs/role",
+      "description": "视觉模型。空 model 禁用；空 base_url/api_key 继承顶层。"
+    }
+  },
+  "$defs": {
+    "role": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "base_url": {
+          "type": "string",
+          "default": "",
+          "description": "该角色独立地址；空则继承 ai.base_url。"
+        },
+        "api_key": {
+          "type": "string",
+          "default": "",
+          "description": "该角色独立 key；空则继承 ai.api_key。"
+        },
+        "model": {
+          "type": "string",
+          "default": "",
+          "description": "该角色模型；空则禁用该角色（不会回退到 chat 模型）。"
+        }
+      }
+    }
+  }
+}

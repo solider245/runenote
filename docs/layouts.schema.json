@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://runenote.local/schemas/layouts.schema.json",
+  "title": "RuneNote layouts.json",
+  "description": "RuneNote 布局配置 v1。运行时对未知字段、未知布局名和坏值是宽容的（前向兼容 + clamp + 回退）；本 schema 故意使用 additionalProperties: false 以便发现拼写错误。所有字段都是可选的：presets/custom 里可以只写要覆盖的字段。",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "default": 1,
+      "description": "格式版本。运行时对其他版本记一条说明并按 v1 尽力解析。"
+    },
+    "active": {
+      "type": "string",
+      "default": "workbench",
+      "description": "当前布局名，可以是内置名或 custom 里的名字。不存在时运行时回退 workbench。"
+    },
+    "presets": {
+      "type": "object",
+      "description": "对三套内置布局的局部覆盖。只认 workbench/reading/studio；其他名字运行时忽略。",
+      "additionalProperties": false,
+      "properties": {
+        "workbench": { "$ref": "#/$defs/preset" },
+        "reading": { "$ref": "#/$defs/preset" },
+        "studio": { "$ref": "#/$defs/preset" }
+      }
+    },
+    "custom": {
+      "type": "object",
+      "description": "自定义布局。局部定义以合并后的 workbench 为基线；与内置布局同名的项运行时忽略。",
+      "additionalProperties": { "$ref": "#/$defs/preset" }
+    }
+  },
+  "$defs": {
+    "tab": {
+      "type": "string",
+      "enum": ["links", "ai", "outline"],
+      "description": "右侧上下文栏页签。"
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["preview", "edit", "split"],
+      "description": "中栏模式：预览 / 编辑 / 分栏。未知值运行时保留继承值。"
+    },
+    "preset": {
+      "type": "object",
+      "description": "一个布局定义；可以是局部补丁。未写字段继承基线。",
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "type": "string",
+          "description": "显示名。空字符串回退为内置标签或布局名。"
+        },
+        "ribbon": {
+          "type": "boolean",
+          "description": "是否显示顶部 ribbon。"
+        },
+        "tabs": {
+          "type": "boolean",
+          "description": "是否显示标签栏。"
+        },
+        "left": { "$ref": "#/$defs/left" },
+        "center": { "$ref": "#/$defs/center" },
+        "right": { "$ref": "#/$defs/right" }
+      }
+    },
+    "left": {
+      "type": "object",
+      "description": "左侧文件树 / 虚拟视图栏。",
+      "additionalProperties": false,
+      "properties": {
+        "visible": {
+          "type": "boolean",
+          "default": true,
+          "description": "是否显示左栏（reading 默认 false）。"
+        },
+        "width": {
+          "type": "number",
+          "minimum": 160,
+          "maximum": 560,
+          "default": 240,
+          "description": "左栏宽度（逻辑像素）。越界运行时 clamp；reading/studio 默认 220。"
+        },
+        "savedViews": {
+          "type": "boolean",
+          "default": true,
+          "description": "是否列出保存的虚拟视图。别名 saved_views 也被接受。"
+        }
+      }
+    },
+    "center": {
+      "type": "object",
+      "description": "中间阅读 / 编辑区。",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/mode",
+          "default": "preview",
+          "description": "默认 preview；studio 基线为 split。"
+        },
+        "readingWidth": {
+          "type": "number",
+          "minimum": 480,
+          "maximum": 1200,
+          "default": 720,
+          "description": "阅读列最大宽度。越界运行时 clamp；reading 基线 760。别名 reading_width。"
+        },
+        "splitRatio": {
+          "type": "number",
+          "minimum": 0.2,
+          "maximum": 0.8,
+          "default": 0.5,
+          "description": "分栏时编辑区占比。越界运行时 clamp。别名 split_ratio。"
+        }
+      }
+    },
+    "right": {
+      "type": "object",
+      "description": "右侧上下文栏（链接 / AI / 大纲）。",
+      "additionalProperties": false,
+      "properties": {
+        "visible": {
+          "type": "boolean",
+          "default": true,
+          "description": "是否显示右栏（reading 默认 false）。"
+        },
+        "width": {
+          "type": "number",
+          "minimum": 160,
+          "maximum": 560,
+          "default": 320,
+          "description": "右栏宽度。越界运行时 clamp；reading 默认 360，studio 默认 380。"
+        },
+        "tabs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/tab" },
+          "uniqueItems": true,
+          "maxItems": 3,
+          "default": ["links", "ai", "outline"],
+          "description": "可见页签及顺序。未知项运行时丢弃；过滤后为空则回退全部三个。"
+        },
+        "activeTab": {
+          "$ref": "#/$defs/tab",
+          "default": "links",
+          "description": "当前页签。不在 tabs 中时运行时取第一个。别名 active_tab。"
+        }
+      }
+    }
+  }
+}
