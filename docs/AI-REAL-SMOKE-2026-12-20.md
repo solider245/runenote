@@ -27,3 +27,10 @@
 - Google 免费档约 20–500 RPD，三端共用同一个 key/项目会共享额度；超限时手动在设置里切到 `gemini-3.1-flash-lite` 或 `intellect-4:free`（RuneNote 目前单选模型，无自动 fallback）。
 - 免费档可能把输入用于产品改进；私有笔记请谨慎，需要更强隐私时改用付费或本地模型。
 - 以上为直接 HTTP 冒烟（等价于 RuneNote `ai.rs` 的请求形状），不是逐按钮 GUI 点击 E2E；AI 面板按钮/会话 UI 由单元与 acceptance tests 覆盖。
+
+
+## 发布后状态（v0.3.10）
+
+- 三端升级 v0.3.10 后配置保留：omarchy/mac/P16 的 vault=`notes/Obsidian`、sync 停写/hub 空、AI `gemini-2.5-flash-lite`。
+- P16 重启 v0.3.10 pid 10516 → `scan 8126 notes in 655 ms`。
+- Hub 升级 0.3.10 但数据未动：`notes=8033 / seq=8044`；旧二进制备份 `bin/runenote.bak-20261220-182955`。

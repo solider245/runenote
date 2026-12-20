@@ -448,3 +448,11 @@ hub-restore-drill.sh [--host HOST|--local] [--archive PATH] [--backup-dir DIR]
 - 三端均 **0.3.9**：omarchy current=0.3.9 / previous=0.3.8（sync service success seq28 skipped17）；mac current=0.3.9 / previous=0.3.8；P16 current=0.3.9 / previous=0.3.8（官方 sha `497a410b…`，sync 0/0/17 seq28）。
 - v0.3.9 修复：Rune 启用 `native-file-dialog`，P16 实测「打开其他 Vault…」原生文件夹选择器弹出（bench app 日志 `vault picker: 请求系统文件夹选择器`，无失败）；日志 `app_dir/runenote.log` 记录错误类 toast、vault picker 请求/选中/取消/失败、Vault 切换（redact 后写入），设置→关于显示日志路径+打开按钮；应用数据目录 `C:\Users\xiebing\AppData\Roaming\RuneNote`。
 - 遗留：更新点击 E2E 仍按官方二进制直换 + 指针 + sync/--version 验证（没跑点击 E2E）；P16 正式 app 若仍开着旧实例，关掉重开才是 0.3.9。
+
+
+### 8.12 2026-12-20 18:3x 状态（v0.3.10 AI 主线）
+
+- Hub 运行 **0.3.10**（`/health` notes8033 seq8044 version0.3.10；数据未动，上一版二进制 `bin/runenote.bak-20261220-182955`）。
+- 三端均 **0.3.10**（current 0.3.10 / previous 0.3.9）：vault 均为各自 `notes/Obsidian` 镜像；RuneNote Hub 自动同步停写（sync.enabled=false、hub 字段空）；AI 统一本地网关免费 `gemini-2.5-flash-lite`（P16 局域网 base 192.168.1.214:3435 + 局部 caller key；三端真实库冒烟 1.1–2.6s 非空，见 `docs/AI-REAL-SMOKE-2026-12-20.md`）。
+- P16 v0.3.10 重启 pid 10516，扫描 8126 篇 655ms；正式 app 保持打开。
+- 本批代码：AI 对话 vault 级 `.runenote/ai-chats.json`（跨端同步，旧 app_dir 启动迁移）；AI「查笔记」P0 只读检索（top-k 6/600 字/4000 预算、引用可点、来源列表、命中0不调AI、只读不写笔记）。

@@ -1,0 +1,22 @@
+{
+  "releases": [
+    {
+      "version": "0.3.10",
+      "notes": "# RuneNote v0.3.10\n\n- AI 对话改为 Vault 级 `.runenote/ai-chats.json`，随 Vault 通过 Syncthing 跨端共享；旧 `app_dir/ai-chats.json` 首次启动自动迁移且不覆盖新文件。\n- 新增 AI「查笔记」：本地检索 top-k 6 篇笔记片段附给 AI 作答，回答内 `[[rel]]` 可点击、底部来源列表可点开核对；只读不写笔记，命中 0 不发 AI，失败可重试。\n- 三端 AI 统一本地网关免费 `gemini-2.5-flash-lite`（真实库冒烟 1.1–2.6s / 正文非空）；文档见 `docs/AI-*.md`。\n- 验证：720 passed / 4 ignored；cargo check 0 warnings；acceptance 全绿（260 秒）。",
+      "assets": {
+        "linux-x64": {
+          "url": "https://github.com/solider245/runenote/releases/download/v0.3.10/runenote-0.3.10-linux-x64",
+          "sha256": "34d04c497c599d43cc03ae67aee0c1498f0ffb8f0fc8899bca2845472541f7f9"
+        },
+        "macos-arm64": {
+          "url": "https://github.com/solider245/runenote/releases/download/v0.3.10/runenote-0.3.10-macos-arm64",
+          "sha256": "6bcccca6eee6830143f395e447add2d3b812ade225f4fa47b14e52414b6990f4"
+        },
+        "windows-x64": {
+          "url": "https://github.com/solider245/runenote/releases/download/v0.3.10/runenote-0.3.10-windows-x64.exe",
+          "sha256": "a63cb335a5f6c8f7b5963e11e5586700c768fa51bfbb6df79d6565f161f75d06"
+        }
+      }
+    }
+  ]
+}

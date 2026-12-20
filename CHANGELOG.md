@@ -21,6 +21,7 @@
 - **AI「查笔记」P0（多笔记只读检索）**：右侧 AI 面板新增「查笔记」按钮与「查笔记包含当前笔记」开关；本地复用 `search_body` + `body_cache` 检索 top-k 6 篇、每篇 600 字、总预算 4000 字（去重、默认排除当前笔记、命中 0 不发 AI、空输入 toast）；system prompt `# Related Notes` 带 `[[rel]]` 引用与不可信内容框定；回答中 `[[rel]]` 可点打开、底部来源列表展示真实 rel/行号/片段（引用由 AI 生成请核对）；只读不写任何笔记（AI 引用不存在的 rel 只 toast，不新建文件）；失败沿用错误气泡+重试并重放同一批相关笔记；日志记录 query/hits/字符数/耗时（无正文/key）。
 - 三端 AI 配置与真实库冒烟见 `docs/AI-REAL-SMOKE-2026-12-20.md`（本地网关免费 `gemini-2.5-flash-lite`，三端 HTTP 200 / 1.1–2.6s）；免费模型选型 `docs/AI-FREE-MODELS-2026-12-20.md`；多笔记方案 `docs/AI-MULTI-NOTE-PLAN-2026-12-20.md`。
 - 测试：**720 passed / 4 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（260 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
+- 发布与落机：tag `v0.3.10`；Release run `50612002756` success；assets sha Linux `34d04c49…` / mac `6bcccca6…` / Windows `a63cb335…`；R2 latest.json sha `79f5da92…`。Hub 升至 0.3.10（旧二进制 `bin/runenote.bak-20261220-182955`）→ `/health` notes8033/seq8044/version0.3.10（数据未动）；omarchy/mac/P16 均 0.3.10（previous=0.3.9），三端 vault=各自 `notes/Obsidian`、sync 停写、AI 统一 `gemini-2.5-flash-lite` 本地网关免费模型；P16 重启 0.3.10 pid 10516，扫描 8126 篇 655ms。
 
 ## Unreleased
 

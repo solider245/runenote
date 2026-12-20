@@ -31,3 +31,10 @@
 - L3 完成：`docs/AI-MULTI-NOTE-PLAN-2026-12-20.md`，推荐 P0 显式「查笔记」只读检索。
 - 主线配置/冒烟完成：三端 AI 统一本地网关 `gemini-2.5-flash-lite`（P16 LAN 用 magpie caller key），真实 `AI_GUIDE.md` 冒烟三端 HTTP 200 / 1.1–2.6s / 正文非空；见 `docs/AI-REAL-SMOKE-2026-12-20.md`。
 - P0「查笔记」实现完成：`src/ai.rs`/`src/state.rs`/`src/view/right_panel.rs`/`src/view/mod.rs`/`src/acceptance_tests.rs`；新增 17 tests；全量 **720 passed / 4 ignored**，cargo check 0 warnings；`scripts/run-acceptance.sh` 全绿（260 秒）。
+
+
+## 发布结果
+
+- v0.3.10 tag `fc7f8b7`；Release run `50612002756` success；assets Linux `34d04c49…` / mac `6bcccca6…` / Windows `a63cb335…`；R2 latest sha `79f5da92…`。
+- 三端升级 0.3.10（P16 pid 10516 扫描 8126 篇 655ms），AI/vault/sync 配置保留；Hub 升级 0.3.10（数据 8033/seq8044 未动）。
+- 遗留：P1 多笔记自动附相关笔记/跨笔记写回、Google 免费额度/隐私注意、Hub 干净镜像未重建。
