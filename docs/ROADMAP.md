@@ -1,6 +1,6 @@
 # RuneNote 总路线（ROADMAP）
 
-本文固化 RuneNote 的产品与技术路线，供 AI 与维护者参考；与 `CHANGELOG.md` 保持一致，以仓库现状为准。当前稳定期为 `v0.3.x`（v0.3.5 性能/规模收口批已发布；回退点 `main@8248ed7`；任务书见 `docs/PLAN-v0.3.2-stabilize-2026-12-20.md`）。
+本文固化 RuneNote 的产品与技术路线，供 AI 与维护者参考；与 `CHANGELOG.md` 保持一致，以仓库现状为准。当前稳定期为 `v0.3.x`（v0.3.6 Windows 启动无黑窗 + 图片粘贴兜底修复已发布；回退点 `main@8248ed7`；任务书见 `docs/PLAN-v0.3.2-stabilize-2026-12-20.md`）。
 
 ## 总路线
 
@@ -46,7 +46,7 @@
 - 机器改动有台账（EdgeEver 台账）；发布前有回退点（tag + 记录的前一 commit）。
 
 **当前状态（v0.3.x 稳定期）**
-- 670 个测试 + 3 个 `#[ignore]` 真网烟测（`AGENTS.md`）；CI 做 `cargo check`（0 warning）+`cargo test` + 许可证新鲜度校验；
+- 672 个测试 + 3 个 `#[ignore]` 真网烟测（`AGENTS.md`）；CI 做 `cargo check`（0 warning）+`cargo test` + 许可证新鲜度校验；
 - `rollback/pre-v0.3.2-stabilize-20261220`（`main@8248ed7`）为 v0.3.2 批回退点；v0.3.2 已发布并完成三端更新 E2E；
 - 生产 Hub 备份恢复演练已完成（54 个文件 sha 逐一匹配，临时端口健康检查通过），备份副本已上传 R2 `notes-backup/runenote-hub/`（见 `docs/SYNC-DEPLOY.md` 第 8 节）。
 

@@ -661,6 +661,7 @@ fn run_plugin_inner(
     }
 
     let mut command = Command::new(&manifest.command[0]);
+    crate::winproc::hide_console(&mut command);
     command
         .args(&manifest.command[1..])
         .current_dir(plugin_dir)

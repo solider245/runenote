@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.6 — 2026-12-20
+
+窗口问题热修复：Windows 启动闪 cmd 窗 + 编辑器非焦点时图片粘贴静默无反应。
+
+- **Windows 无控制台子进程（`src/winproc.rs`）**：`git`、`tasklist`、剪贴板 `cmd`/PowerShell、MCP 探测、插件子进程统一 `CREATE_NO_WINDOW`；修复启动扫描执行 `git rev-parse`（即使 vault 不是 git 仓库）与 stale lock 调 `tasklist` 时闪黑窗。
+- **图片粘贴根兜底**：`root.on_paste_content` 不再在「Edit 标签打开」时无条件让给编辑器 hook；任何聚焦状态下都接住剪贴板图片，6 秒同图去重仍防重复交付；修复编辑器未聚焦（启动自动打开笔记/点过 AI 面板等）时 Ctrl+V 图片静默无反应。
+- **测试**：新增 `winproc::tests::hide_console_accepts_a_command_on_every_platform` 与 `view::tests::pasting_an_image_with_unfocused_open_editor_still_saves_asset`；`cargo test` **672 passed / 4 ignored**；`cargo check` 0 warnings；acceptance 全绿（394 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
+- **P16 快捷方式**：开始菜单 `RuneNote.lnk` 从旧 `RuneNote\launch-hidden.vbs` 指向 `RuneNote\bin\runenote-launcher.vbs`（与桌面/自启统一）。
+
 ## v0.3.5 — 2026-12-20
 
 基线：`cargo test` **670 passed / 4 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（228 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。

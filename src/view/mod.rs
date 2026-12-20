@@ -49,16 +49,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // Text-only pastes keep their existing behaviour (this handler ignores them).
     rune_kit::root(body, layer).on_paste_content(
         |s: &mut AppState, content: &rune::ClipboardContent, _tx: &mut rune::Tx| {
-            // While a note is open in the editor, TextArea's on_input_paste owns image paste.
-            // The root handler is only for preview/other views; skipping it here prevents a
-            // platform double delivery from saving/inserting the same image twice.
-            let editor_owns_paste = s
-                .active_tab()
-                .map(|t| t.mode == crate::state::EditorMode::Edit && s.editor_tab == Some(t.id))
-                .unwrap_or(false);
-            if !editor_owns_paste
-                && let Some(image) = content.image()
-            {
+            // Catch image pastes at the root as the fallback for every view/focus state.
+            // The focused editor also runs `on_input_paste`; `paste_image_bytes` suppresses an
+            // identical image within 6 seconds, so platform double delivery still produces one
+            // asset + one Markdown link. Previously this skipped whenever an Edit tab was open,
+            // so an unfocused editor hook let the paste vanish silently.
+            if let Some(image) = content.image() {
                 s.paste_image_bytes(image.png());
             }
         },
@@ -1108,6 +1104,34 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.state.editor.text.starts_with("hello"), "{}", rt.state.editor.text);
         assert!(rt.state.active_tab().unwrap().draft.starts_with("hello"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Edge: an Edit tab can be open while the editor is not focused (AI input / menus / after
+    // clicking outside). The root handler must still save the image asset and insert Markdown.
+    #[test]
+    fn pasting_an_image_with_unfocused_open_editor_still_saves_asset() {
+        let (root, mut rt) = runtime("image-paste-unfocused");
+        rt.update(|s, _| {
+            s.open_note("a.md");
+            s.set_mode(crate::state::EditorMode::Edit);
+            s.editor.focused = false;
+        });
+        rt.frame(0.0);
+        let image = rune::ClipboardImage::from_rgba(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]).unwrap();
+        rt.paste_content(rune::ClipboardContent::new("").with_image(image));
+        rt.frame(0.0);
+
+        let draft = rt.state.active_tab().unwrap().draft.clone();
+        assert!(
+            draft.contains("![pasted image](assets/pasted-"),
+            "draft: {draft:?}; editor: {:?}",
+            rt.state.editor.text
+        );
+        let files: Vec<_> = fs::read_dir(root.join("vault/assets")).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1, "one asset file");
+        let disk = fs::read_to_string(root.join("vault/a.md")).unwrap();
+        assert!(disk.contains("![pasted image](assets/pasted-"), "{disk}");
         let _ = fs::remove_dir_all(&root);
     }
 

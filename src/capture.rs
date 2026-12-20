@@ -247,12 +247,14 @@ fn shell_command(command: &str) -> Command {
     {
         let mut cmd = Command::new("cmd");
         cmd.args(["/C", command]);
+        crate::winproc::hide_console(&mut cmd);
         cmd
     }
     #[cfg(not(windows))]
     {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", command]);
+        crate::winproc::hide_console(&mut cmd);
         cmd
     }
 }

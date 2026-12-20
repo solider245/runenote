@@ -404,6 +404,7 @@ pub fn test_connection(server: &McpServer) -> Result<Vec<String>, String> {
         return Err("命令为空".into());
     }
     let mut cmd = Command::new(&server.command);
+    crate::winproc::hide_console(&mut cmd);
     cmd.args(&server.args)
         .envs(&server.env)
         .stdin(Stdio::piped())

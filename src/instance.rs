@@ -91,9 +91,10 @@ fn process_alive(pid: u32, path: &Path) -> bool {
     {
         let _ = path;
         // Windows: ask tasklist whether the PID still exists (avoid a 12h stale-lock lockout).
-        Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .output()
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FI", &format!("PID eq {pid}"), "/NH"]);
+        crate::winproc::hide_console(&mut cmd);
+        cmd.output()
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
             .unwrap_or(false)

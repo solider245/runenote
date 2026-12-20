@@ -32,6 +32,7 @@ mod theme;
 mod update;
 mod vault;
 mod view;
+mod winproc;
 
 fn help_text() -> String {
     format!(

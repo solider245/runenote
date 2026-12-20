@@ -4,10 +4,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Build a git command with console-window suppression on Windows (GUI-subsystem parent).
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    crate::winproc::hide_console(&mut cmd);
+    cmd
+}
+
 /// True only when `root` itself is the repository top level (a vault nested inside a parent
 /// repo is not treated as its own git vault, so auto-commit never touches the outer repo).
 pub fn is_git_repo(root: &Path) -> bool {
-    let inside = Command::new("git")
+    let inside = git_command()
         .arg("-C")
         .arg(root)
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -17,7 +24,7 @@ pub fn is_git_repo(root: &Path) -> bool {
     if !inside {
         return false;
     }
-    let top = Command::new("git")
+    let top = git_command()
         .arg("-C")
         .arg(root)
         .args(["rev-parse", "--show-toplevel"])
@@ -33,7 +40,7 @@ pub fn is_git_repo(root: &Path) -> bool {
 }
 
 pub fn last_commit_short(root: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let out = git_command()
         .arg("-C")
         .arg(root)
         .args(["log", "-1", "--format=%h"])
@@ -53,7 +60,7 @@ pub fn full_sha(root: &Path, rev: &str) -> Option<String> {
     if rev.is_empty() {
         return None;
     }
-    let out = Command::new("git")
+    let out = git_command()
         .arg("-C")
         .arg(root)
         .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
@@ -109,7 +116,7 @@ pub fn init_repo(root: &Path) -> Result<(), String> {
 }
 
 fn git_config_value(root: &Path, key: &str) -> Option<String> {
-    let out = Command::new("git").arg("-C").arg(root).args(["config", "--get", key]).output().ok()?;
+    let out = git_command().arg("-C").arg(root).args(["config", "--get", key]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -137,7 +144,7 @@ pub fn is_missing_identity_error(stderr: &str) -> bool {
 
 /// Run a mutating git command with a C locale so error text can be recognised.
 fn git_cmd(root: &Path) -> Command {
-    let mut c = Command::new("git");
+    let mut c = git_command();
     c.arg("-C").arg(root).env("LC_ALL", "C").env("LANG", "C");
     c
 }
@@ -152,7 +159,7 @@ pub struct CommitInfo {
 
 /// The most recent `limit` commits of `root` (empty when not a repo / no commits yet).
 pub fn recent_commits(root: &Path, limit: usize) -> Vec<CommitInfo> {
-    let out = Command::new("git")
+    let out = git_command()
         .arg("-C")
         .arg(root)
         .args(["log", &format!("-{limit}"), "--format=%h%x09%s%x09%ad", "--date=format:%m-%d %H:%M"])
@@ -213,12 +220,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("runenote-git-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap();
-        Command::new("git").args(["config", "user.name", "RuneNote Test"]).current_dir(&dir).status().unwrap();
-        Command::new("git").args(["config", "user.email", "test@example.com"]).current_dir(&dir).status().unwrap();
+        git_command().args(["init", "-q"]).current_dir(&dir).status().unwrap();
+        git_command().args(["config", "user.name", "RuneNote Test"]).current_dir(&dir).status().unwrap();
+        git_command().args(["config", "user.email", "test@example.com"]).current_dir(&dir).status().unwrap();
         fs::write(dir.join("a.md"), "# A\n").unwrap();
-        Command::new("git").args(["add", "-A"]).current_dir(&dir).status().unwrap();
-        Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(&dir).status().unwrap();
+        git_command().args(["add", "-A"]).current_dir(&dir).status().unwrap();
+        git_command().args(["commit", "-q", "-m", "init"]).current_dir(&dir).status().unwrap();
         dir
     }
 
@@ -241,7 +248,7 @@ mod tests {
         let msg = auto_commit_message("b", "2026-12-18 12:00:00");
         let sha = commit_all(&repo, &msg).unwrap();
         assert_eq!(sha.len(), 7);
-        let subj = Command::new("git")
+        let subj = git_command()
             .arg("-C")
             .arg(&repo)
             .args(["log", "-1", "--format=%s"])
