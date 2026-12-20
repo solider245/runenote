@@ -36,7 +36,7 @@ RuneNote 首先是 **[Rune](https://github.com/anomalyco/rune) 的演示应用**
 - Rune（`anomalyco/rune`）：Rust 原生跨平台 UI 框架，`MIT`，2026-10-22 建仓；截至 2026-12-18 约 **11,888 ★ / 539 fork**；本项目钉在 `rev 6751b5f`（见 `Cargo.toml` / `rust-toolchain.toml`）。
 - RuneNote 用它实现了一个完整可用的桌面应用：三栏布局、标签页、Markdown 编辑/预览、命令面板、设置弹窗、主题切换、SSE 流式对话、JSON-RPC stdio 进程管理、系统文件对话框、headless 截图场景（debug）。
 - 形态上的卖点：**纯 Rust 单可执行文件**，没有 Electron / WebView / Node 运行时；三个平台是同一份代码；release 体积 52–68 MB。
-- 定位：**demo / 示例仓**。单 crate（`src/`，v0.1 基线 9,355 行 / 25 个源文件，v0.2 继续在其上增长），**929 个测试**（另有 4 个 `#[ignore]` 真网烟测），用来展示 Rune 能做什么、以及可以怎么快速 fork 改造成自己的应用。
+- 定位：**demo / 示例仓**。单 crate（`src/`，v0.1 基线 9,355 行 / 25 个源文件，v0.2 继续在其上增长），**930 个测试**（另有 4 个 `#[ignore]` 真网烟测），用来展示 Rune 能做什么、以及可以怎么快速 fork 改造成自己的应用。
 
 ## 2. 竞品分析与优劣（带数字）
 
@@ -271,7 +271,7 @@ runenote publish edgeever-publish <vault 内笔记路径> --dry-run
 
 ```bash
 cargo check --bin runenote
-cargo test --bin runenote       # 929 passed（+3 个 #[ignore] 真网烟测）；已装 just 可用 `just test`
+cargo test --bin runenote       # 930 passed（+3 个 #[ignore] 真网烟测）；已装 just 可用 `just test`
 cargo clippy --bin runenote     # 只记录 warning 数（0.2.x 基线 47），CI 不卡
 ./scripts/run-acceptance.sh     # mock 服务器 + 测试 + 15 个场景截图 + 密钥扫描
 ./scripts/gen_third_party_licenses.sh   # 由 cargo metadata 重生成 THIRD_PARTY_LICENSES.md

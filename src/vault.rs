@@ -506,6 +506,9 @@ pub fn parse_frontmatter_fields(content: &str) -> Vec<(String, String)> {
 
 /// Extract wikilink targets from markdown body: text between `[[` and `]]`, taking the part
 /// before `|` (alias) and before `#` (heading). Empty targets are skipped.
+// Legacy pre-v0.4.0 backlinks path: kept for tests/module API; the UI now uses
+// the cached `links::LinkGraph` (and never scans the vault on note switch/save).
+#[allow(dead_code)]
 pub fn extract_wikilinks(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = body;
@@ -641,6 +644,7 @@ pub fn outline(body: &str) -> Vec<OutlineItem> {
 }
 
 /// Notes whose body contains a wikilink targeting `current_rel` (by title/basename or rel path).
+#[allow(dead_code)]
 pub fn backlinks(notes: &[NoteMeta], bodies: &[(String, String)], current_rel: &str) -> Vec<NoteMeta> {
     let current = Path::new(current_rel)
         .file_stem()

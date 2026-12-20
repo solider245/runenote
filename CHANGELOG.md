@@ -44,6 +44,15 @@
 - 验证：**929 passed / 4 ignored**；check 0 warnings；`scripts/run-acceptance.sh` 全绿（320 秒）。
 - 发布与落机：tag `v0.4.1`（`2b485e7`）；Release run `50646737968` success；assets sha Linux `d9b213fd…` / mac `fb44bbd1…` / Windows `97fdf946…`；R2 latest sha `a450399b…`。Hub 升至 0.4.1（旧二进制 `bin/runenote.bak-20261221-001203`）→ `/health` notes8033/seq8044/version0.4.1（数据未动）；omarchy/mac/P16 均 0.4.1（previous 0.3.10），配置保留（chat/embedding/vision 三槽位、vault/sync 不变）；P16 重启 pid 15908，扫描 8127 篇 1044ms。
 
+## v0.4.2 — 2026-12-21
+
+- **修复大库「链接」页签卡顿**（真实 8127 篇库日志复现：`链接图重建 ... ms=17462`）：
+  - 链接图改为**后台线程构建**（`request_links_build`/`poll_link_build` 经 `app::poll` 回收，200ms 唤醒进度；8k 库读盘 + 建图都不再阻塞 UI；完成前显示「正在后台建立链接索引…（可继续阅读，不会卡住）」）；小库（≤64 篇）与测试仍同步即时完成。
+  - 停用 `open_note`/save 时的旧版 `vault::backlinks` 全库同步反链重算（新链接页签早已用 `LinkGraph`）；旧字段仅测试保留。
+  - `LinkGraph`：trie `Vec` 线性子节点 → **Aho–Corasick**（失败/输出指针）+ 轻量 char hasher、无链接行快路径、无大写行 `Cow` 零分配、inline-code 按行一次计算；真实 8126 篇/90MB release 构建 8.9s→4.3s（读盘 4.5s 同步移入后台）。
+  - 保存后旧图保留并显示「待更新 / 后台更新中…」+ 刷新改为后台重建，刷新期间不空白、不阻塞。
+- 新增 `large_vault_link_build_runs_in_background_and_polls_in` 测试；全量 **930 passed / 4 ignored**；check 0 warnings；acceptance 全绿（352 秒）。
+
 ## Unreleased
 
 - 2026-12-20：三端 RuneNote 对齐到 NAS Syncthing 的 `notes/Obsidian` 镜像；Hub 自动同步暂停并保留混合数据备份 `runenote-hub-20261220-170521.tar.gz`；记录 `docs/VAULT-ALIGN-2026-12-20.md`。

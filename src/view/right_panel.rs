@@ -34,9 +34,9 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                 1 => RightTab::Outline,
                 _ => RightTab::Backlinks,
             };
-            // The links page builds its graph lazily, on the first frame it is shown.
+            // Large vaults build the link graph in the background; the frame never blocks.
             if s.right_tab == RightTab::Backlinks {
-                s.ensure_links();
+                s.request_links_build();
             }
         })
         .build(k)
@@ -943,10 +943,9 @@ fn links_panel(s: &AppState, k: &Kit) -> El {
         .scroll(ScrollSpec::default())
         .gap(10.0)
         .on_mount(|s: &mut AppState, _tx| {
-            s.ensure_links();
-            // Warms the embedding index (when configured) so 相关笔记 can merge
-            // semantic hits in the same frame; keyword fallback otherwise.
-            let _ = s.related_notes_current(MAX_RELATED);
+            s.request_links_build();
+            // Warms the local embedding index (when configured); no network.
+            let _ = s.ensure_embed_index();
         });
     if s.vault.is_none() {
         return list.child(
@@ -965,7 +964,14 @@ fn links_panel(s: &AppState, k: &Kit) -> El {
             .gap(6.0)
             .child(text(format!("[[{rel}]]")).font(k.ty.small).color(c.text_accent).truncate())
             .child(spacer())
-            .children(stale.then(|| text("待更新").font(k.ty.small).color(c.warning.fg)))
+            .children(
+                (stale && s.link_building)
+                    .then(|| text("后台更新中…").font(k.ty.small).color(c.warning.fg)),
+            )
+            .children(
+                (stale && !s.link_building)
+                    .then(|| text("待更新").font(k.ty.small).color(c.warning.fg)),
+            )
             .children(
                 (!stale && graph_ms > 0)
                     .then(|| text(format!("{graph_ms} ms")).font(k.ty.small).color(c.text_faint)),
@@ -975,16 +981,21 @@ fn links_panel(s: &AppState, k: &Kit) -> El {
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
                     .on_press(|s: &mut AppState| {
-                        s.refresh_links();
+                        s.request_links_refresh();
                     })
                     .build(k)
                     .key("links-refresh"),
             ),
     );
     let Some(graph) = s.link_graph.as_ref() else {
-        return list.child(
-            text("正在建立链接索引…").font(k.ty.small).color(c.text_muted).px(4.0),
-        );
+        let msg = if s.link_building {
+            "正在后台建立链接索引…（可继续阅读，不会卡住）".to_string()
+        } else if let Some(err) = &s.link_build_error {
+            format!("建立链接索引失败：{err}（可点刷新重试）")
+        } else {
+            "正在准备链接索引…".to_string()
+        };
+        return list.child(text(msg).font(k.ty.small).color(c.text_muted).px(4.0));
     };
     let links = graph.links_for_current(&rel);
     let semantic = semantic_related_view(s, &rel);

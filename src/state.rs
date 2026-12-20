@@ -2340,6 +2340,16 @@ impl ScanSummary {
     }
 }
 
+/// Result handed from the background link-graph worker to [`AppState::poll_link_build`].
+pub struct LinkBuildOutcome {
+    pub graph: Option<crate::links::LinkGraph>,
+    pub sig: u64,
+    pub elapsed_ms: u128,
+    pub notes: usize,
+    pub bodies: usize,
+    pub error: Option<String>,
+}
+
 pub struct AppState {
     pub app_dir: PathBuf,
     pub config: Config,
@@ -2388,6 +2398,10 @@ pub struct AppState {
     pub link_graph_sig: Option<u64>,
     /// Milliseconds of the last link-graph build (perf note in the links panel / log).
     pub link_graph_ms: u128,
+    /// Background link-graph build for large vaults (never blocks the UI thread).
+    pub link_task: Option<Arc<Mutex<Option<LinkBuildOutcome>>>>,
+    pub link_building: bool,
+    pub link_build_error: Option<String>,
     /// v0.4.0 embedding index (`app_dir/ai-index/<vault-key>/`) for the open vault.
     pub embed_index: EmbedIndexState,
     /// v0.4.0 virtual views loaded from `<vault>/.runenote/views.json`.
@@ -2709,6 +2723,9 @@ impl AppState {
             link_graph: None,
             link_graph_sig: None,
             link_graph_ms: 0,
+            link_task: None,
+            link_building: false,
+            link_build_error: None,
             embed_index: EmbedIndexState::default(),
             views_store: None,
             active_view_id: None,
@@ -2910,7 +2927,7 @@ impl AppState {
         self.tree_limit = TREE_PAGE_SIZE;
         // v0.4.0: the link graph, the saved views and the embedding index all belong to
         // the vault that was just installed.
-        self.invalidate_links();
+        self.clear_links();
         self.load_views_for_vault();
         self.reset_embed_index_for_vault();
         self.record_scan(summary);
@@ -3040,7 +3057,7 @@ impl AppState {
         self.backlinks.clear();
         self.backlinks_stale = true;
         // v0.4.0: nothing from the old vault may survive the switch.
-        self.invalidate_links();
+        self.clear_links();
         self.load_views_for_vault();
         self.reset_embed_index_for_vault();
         self.ai_pending = None;
@@ -3366,16 +3383,16 @@ impl AppState {
         self.refresh_backlinks();
     }
 
-    /// Mark backlinks dirty; they are only recomputed while the right panel shows them (#62).
+    /// Legacy backlinks are not exposed anymore (the links panel uses the cached
+    /// [`crate::links::LinkGraph`]); only remember that the old field is stale.
+    /// This must never scan the vault on note-switch/save.
     pub fn refresh_backlinks(&mut self) {
-        if self.right_tab != RightTab::Backlinks {
-            self.backlinks_stale = true;
-            return;
-        }
-        self.recompute_backlinks();
+        self.backlinks_stale = true;
     }
 
-    /// Recompute backlinks for the active note from disk (called off the view path).
+    /// Recompute legacy backlinks for the active note from disk (tests only; the UI
+    /// uses [`Self::current_links`] / [`Self::ensure_links`] instead).
+    #[cfg(test)]
     fn recompute_backlinks(&mut self) {
         self.backlinks_stale = false;
         let Some(rel) = self.active_tab().map(|t| t.note_path.clone()) else {
@@ -6855,9 +6872,22 @@ impl AppState {
 
     // --- 自动链接（出链 / 反链 / 未提及 / 相关） ------------------------------
 
-    /// Drop the cached link graph: the next [`Self::ensure_links`] rebuilds it.
+    /// Mark the cached link graph stale while keeping the old graph visible (the
+    /// links panel shows 待更新 instead of blanking); a later request rebuilds it.
     pub fn invalidate_links(&mut self) {
+        self.link_graph_sig = None;
+        self.link_task = None;
+        self.link_building = false;
+        self.link_build_error = None;
+    }
+
+    /// Drop the cached graph entirely (vault switch / no vault): nothing from the
+    /// previous vault may be shown.
+    pub fn clear_links(&mut self) {
         self.link_graph = None;
+        self.link_building = false;
+        self.link_task = None;
+        self.link_build_error = None;
         self.link_graph_sig = None;
     }
 
@@ -6873,7 +6903,7 @@ impl AppState {
     /// `true` when a rebuild happened. Never touches the network or writes anything.
     pub fn ensure_links(&mut self) -> bool {
         let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
-            self.invalidate_links();
+            self.clear_links();
             return false;
         };
         let sig = self.vault_sig.unwrap_or_else(|| scan_signature(&root));
@@ -6886,6 +6916,7 @@ impl AppState {
         self.link_graph = Some(crate::links::LinkGraph::build(&notes, &bodies));
         self.link_graph_sig = Some(sig);
         self.link_graph_ms = started.elapsed().as_millis();
+        self.link_build_error = None;
         let notes_len = self.link_graph.as_ref().map(|g| g.len()).unwrap_or(0);
         self.ui_log(&format!(
             "链接图重建: notes={} bodies={} ms={}",
@@ -6900,6 +6931,111 @@ impl AppState {
     pub fn refresh_links(&mut self) -> bool {
         self.invalidate_links();
         self.ensure_links()
+    }
+
+    /// Start building the link graph without blocking the UI:
+    /// - small vaults (<= 64 notes) build synchronously for instant results/tests;
+    /// - large vaults read all bodies and build on a background thread, polled by
+    ///   [`Self::poll_link_build`] from `app::poll` (200 ms wake-ups while running).
+    /// If a fresh graph already exists or a build is running, returns false.
+    pub fn request_links_build(&mut self) -> bool {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            self.clear_links();
+            return false;
+        };
+        let sig = self.vault_sig.unwrap_or_else(|| scan_signature(&root));
+        if self.link_graph.is_some() && self.link_graph_sig == Some(sig) {
+            return false;
+        }
+        if self.link_building {
+            return false;
+        }
+        let notes = self.vault.as_ref().map(|v| v.notes.clone()).unwrap_or_default();
+        if notes.len() <= 64 {
+            return self.ensure_links();
+        }
+        let slot: Arc<Mutex<Option<LinkBuildOutcome>>> = Arc::new(Mutex::new(None));
+        self.link_task = Some(Arc::clone(&slot));
+        self.link_building = true;
+        self.link_build_error = None;
+        let total = notes.len();
+        self.ui_log(&format!("链接图后台构建开始: notes={total}"));
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut bodies: Vec<(String, String)> = Vec::with_capacity(notes.len());
+            let mut error: Option<String> = None;
+            for note in &notes {
+                match crate::vault::read_note(&root, &note.rel) {
+                    Ok(body) => bodies.push((note.rel.clone(), body)),
+                    Err(e) => {
+                        if error.is_none() {
+                            error = Some(format!("读取 .md 失败 {}: {e}", note.rel));
+                        }
+                    }
+                }
+            }
+            let graph = crate::links::LinkGraph::build(&notes, &bodies);
+            let outcome = LinkBuildOutcome {
+                graph: Some(graph),
+                sig,
+                elapsed_ms: started.elapsed().as_millis(),
+                notes: notes.len(),
+                bodies: bodies.len(),
+                error,
+            };
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(outcome);
+            }
+        });
+        true
+    }
+
+    /// Force an async rebuild (the links panel's 「刷新」): old graph stays visible
+    /// until the new one is ready.
+    pub fn request_links_refresh(&mut self) -> bool {
+        self.invalidate_links();
+        self.request_links_build()
+    }
+
+    /// Collect a finished background link-graph build (called from `app::poll`).
+    /// Returns true when the installed graph changed (so the UI repaints).
+    pub fn poll_link_build(&mut self) -> bool {
+        let Some(task) = self.link_task.clone() else {
+            return false;
+        };
+        let taken = task.lock().ok().and_then(|mut guard| guard.take());
+        let Some(outcome) = taken else {
+            return false;
+        };
+        self.link_task = None;
+        self.link_building = false;
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            return false;
+        };
+        let current_sig = self.vault_sig.unwrap_or_else(|| scan_signature(&root));
+        if current_sig != outcome.sig {
+            // Vault changed while building: drop this result; a new request can build.
+            self.link_build_error = None;
+            return false;
+        }
+        self.link_build_error = outcome.error.clone();
+        if let Some(graph) = outcome.graph {
+            self.link_graph = Some(graph);
+            self.link_graph_sig = Some(outcome.sig);
+            self.link_graph_ms = outcome.elapsed_ms;
+        }
+        self.ui_log(&format!(
+            "链接图后台重建完成: notes={} bodies={} ms={}{}",
+            outcome.notes,
+            outcome.bodies,
+            outcome.elapsed_ms,
+            outcome
+                .error
+                .as_deref()
+                .map(|e| format!(" err={e}"))
+                .unwrap_or_default()
+        ));
+        true
     }
 
     /// 出链 / 反链 / 未链接提及 of the active note (empty without a note or vault).
@@ -8032,12 +8168,44 @@ mod ui_robust_tests {
         assert!(s.backlinks_stale, "the skipped refresh is remembered");
 
         s.right_tab = RightTab::Backlinks;
-        s.refresh_backlinks();
+        s.recompute_backlinks();
         assert_eq!(
             s.backlinks.iter().map(|n| n.rel.as_str()).collect::<Vec<_>>(),
             vec!["来源.md"]
         );
         assert!(!s.backlinks_stale);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_vault_link_build_runs_in_background_and_polls_in() {
+        let root = tmp("links-async");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        for i in 0..80 {
+            fs::write(
+                vault_dir.join(format!("n{i:02}.md")),
+                format!("# n{i:02}\n\nlinks [[n00]]\n"),
+            )
+            .unwrap();
+        }
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let mut s = AppState::setup(app_dir, Some(vault_dir));
+        s.right_tab = RightTab::Backlinks;
+        s.clear_links();
+        let started = std::time::Instant::now();
+        assert!(s.request_links_build(), "large vault starts a background build");
+        assert!(s.link_building, "request must return without building synchronously");
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while s.link_building && std::time::Instant::now() < deadline {
+            let _ = s.poll_link_build();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!s.link_building, "background build finishes");
+        assert!(s.link_graph.is_some(), "poll installs the graph");
+        assert_eq!(s.link_graph_sig, s.vault_sig, "graph matches the current vault");
         let _ = fs::remove_dir_all(&root);
     }
 

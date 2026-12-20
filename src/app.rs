@@ -531,6 +531,13 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
         // Keep frames coming so the 「构建中 N/M」 progress label stays live.
         tx.wake_after(std::time::Duration::from_millis(200));
     }
+    // 4c. Background link-graph build (large vaults): never blocks the UI frame.
+    if s.poll_link_build() {
+        changed = true;
+    }
+    if s.link_building {
+        tx.wake_after(std::time::Duration::from_millis(200));
+    }
 
     // 5. AI streaming task.
     if s.ai.streaming {

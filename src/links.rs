@@ -23,8 +23,35 @@
 
 #![allow(dead_code)] // Wave 1 module: the integration lane consumes this API.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Tiny non-cryptographic hasher for the character-transition maps in the trie.
+/// SipHash (the std default) dominates the per-character cost on 8k-note vaults;
+/// this FNV-ish mix is plenty for `char` keys and never sees untrusted input.
+#[derive(Default)]
+struct CharHasher(u64);
+
+impl Hasher for CharHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        self.0 = h;
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type CharMap<V> = HashMap<char, V, BuildHasherDefault<CharHasher>>;
 
 use crate::vault::{NoteMeta, split_frontmatter};
 
@@ -253,6 +280,7 @@ impl LinkGraph {
                 }
             }
         }
+        trie.finish();
 
         let note_count = metas.len();
         let mut graph = Self {
@@ -267,6 +295,8 @@ impl LinkGraph {
 
         let mut backlink_seen: HashSet<(usize, usize)> = HashSet::new();
         let mut mention_counts: Vec<usize> = vec![0; note_count];
+        // Reused across every line to avoid millions of tiny HashMap allocations.
+        let mut line_mentions: HashMap<usize, (usize, usize, usize)> = HashMap::new();
 
         for &(src, body) in &ordered {
             let src_rel = graph.notes[src].rel.clone();
@@ -296,56 +326,89 @@ impl LinkGraph {
                     continue;
                 }
                 let line_no = line_idx + 1;
-                let mut line_targets: HashSet<usize> = HashSet::new();
+                let mut line_targets: Option<HashSet<usize>> = None;
 
-                for parsed in parse_links_in_line(line, &src_rel) {
-                    let resolved_idx = graph.resolve_target(&parsed.target);
-                    let resolved_rel = resolved_idx.map(|idx| graph.notes[idx].rel.clone());
-                    let key = match &resolved_rel {
-                        Some(rel) => format!("r:{}", rel.to_lowercase()),
-                        None => format!("m:{}", parsed.target.to_lowercase()),
-                    };
-                    if outgoing_seen.insert(key) {
-                        graph.outgoing[src].push(OutgoingLink {
-                            target: parsed.target,
-                            display: parsed.display,
-                            kind: parsed.kind,
-                            resolved: resolved_rel,
-                            line: line_no,
-                        });
-                    }
-                    if let Some(idx) = resolved_idx {
-                        line_targets.insert(idx);
-                        if idx != src && backlink_seen.insert((idx, src)) {
-                            graph.backlinks[idx].push(Backlink {
-                                rel: src_rel.clone(),
-                                title: src_title.clone(),
+                // Most lines contain no links at all: skip all parser/vec work.
+                if line.contains("[[") || line.contains("](") {
+                    for parsed in parse_links_in_line(line, &src_rel) {
+                        let resolved_idx = graph.resolve_target(&parsed.target);
+                        let resolved_rel = resolved_idx.map(|idx| graph.notes[idx].rel.clone());
+                        let key = match &resolved_rel {
+                            Some(rel) => format!("r:{}", rel.to_lowercase()),
+                            None => format!("m:{}", parsed.target.to_lowercase()),
+                        };
+                        if outgoing_seen.insert(key) {
+                            graph.outgoing[src].push(OutgoingLink {
+                                target: parsed.target,
+                                display: parsed.display,
+                                kind: parsed.kind,
+                                resolved: resolved_rel,
                                 line: line_no,
-                                snippet: snippet(line, SNIPPET_MAX_CHARS),
                             });
+                        }
+                        if let Some(idx) = resolved_idx {
+                            line_targets.get_or_insert_with(HashSet::new).insert(idx);
+                            if idx != src && backlink_seen.insert((idx, src)) {
+                                graph.backlinks[idx].push(Backlink {
+                                    rel: src_rel.clone(),
+                                    title: src_title.clone(),
+                                    line: line_no,
+                                    snippet: snippet(line, SNIPPET_MAX_CHARS),
+                                });
+                            }
                         }
                     }
                 }
 
                 // Unlinked mentions: one trie walk per line, then filter.
-                let lower = line.to_lowercase();
-                let mut line_mentions: HashMap<usize, (usize, usize, usize)> = HashMap::new();
+                // Borrow the line unless it actually contains uppercase characters,
+                // so the common no-allocation path avoids a String per line.
+                let needs_lower = if line.is_ascii() {
+                    line.bytes().any(|b| b.is_ascii_uppercase())
+                } else {
+                    line.chars().any(char::is_uppercase)
+                };
+                let lower: Cow<'_, str> = if needs_lower {
+                    Cow::Owned(line.to_lowercase())
+                } else {
+                    Cow::Borrowed(line)
+                };
+                line_mentions.clear();
                 trie.matches_in_line(&lower, &mut line_mentions);
-                for (idx, (start, _, name_idx)) in line_mentions {
-                    if idx == src || line_targets.contains(&idx) {
-                        continue;
+                if !line_mentions.is_empty() {
+                    // Inline-code spans are computed once per line (only when the
+                    // line actually has a backtick) instead of rescanning the line
+                    // prefix for every match.
+                    let code_ranges = if lower.contains('`') {
+                        inline_code_ranges(&lower)
+                    } else {
+                        Vec::new()
+                    };
+                    for (idx, (start, _, name_idx)) in line_mentions.drain() {
+                        if idx == src
+                            || line_targets
+                                .as_ref()
+                                .is_some_and(|targets| targets.contains(&idx))
+                        {
+                            continue;
+                        }
+                        if mention_counts[idx] >= MAX_MENTIONS
+                            || (!code_ranges.is_empty()
+                                && code_ranges
+                                    .iter()
+                                    .any(|&(open, close)| start >= open && start < close))
+                        {
+                            continue;
+                        }
+                        mention_counts[idx] += 1;
+                        graph.mentions[idx].push(Mention {
+                            rel: src_rel.clone(),
+                            title: src_title.clone(),
+                            line: line_no,
+                            snippet: snippet(line, SNIPPET_MAX_CHARS),
+                            matched: trie.name(name_idx).to_string(),
+                        });
                     }
-                    if in_inline_code(&lower, start) || mention_counts[idx] >= MAX_MENTIONS {
-                        continue;
-                    }
-                    mention_counts[idx] += 1;
-                    graph.mentions[idx].push(Mention {
-                        rel: src_rel.clone(),
-                        title: src_title.clone(),
-                        line: line_no,
-                        snippet: snippet(line, SNIPPET_MAX_CHARS),
-                        matched: trie.name(name_idx).to_string(),
-                    });
                 }
             }
         }
@@ -892,6 +955,35 @@ fn in_inline_code(line: &str, byte_idx: usize) -> bool {
     backticks % 2 == 1
 }
 
+/// Byte ranges inside inline-code spans (between pairs of unescaped backticks),
+/// matching [`in_inline_code`]'s odd-backtick parity rule.
+fn inline_code_ranges(line: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut open: Option<usize> = None;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '`' => match open {
+                Some(start) => {
+                    out.push((start, idx));
+                    open = None;
+                }
+                None => open = Some(idx),
+            },
+            _ => {}
+        }
+    }
+    if let Some(start) = open {
+        out.push((start, line.len()));
+    }
+    out
+}
+
 fn is_word_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
@@ -946,7 +1038,12 @@ fn name_meets_threshold(name: &str) -> bool {
 }
 
 struct TrieNode {
-    children: Vec<(char, usize)>,
+    /// Fast hash transitions; linear scan here degenerated badly on large vaults.
+    children: CharMap<usize>,
+    /// Aho–Corasick failure link (longest proper suffix that is a trie prefix).
+    fail: usize,
+    /// Nearest failure-state ancestor that has terminals (0 when none).
+    out_link: usize,
     /// Indices into [`NameTrie::names`] whose name ends at this node.
     terminals: Vec<usize>,
 }
@@ -954,14 +1051,16 @@ struct TrieNode {
 impl Default for TrieNode {
     fn default() -> Self {
         Self {
-            children: Vec::new(),
+            children: CharMap::default(),
+            fail: 0,
+            out_link: 0,
             terminals: Vec::new(),
         }
     }
 }
 
-/// Character trie of lowercased mention names. One walk per line is enough
-/// regardless of how many notes exist, so 8k-note vaults stay linear.
+/// Aho–Corasick automaton of lowercased mention names: one linear pass per line
+/// (amortized O(line length + matches)) regardless of how many notes exist.
 struct NameTrie {
     nodes: Vec<TrieNode>,
     /// `(lowercased name, note index)`.
@@ -981,17 +1080,13 @@ impl NameTrie {
     fn insert(&mut self, name: &str, note: usize) {
         let mut node = 0;
         for ch in name.chars() {
-            let existing = self.nodes[node]
-                .children
-                .iter()
-                .find(|(c, _)| *c == ch)
-                .map(|&(_, n)| n);
+            let existing = self.nodes[node].children.get(&ch).copied();
             node = match existing {
                 Some(next) => next,
                 None => {
                     let next = self.nodes.len();
                     self.nodes.push(TrieNode::default());
-                    self.nodes[node].children.push((ch, next));
+                    self.nodes[node].children.insert(ch, next);
                     next
                 }
             };
@@ -1005,22 +1100,57 @@ impl NameTrie {
         &self.names[idx].0
     }
 
+    /// Build failure links and output links (BFS).
+    fn finish(&mut self) {
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        let root_children: Vec<usize> = self.nodes[0].children.values().copied().collect();
+        for child in root_children {
+            self.nodes[child].fail = 0;
+            self.nodes[child].out_link = 0;
+            queue.push_back(child);
+        }
+        while let Some(v) = queue.pop_front() {
+            let children: Vec<(char, usize)> = self.nodes[v]
+                .children
+                .iter()
+                .map(|(&ch, &node)| (ch, node))
+                .collect();
+            for (ch, u) in children {
+                let mut f = self.nodes[v].fail;
+                while f != 0 && !self.nodes[f].children.contains_key(&ch) {
+                    f = self.nodes[f].fail;
+                }
+                let fail = self.nodes[f].children.get(&ch).copied().unwrap_or(0);
+                self.nodes[u].fail = fail;
+                self.nodes[u].out_link = if !self.nodes[fail].terminals.is_empty() {
+                    fail
+                } else {
+                    self.nodes[fail].out_link
+                };
+                queue.push_back(u);
+            }
+        }
+    }
+
     /// Collect the longest match per note on one lowercased line:
     /// note index -> `(start byte, match length, name index)`.
     fn matches_in_line(&self, line: &str, out: &mut HashMap<usize, (usize, usize, usize)>) {
-        for (start, _) in line.char_indices() {
-            let mut node = 0;
-            for (offset, ch) in line[start..].char_indices() {
-                let next = self.nodes[node]
-                    .children
-                    .iter()
-                    .find(|(c, _)| *c == ch)
-                    .map(|&(_, n)| n);
-                let Some(next) = next else { break };
-                node = next;
-                for &name_idx in &self.nodes[node].terminals {
+        let mut state = 0usize;
+        for (idx, ch) in line.char_indices() {
+            while state != 0 && !self.nodes[state].children.contains_key(&ch) {
+                state = self.nodes[state].fail;
+            }
+            state = self.nodes[state].children.get(&ch).copied().unwrap_or(0);
+            let end = idx + ch.len_utf8();
+            let mut matched = if self.nodes[state].terminals.is_empty() {
+                self.nodes[state].out_link
+            } else {
+                state
+            };
+            while matched != 0 {
+                for &name_idx in &self.nodes[matched].terminals {
                     let (needle, note) = &self.names[name_idx];
-                    let end = start + offset + ch.len_utf8();
+                    let start = end - needle.len();
                     if !boundary_ok(line, start, end, needle) {
                         continue;
                     }
@@ -1030,6 +1160,7 @@ impl NameTrie {
                         *entry = (start, len, name_idx);
                     }
                 }
+                matched = self.nodes[matched].out_link;
             }
         }
     }
