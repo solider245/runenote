@@ -35,3 +35,10 @@
 - L1 sync symlink：外部/坏链接跳过、内部链接单次/防环，9 新测试全过，docs/SYNC-DEPLOY §7.1。
 - L2 real bench：`~/AlmaProjects/runenote-bench/{vault,app,README.md}` 保留；报告 `docs/BENCH-real-vault-2026-12-20.md`；源 `~/notes` 0 变化；本地临时 Hub/hub-tmp 已清；免费模型 AI 200 9.57s。
 - L3 paste feedback：toast + 三处同步 + 焦点/光标；预览模式不切编辑；paste 相关测试全过。
+
+
+## 发布结果
+
+- v0.3.7 tag `5c1e86e`；Release run `50588943489` success；R2 latest sha `f492aeb9…`；assets Linux `2388919d…` / mac `f66924bf…` / Windows `2b4f2c9c…`。
+- Hub + omarchy/mac/P16 全部 0.3.7（omarchy/mac previous=0.3.5、P16 previous=0.3.6）；mac/P16 sync seq28 skipped17，omarchy seq28 skipped15；新备份 `140922` 上传 R2 sha `3a0d3140…` 一致。
+- 遗留：omarchy 本地缺 `templates/daily.md`、`空.md`（Hub 有、manifest 记录 17）；本批未重跑更新点击 E2E（直接换二进制 + 指针 + sync 验证）。

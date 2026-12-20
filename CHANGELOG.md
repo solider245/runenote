@@ -8,7 +8,7 @@
 - **sync 软链接安全**：`sync::walk_syncable` 对齐 vault 扫描 #85：根 canonical、外部/坏软链接跳过不读、内部软链接跟随且 canonical visited 去重防环、路径按链接路径应用 `sync.ignore`；新增 9 个 symlink 测试（外部目录/文件、坏链、内部去重、循环等）；`docs/SYNC-DEPLOY.md §7.1`。
 - **粘贴反馈**：`paste_image_bytes` 成功 toast 明确带 `assets/pasted-…` + 「切换预览 ⌘E 可看图」；编辑模式/未聚焦/预览模式均保证 editor.text、tab.draft、磁盘三处一致；编辑模式焦点回编辑器、光标在链接后；6 秒同图去重不变；新增预览模式粘贴测试等。
 - 测试：**682 passed / 4 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（235 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
-- 部署：待三端+Hub 统一 0.3.7（P16 从 0.3.6、其他从 0.3.5）。
+- 发布与落机：tag `v0.3.7`（`5c1e86e`）；Release run `50588943489` success；assets sha Linux `2388919d…` / mac `f66924bf…` / Windows `2b4f2c9c…`；R2 latest.json sha `f492aeb9…`。Hub 升至 0.3.7（旧二进制 `bin/runenote.bak-20261220-140748`）→ `/health` notes17/seq28/version0.3.7；omarchy/mac/P16 均 0.3.7（omarchy/mac previous=0.3.5，P16 previous=0.3.6）；mac/P16 sync seq28 skipped17 0 conflicts，omarchy seq28 skipped15（本地缺 `templates/daily.md`、`空.md`，见遗留）。新备份 `runenote-hub-20261220-140922.tar.gz` 经 hub-offsite.sh 上传 R2 回读 sha `3a0d3140…` 一致。
 
 ## v0.3.6 — 2026-12-20
 

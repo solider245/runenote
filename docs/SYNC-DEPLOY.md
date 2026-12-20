@@ -413,3 +413,12 @@ hub-restore-drill.sh [--host HOST|--local] [--archive PATH] [--backup-dir DIR]
 - 最新备份 `runenote-hub-20261220-115756.tar.gz` 经 `hub-offsite.sh --apply` 上传 `notes-backup/runenote-hub/`，回读 sha `b935e924a854b52abc4bb686bd8d6fdf2b3128cd3de8a663b74544096c5039c9` 一致；`runenote-hub-offsite.timer` 每日 03:40 保持 enabled。
 - 恢复演练：`hub-restore-drill.sh --host fnos-02 --apply` 恢复该备份，**66 个文件** sha256 与线上逐一一致；临时端口 18787 `/health` = notes15 / seq24 / version0.3.5 与线上一致；临时目录/进程已清。
 - 遗留：Linux GUI 点击更新 E2E 仍未重跑（手工 current + 动态 launcher 验证）；P16 真实剪贴板自动注入仍 blocked（§GUI-TESTING 3.7），建议人工按 Ctrl+V 确认；P16 4 个历史 `.conflict-*` 未删（新增 `runenote conflicts` 只读查看）。
+
+
+### 8.8 2026-12-20 14:1x 最终状态（v0.3.7 收口）
+
+- 生产 Hub 运行官方 **v0.3.7**（`/health` → `{"notes":17,"ok":true,"seq":28,"service":"runenote-hub","version":"0.3.7"}`），上一版备份 `bin/runenote.bak-20261220-140748`（0.3.4）。
+- 三端均 **0.3.7**：omarchy current=0.3.7 / previous=0.3.5（sync service success）；mac current=0.3.7 / previous=0.3.5（sync ↑0 ↓0 ~17 seq28）；P16 current=0.3.7 / previous=0.3.6（sync 0/0/17 seq28 0 conflicts；官方 sha `2b4f2c9c…`）。
+- 遗留：omarchy 本地缺 `templates/daily.md` 和 `空.md`（Hub 远端存在且 manifest files=17 记录过；sync 报 skipped15，未自动补回，待查/确认是否曾本地删除）；本次未擅自修改。
+- 新备份 `runenote-hub-20261220-140922.tar.gz` 经 `hub-offsite.sh --apply` 上传 R2 回读 sha `3a0d31400af28a6ce47222633a2d6aff4021bb2fbb65210b37cde320fe4501c4` 一致；`runenote-hub-offsite.timer` 每日 03:40 保持。
+- 本批未重跑更新点击 E2E；三端为直接换官方二进制 + 指 current/previous + sync/`--version` 验证（按用户「不想投太多精力」要求）。
