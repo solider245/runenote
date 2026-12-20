@@ -9,6 +9,8 @@
 - **测试**：新增 `winproc::tests::hide_console_accepts_a_command_on_every_platform` 与 `view::tests::pasting_an_image_with_unfocused_open_editor_still_saves_asset`；`cargo test` **672 passed / 4 ignored**；`cargo check` 0 warnings；acceptance 全绿（394 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
 - **P16 快捷方式**：开始菜单 `RuneNote.lnk` 从旧 `RuneNote\launch-hidden.vbs` 指向 `RuneNote\bin\runenote-launcher.vbs`（与桌面/自启统一）。
 
+- 发布与落机：tag `v0.3.6`（`b4459d6`）；Release run `50580199516` success；assets sha Linux `ccf2f2da…` / mac `6ce95e23…` / Windows `f3755f91…`；P16 已换装官方 0.3.6（bin sha `f3755f91…`，current=0.3.6 previous=0.3.5），开始菜单/桌面快捷方式均指向 `bin\runenote-launcher.vbs`；P16 实机隔离验证 0.3.6：编辑器未聚焦（启动自动打开笔记、无点击）时真实注册 PNG 剪贴板 + SendKeys Ctrl+V 成功生成 `assets/pasted-20261220-124132.png` 并写入 Markdown；0.3.6 仅先落 P16，omarchy/mac/Hub 仍 0.3.5，待用户确认后同步。
+
 ## v0.3.5 — 2026-12-20
 
 基线：`cargo test` **670 passed / 4 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（228 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。

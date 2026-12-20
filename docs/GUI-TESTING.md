@@ -269,3 +269,11 @@ scripts/gui-smoke/macos-update-e2e.sh --old-version 0.3.0 --new-version 0.3.1 --
 - mac `0.3.4 → 0.3.5`：`macos-update-e2e.sh` **PASS**（current=0.3.5, previous=0.3.4, pid 40667；证据 `out/gui/v0.3.5-update-mac/`）。
 - P16 `0.3.4 → 0.3.5`：隔离 `p16-update-e2e.ps1` **PASS**（old-pid 31408 → new-pid 34236；证据 `out/gui/v0.3.5-update-p16/`）；正式 bin 换装官方 0.3.5（sha `9c377b11…`，current=0.3.5 previous=0.3.4）。
 - `runenote conflicts` 只读冲突清单已上线（P16 现有 4 个历史副本仍保留未删）。
+
+
+### 3.10 v0.3.6 热修复验证（2026-12-20 12:4x）
+
+- **启动无黑窗**：`src/winproc.rs::hide_console` 对 Windows `git`/`tasklist`/插件/MCP/剪贴板子进程统一 `CREATE_NO_WINDOW`；修复启动扫描 `git rev-parse` 与 stale lock `tasklist` 的 cmd 闪窗；新增 `hide_console_accepts_a_command_on_every_platform` 单测。
+- **图片粘贴根兜底**：移除 `editor_owns_paste` 跳过；`view::tests::pasting_an_image_with_unfocused_open_editor_still_saves_asset` 覆盖「Edit 标签开着但编辑器未聚焦」；现有聚焦粘贴/文本粘贴测试保持通过。
+- **P16 实机 0.3.6**：隔离 app/vault（自动打开 `test.md`、不点击编辑器）→ 写入标准 `PNG` 剪贴板格式 → `SendKeys ^v`：PASS，生成 `assets/pasted-20261220-124132.png` 并保存 `![pasted image](assets/pasted-...)` 到 `test.md`（`attempt1(root) fg=True count=1`）。
+- **限制**：若剪贴板只有 `FileGroupDescriptorW`/`FileContents` 虚拟文件（例如某些远程桌面/文件复制，无 PNG/CF_DIB），Rune 的 `ClipboardContent.image()` 不会提供图片；本批未实现虚拟文件解码（需另做 Windows IDataObject stream 读取）。P16 实机测试后已清临时目录；剪贴板被测试图片覆盖（非用户原剪贴板）。
