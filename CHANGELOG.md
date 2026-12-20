@@ -35,6 +35,7 @@
 - **虚拟视图 v1**：`vault/.runenote/views.json` 保存关键词/标题/文件夹/tags 查询；侧栏列出 saved views 并过滤结果（只读、不移动/建档）；设置页可打开/删除并显示路径；不生成软链接。
 - 附带：`docs/layouts/` 三套 Elyx 静态稿；`docs/AI-ROLES-MODELS-2026-12-20.md`；`docs/EVAL-v0.4.0-2026-12-20.md`；`docs/QA-REAL-v0.4.0-2026-12-20.md`（真实 8126 篇库只读前后指纹一致、check-note 2.13s/1.06s）。
 - 测试：**927 passed / 4 ignored**；check 0 warnings；`scripts/run-acceptance.sh` 全绿（297 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
+- 发布与落机：tag `v0.4.0`（`33753e1`）；Release run `50641576184` success；assets sha Linux `e0941948…` / mac `c29b69ba…` / Windows `3f4a5d90…`；R2 latest.json sha `cb85f474…`。Hub 升至 0.4.0（旧二进制 `bin/runenote.bak-20261220-232946`）→ `/health` notes8033/seq8044/version0.4.0（数据未动）；omarchy/mac/P16 均 0.4.0（previous 0.3.10），config 备份 `config.json.bak-20261220-v040-ai-roles`；三端 AI 加 embedding `gemini-embedding-2` + vision `gemini-2.5-flash-lite`（地址/key 继承顶层 chat；`ai-config --check` 三端 exit 0，key 仅显示已配置长度）；P16 重启 0.4.0 pid 32660，扫描 8127 篇 649ms。
 
 ## Unreleased
 

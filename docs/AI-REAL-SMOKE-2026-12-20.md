@@ -34,3 +34,10 @@
 - 三端升级 v0.3.10 后配置保留：omarchy/mac/P16 的 vault=`notes/Obsidian`、sync 停写/hub 空、AI `gemini-2.5-flash-lite`。
 - P16 重启 v0.3.10 pid 10516 → `scan 8126 notes in 655 ms`。
 - Hub 升级 0.3.10 但数据未动：`notes=8033 / seq=8044`；旧二进制备份 `bin/runenote.bak-20261220-182955`。
+
+
+## v0.4.0 三槽位落机（2026-12-20 深夜）
+
+- 三端 config 均新增 `ai.embedding.model=bj-magpie/usa-magpie/generativelanguage-googleapis/gemini-embedding-2`、`ai.vision.model=.../gemini-2.5-flash-lite`，`base_url/api_key` 留空继承顶层 chat（omarchy/mac 走 127.0.0.1:3435，P16 走 192.168.1.214:3435 + LAN caller key）。`confirm_before_send=true`。
+- `runenote 0.4.0 ai-config --check`：三端 exit 0；redacted 输出三角色均启用、key 仅“已配置（N 字符）”；备份 `config.json.bak-20261220-v040-ai-roles`。
+- 说明：`gemini-embedding-2` 不在网关 `/v1/models` 清单中，设置界面下拉看不到，需手填完整 id；`qwen3-embedding-8b` 404 不可用（见 `docs/AI-ROLES-MODELS-2026-12-20.md`）。

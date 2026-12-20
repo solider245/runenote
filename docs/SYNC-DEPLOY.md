@@ -456,3 +456,11 @@ hub-restore-drill.sh [--host HOST|--local] [--archive PATH] [--backup-dir DIR]
 - 三端均 **0.3.10**（current 0.3.10 / previous 0.3.9）：vault 均为各自 `notes/Obsidian` 镜像；RuneNote Hub 自动同步停写（sync.enabled=false、hub 字段空）；AI 统一本地网关免费 `gemini-2.5-flash-lite`（P16 局域网 base 192.168.1.214:3435 + 局部 caller key；三端真实库冒烟 1.1–2.6s 非空，见 `docs/AI-REAL-SMOKE-2026-12-20.md`）。
 - P16 v0.3.10 重启 pid 10516，扫描 8126 篇 655ms；正式 app 保持打开。
 - 本批代码：AI 对话 vault 级 `.runenote/ai-chats.json`（跨端同步，旧 app_dir 启动迁移）；AI「查笔记」P0 只读检索（top-k 6/600 字/4000 预算、引用可点、来源列表、命中0不调AI、只读不写笔记）。
+
+
+### 8.13 2026-12-20 23:3x 状态（v0.4.0 AI 三槽位 + 布局）
+
+- Hub **0.4.0**（`/health` notes8033 seq8044 version0.4.0；数据未动，上一版二进制 `bin/runenote.bak-20261220-232946`）。
+- 三端 **0.4.0**（current 0.4.0 / previous 0.3.10）：vault 仍各自 `notes/Obsidian`；Hub 自动同步停写；AI 配置新增 embedding `gemini-embedding-2` + vision `gemini-2.5-flash-lite`（base_url/key 继承顶层 chat；P16 用 LAN caller key），备份 `config.json.bak-20261220-v040-ai-roles`；三端 `ai-config --check` exit 0。
+- 新功能：AI 三槽位（1 地址或 3 地址/key）、双确认（发送前卡 + 应用前 diff）、自动链接（出链/反链/未提及/相关）、embedding 本地派生索引、vision 显式看图、三套布局（workbench/reading/studio + layouts.json 自定义）、默认预览、虚拟视图 v1（`.runenote/views.json`）。
+- P16 重启 0.4.0 pid 32660，扫描 8127 篇 649ms（P16 侧有 2 个今日新笔记，omarchy/mac 尚 8126，Syncthing 待同步；非本版写入）。

@@ -1,0 +1,3 @@
+e0941948cf4896696d276eff0697de9996c5d80b32f61a5fff40f2e678540255  runenote-0.4.0-linux-x64
+c29b69bafa816944ff2e697f75ece48503d4d8358e94352e6d1aa7cf5b3ba48a  runenote-0.4.0-macos-arm64
+3f4a5d90baf5fa97bddfeffa4f67a8b09d01173c94ac2ec36c19cbedf49437d0  runenote-0.4.0-windows-x64.exe

@@ -194,3 +194,6 @@
 - 三套布局实际截图 `out/gui/v0.4.0-layouts/{workbench,reading,studio}.png`；静态设计稿 `docs/layouts/*.png`。
 - 已知遗留（不阻塞）：虚拟视图新建/编辑 UI 暂缺（v1 支持 `.runenote/views.json` 手改 + 设置/侧栏列出、打开、删除）；自定义布局命名新建仅 JSON；reading 下左右栏无独立临时呼出快捷键（用命令面板/退出沉浸）；splitRatio 无拖拽（用设置±/JSON）；settings 切分区 debug unkeyed sibling 警告（低）；真实库未跑整库 embedding（8126 次请求，仅 2 条文本 smoke）。
 - 发布：见 CHANGELOG v0.4.0。
+
+- 发布落机：v0.4.0 tag `33753e1`；Release run `50641576184` success；assets Linux `e0941948…` / mac `c29b69ba…` / Windows `3f4a5d90…`；R2 latest sha `cb85f474…`；Hub 0.4.0（旧二进制 `runenote.bak-20261220-232946`，数据 notes8033/seq8044 未动）；三端 0.4.0（previous 0.3.10），config 写入 embedding `gemini-embedding-2` + vision `gemini-2.5-flash-lite`（继承 chat 地址/key），CLI `ai-config --check` 三端 exit 0；P16 pid 32660 扫描 8127 篇 649ms。
+- 已知：P16 出现 2 个今日新笔记（`01-AI/00.tmux说明.md`、`daily/2026-12-20.md`），当时 omarchy/mac 仍 8126 篇（Syncthing 待同步；非本版写入）。
