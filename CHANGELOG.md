@@ -5,6 +5,7 @@
 - **多 Vault 切换（Obsidian 式列表）**：Config 新增 `recent_vaults`（最多 12 个，去重、最新在前、旧 config 兼容）；侧栏顶部 `文件 · <vault>` 改为可点击按钮、设置→通用加「切换 Vault…」、命令面板 `switch-vault`、快捷键 `⌘⇧O`；弹窗列出最近 Vault（当前标记 + 名字/完整路径）+「打开其他 Vault…」走系统文件夹选择器；`switch_vault` 先校验路径，保存当前 dirty tabs/flush，清旧 tabs/预览/正文/搜索/AI 会话关联后打开新 Vault 欢迎/首篇；失败（如路径不存在）保留旧 vault/tabs/配置/磁盘不变；空列表也可加。新增 15 个测试。
 - **启动子进程收敛**：`git::is_git_repo` 在 `root/.git` 不存在时直接返回 false，不再每轮启动 spawn `git.exe`（含 Git for Windows wrapper 的隐藏/闪烁风险）；P16 启动监视不再出现 `git.exe`/新可见 console（`tasklist` 仅 stale lock 时隐藏调用）。
 - 测试：**696 passed / 4 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（264 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
+- 发布与落机：tag `v0.3.8`（`6088ee6`）；Release run `50594562636`（mac job 首次因 GitHub runner DNS 失败，rerun 后 success）；assets sha Linux `cedf3441…` / mac `450fbc5b…` / Windows `874808da…`；R2 latest.json sha `bbac673f…`。Hub 升至 0.3.8（旧二进制 `bin/runenote.bak-20261220-151438`）→ `/health` notes17/seq28/version0.3.8；omarchy/mac/P16 均 0.3.8（omarchy/mac previous=0.3.7，P16 previous=0.3.7），三端 sync seq28 skipped17 0 conflicts；P16 启动监视确认 0.3.8 只拉起 `wscript`+`runenote-0.3.8.exe`，不再出现 `git.exe`/`tasklist.exe`/新可见 console。
 
 ## Unreleased
 

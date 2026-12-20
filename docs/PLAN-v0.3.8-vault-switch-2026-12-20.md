@@ -20,3 +20,9 @@
 
 - L1 多 Vault 切换完成（state/app/sidebar/palette/settings，新增 15 测试）：最近列表持久化/去重/上限 12；侧栏标题、设置按钮、命令面板、⌘⇧O 四个入口；弹窗 + 系统文件夹选择器；切换失败保留旧状态。
 - 主线：`git::is_git_repo` 无 `.git` 早退不 spawn git；全量测试 **696 passed / 4 ignored**，check 0 warnings；acceptance 全绿（264 秒）。
+
+
+## 发布结果
+
+- v0.3.8 tag `6088ee6`；Release run `50594562636`（mac 首次 DNS 失败 rerun success）；R2 latest sha `bbac673f…`；assets Linux `cedf3441…` / mac `450fbc5b…` / Windows `874808da…`。
+- Hub + omarchy/mac/P16 全部 0.3.8；三端 sync seq28 skipped17；P16 启动监视只出现 `wscript` + `runenote-0.3.8.exe`（无 git/tasklist 新进程）。

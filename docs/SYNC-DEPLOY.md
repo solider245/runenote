@@ -431,3 +431,12 @@ hub-restore-drill.sh [--host HOST|--local] [--archive PATH] [--backup-dir DIR]
 - **bench 配置 schema 修复**：`scripts/bench-real-vault.py` 旧 bench app config 缺 top-level 字段导致 RuneNote 反序列化失败回退默认（AI 显示 gpt-4o-mini/未配置 Key）；已改成完整 Config schema 并更新 omarchy/P16 的 bench app config（AI 指向本地网关免费模型）。
 - **P16 实际数据只读测试（0.3.7 官方 exe）**：独立 bench app `C:\Users\xiebing\runenote-bench\app` 指向真实 `C:\Users\xiebing\notes`（8,315 md / quiet.md 库；未修改该目录、不动正式配置）。`check-note --all --json` 11.0s exit 0 ok=true；GUI 窗口 527ms 出现，等待后截图显示侧栏「扫描 8314 条 · 445ms」并列出真实目录（EdgeEver / Obsidian / Clippings 等），已关闭；证据 `out/gui/v0.3.7-real-p16/01-real-notes.png`。
 - **说明**：P16 日常笔记在 `C:\Users\xiebing\notes`（quiet.md/Syncthing），RuneNote 默认 vault 是 `C:\Users\xiebing\Documents\RuneVault`（18 篇 + 冲突副本）；两者独立，没有搬移/覆盖用户笔记。
+
+
+### 8.10 2026-12-20 15:1x 最终状态（v0.3.8 收口）
+
+- 生产 Hub 运行 **v0.3.8**（`/health` → `{"notes":17,"ok":true,"seq":28,"service":"runenote-hub","version":"0.3.8"}`），上一版备份 `bin/runenote.bak-20261220-151438`（0.3.7）。
+- 三端均 **0.3.8**：omarchy current=0.3.8 / previous=0.3.7（sync service success seq28 skipped17）；mac current=0.3.8 / previous=0.3.7（↑0 ↓0 ~17）；P16 current=0.3.8 / previous=0.3.7（官方 sha `874808da…`，sync 0/0/17 seq28）。
+- P16 启动实测：launcher VBS → `runenote-0.3.8.exe`，无 `git.exe` / `tasklist.exe` spawn（非 git vault 早退；stale lock 清理后无 tasklist）；无新可见 console 窗口。
+- v0.3.8 新功能：多 Vault 切换（`recent_vaults` 列表、侧栏标题/设置按钮/命令面板/⌘⇧O、系统文件夹选择器、弹窗切 Vault，失败保留旧状态）。
+- 遗留：v0.3.7 更新点击 E2E 仍按「直接换官方二进制 + 指针 + sync/--version 验证」处理，未跑点击 E2E；P16 bench 配置保留 `C:\Users\xiebing\runenote-bench\app` 指向真实 `notes`。
