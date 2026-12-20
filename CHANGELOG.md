@@ -42,6 +42,7 @@
 - 补齐 setup/UI 入口：设置→AI→Embedding 区新增 **建立/重建相关笔记索引** 按钮（启用角色才显示；构建中显示 `processed/total` 进度与取消；空闲且已有索引时显示重置；禁用时显示提示）；`docs/PLAN` 中「按需重建 embedding 索引」现在用户可点。批量请求/免费额度/隐私/向量仅本机提示。
 - 补齐虚拟视图 v1 新增表单：设置→虚拟视图区新增名称/关键词/文件夹/tags 输入 + **添加视图**（`.runenote/views.json` 持久化，成功后清空表单，错误 toast）；列表打开/删除保持；编辑已有视图暂仍手改 JSON。
 - 验证：**929 passed / 4 ignored**；check 0 warnings；`scripts/run-acceptance.sh` 全绿（320 秒）。
+- 发布与落机：tag `v0.4.1`（`2b485e7`）；Release run `50646737968` success；assets sha Linux `d9b213fd…` / mac `fb44bbd1…` / Windows `97fdf946…`；R2 latest sha `a450399b…`。Hub 升至 0.4.1（旧二进制 `bin/runenote.bak-20261221-001203`）→ `/health` notes8033/seq8044/version0.4.1（数据未动）；omarchy/mac/P16 均 0.4.1（previous 0.3.10），配置保留（chat/embedding/vision 三槽位、vault/sync 不变）；P16 重启 pid 15908，扫描 8127 篇 1044ms。
 
 ## Unreleased
 

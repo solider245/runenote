@@ -464,3 +464,10 @@ hub-restore-drill.sh [--host HOST|--local] [--archive PATH] [--backup-dir DIR]
 - 三端 **0.4.0**（current 0.4.0 / previous 0.3.10）：vault 仍各自 `notes/Obsidian`；Hub 自动同步停写；AI 配置新增 embedding `gemini-embedding-2` + vision `gemini-2.5-flash-lite`（base_url/key 继承顶层 chat；P16 用 LAN caller key），备份 `config.json.bak-20261220-v040-ai-roles`；三端 `ai-config --check` exit 0。
 - 新功能：AI 三槽位（1 地址或 3 地址/key）、双确认（发送前卡 + 应用前 diff）、自动链接（出链/反链/未提及/相关）、embedding 本地派生索引、vision 显式看图、三套布局（workbench/reading/studio + layouts.json 自定义）、默认预览、虚拟视图 v1（`.runenote/views.json`）。
 - P16 重启 0.4.0 pid 32660，扫描 8127 篇 649ms（P16 侧有 2 个今日新笔记，omarchy/mac 尚 8126，Syncthing 待同步；非本版写入）。
+
+
+### 8.14 2026-12-21 00:1x 状态（v0.4.1 补丁）
+
+- Hub **0.4.1**（旧二进制 `bin/runenote.bak-20261221-001203`；health notes8033 seq8044 version0.4.1；数据未动）。
+- 三端 **0.4.1**（previous 0.3.10）：新增设置页「建立/重建相关笔记索引」入口与虚拟视图新增表单；配置仍为 v0.4.0 落好的三槽位（chat/embedding/vision，base/key 继承；备份 `.bak-20261220-v040-ai-roles`）；三端 `ai-config --check` exit 0。
+- P16 0.4.1 pid 15908，扫描 8127 篇 1044ms；omarchy/mac 仍 8126 篇（P16 有 2 个今日新笔记，Syncthing 待同步）。

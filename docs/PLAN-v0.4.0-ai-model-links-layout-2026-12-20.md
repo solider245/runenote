@@ -199,3 +199,5 @@
 - 已知：P16 出现 2 个今日新笔记（`01-AI/00.tmux说明.md`、`daily/2026-12-20.md`），当时 omarchy/mac 仍 8126 篇（Syncthing 待同步；非本版写入）。
 
 - 补丁 v0.4.1：设置页补 embedding 索引构建/取消/重置入口 + 虚拟视图新增表单（929 passed / 4 ignored）；仍留「编辑已有视图/布局命名新建」为 JSON 手改。
+
+- v0.4.1 发布落机：tag `2b485e7`，Release `50646737968` success；assets sha Linux `d9b213fd…` / mac `fb44bbd1…` / Windows `97fdf946…`；R2 latest `a450399b…`；Hub 0.4.1（旧二进制 `runenote.bak-20261221-001203`，health 8033/8044/0.4.1）；三端 0.4.1（previous 0.3.10，配置保留）P16 pid 15908 扫描 8127 篇 1044ms。
