@@ -996,7 +996,7 @@ fn scan_local_file(root: &Path, rel: &str) -> ScannedFile {
 /// allows it. This is the only local scanner, shared by the S3 and Hub engines.
 fn scan_local_files(root: &Path, ignore: &[String]) -> Vec<ScannedFile> {
     let mut rels = Vec::new();
-    walk_syncable(root, root, ignore, &mut rels);
+    walk_syncable(root, ignore, &mut rels);
     rels.sort();
     rels.dedup();
     rels.iter().map(|rel| scan_local_file(root, rel)).collect()
@@ -1018,7 +1018,29 @@ pub fn local_files_with(root: &Path, ignore: &[String]) -> Vec<(NoteMeta, String
 
 /// Collect local syncable paths: `.md` notes anywhere (case-insensitive suffix, so `笔记.MD`
 /// syncs too) plus whitelisted images under `assets/**` no larger than [`MAX_ASSET_BYTES`].
-fn walk_syncable(root: &Path, dir: &Path, ignore: &[String], out: &mut Vec<String>) {
+///
+/// Symlinks follow the same rules as the vault scan (#85): only links resolving inside the
+/// canonical root are followed, broken links and links escaping the root are skipped, and
+/// canonical directories are visited once so cycles or a second link to a walked directory
+/// never duplicate or loop. Files keep their link-relative path (`alias.md`, `alias/a.md`),
+/// so `sync.ignore` keeps matching on the path sync would actually upload.
+fn walk_syncable(root: &Path, ignore: &[String], out: &mut Vec<String>) {
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut visited = BTreeSet::new();
+    visited.insert(root_canon.clone());
+    walk_syncable_dir(root, &root_canon, root, ignore, &mut visited, out);
+}
+
+/// One directory level of [`walk_syncable`]. `dir` is the path as reached (possibly through
+/// an internal symlink), `visited` holds canonical directories already entered.
+fn walk_syncable_dir(
+    root: &Path,
+    root_canon: &Path,
+    dir: &Path,
+    ignore: &[String],
+    visited: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<String>,
+) {
     let Ok(read) = fs::read_dir(dir) else { return };
     for entry in read.flatten() {
         let path = entry.path();
@@ -1026,23 +1048,52 @@ fn walk_syncable(root: &Path, dir: &Path, ignore: &[String], out: &mut Vec<Strin
         if vault::is_ignored_component(name) {
             continue;
         }
-        if path.is_dir() {
-            walk_syncable(root, &path, ignore, out);
-            continue;
-        }
-        let Ok(rel) = path.strip_prefix(root) else { continue };
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        if !syncable_rel_with(&rel, ignore) {
-            continue;
-        }
-        if is_asset_rel(&rel) {
-            let size = path.metadata().map(|m| m.len()).unwrap_or(0);
-            if size > MAX_ASSET_BYTES {
+        // `symlink_metadata` never follows the link, so a link to a directory is handled
+        // here instead of silently being recursed into by the read_dir branch.
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() {
+            // Broken links (`canonicalize` fails) and links escaping the vault are skipped
+            // without reading their target.
+            let Ok(canon) = fs::canonicalize(&path) else { continue };
+            if !canon.starts_with(root_canon) {
                 continue;
             }
+            let Ok(target) = fs::metadata(&path) else { continue };
+            if target.is_dir() {
+                if !visited.insert(canon) {
+                    continue;
+                }
+                walk_syncable_dir(root, root_canon, &path, ignore, visited, out);
+            } else if target.is_file() {
+                push_syncable_file(root, &path, ignore, out);
+            }
+        } else if meta.is_dir() {
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !visited.insert(canon) {
+                continue;
+            }
+            walk_syncable_dir(root, root_canon, &path, ignore, visited, out);
+        } else if meta.is_file() {
+            push_syncable_file(root, &path, ignore, out);
         }
-        out.push(rel);
     }
+}
+
+/// Apply the existing `.md`/`assets` whitelist, size cap and `sync.ignore` to one file path
+/// (regular file or followed symlink), keyed by its path relative to the vault root.
+fn push_syncable_file(root: &Path, path: &Path, ignore: &[String], out: &mut Vec<String>) {
+    let Ok(rel) = path.strip_prefix(root) else { return };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    if !syncable_rel_with(&rel, ignore) {
+        return;
+    }
+    if is_asset_rel(&rel) {
+        let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if size > MAX_ASSET_BYTES {
+            return;
+        }
+    }
+    out.push(rel);
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2754,6 +2805,173 @@ mod tests {
         assert_eq!(page.objects.len(), 1, "ignored objects never reach the remote map");
         assert_eq!(page.objects[0].rel, "keep.md");
         assert_eq!(parse_list_xml(xml, "runenote/").unwrap().objects.len(), 3, "empty ignore keeps all");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- symlink containment, dedupe and cycle safety (same rules as vault.rs #85) ----
+
+    fn local_rels(root: &Path, ignore: &[String]) -> Vec<String> {
+        local_files_with(root, ignore).into_iter().map(|(n, _, _)| n.rel).collect()
+    }
+
+    #[cfg(unix)]
+    fn symlink_tmp(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let base =
+            std::env::temp_dir().join(format!("runenote-sync-symlink-{name}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        let outside = base.join("outside");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        (base, vault, outside)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dir_outside_the_vault_is_not_scanned() {
+        use std::os::unix::fs::symlink;
+        let (base, vault, outside) = symlink_tmp("outside-dir");
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::create_dir_all(outside.join("assets")).unwrap();
+        fs::write(outside.join("secret.md"), "secret").unwrap();
+        fs::write(outside.join("sub/deep.md"), "deep").unwrap();
+        fs::write(outside.join("assets/pic.png"), tiny_png()).unwrap();
+        fs::write(vault.join("inside.md"), "inside").unwrap();
+        symlink(&outside, vault.join("外目录")).unwrap();
+
+        let rels = local_rels(&vault, &[]);
+        assert_eq!(rels, vec!["inside.md".to_string()], "outside symlink must not leak files: {rels:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_files_outside_or_broken_are_skipped() {
+        use std::os::unix::fs::symlink;
+        let (base, vault, outside) = symlink_tmp("outside-file");
+        fs::create_dir_all(outside.join("assets")).unwrap();
+        fs::write(outside.join("secret.md"), "secret").unwrap();
+        fs::write(outside.join("pic.png"), tiny_png()).unwrap();
+        fs::write(outside.join("assets/pic.png"), tiny_png()).unwrap();
+        fs::write(vault.join("keep.md"), "keep").unwrap();
+        symlink(outside.join("secret.md"), vault.join("外链.md")).unwrap();
+        symlink(outside.join("pic.png"), vault.join("asset.png")).unwrap();
+        symlink(outside.join("assets"), vault.join("assets")).unwrap();
+        symlink(vault.join("missing.md"), vault.join("坏链.md")).unwrap();
+        symlink(vault.join("missing-dir"), vault.join("坏目录")).unwrap();
+
+        let rels = local_rels(&vault, &[]);
+        assert_eq!(rels, vec!["keep.md".to_string()], "outside/broken links never sync: {rels:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dir_inside_the_vault_is_followed_once() {
+        use std::os::unix::fs::symlink;
+        let (base, vault, _outside) = symlink_tmp("inside-dir");
+        fs::create_dir_all(vault.join("real/sub")).unwrap();
+        fs::write(vault.join("real/a.md"), "a").unwrap();
+        fs::write(vault.join("real/sub/b.md"), "b").unwrap();
+        symlink(vault.join("real"), vault.join("alias")).unwrap();
+
+        let rels = local_rels(&vault, &[]);
+        assert_eq!(rels.len(), 2, "a symlinked dir must not duplicate files: {rels:?}");
+        for name in ["a.md", "b.md"] {
+            assert_eq!(rels.iter().filter(|r| r.ends_with(name)).count(), 1, "{rels:?}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_cycles_inside_the_vault_terminate() {
+        use std::os::unix::fs::symlink;
+        let (base, vault, _outside) = symlink_tmp("cycle");
+        fs::create_dir_all(vault.join("a/b")).unwrap();
+        fs::write(vault.join("a/b/note.md"), "n").unwrap();
+        symlink(vault.join("a"), vault.join("a/b/loop")).unwrap();
+        symlink(&vault, vault.join("a/root-loop")).unwrap();
+        symlink(vault.join("a"), vault.join("a/self")).unwrap();
+
+        let rels = local_rels(&vault, &[]);
+        assert_eq!(rels, vec!["a/b/note.md".to_string()], "cycles must not recurse forever: {rels:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_md_file_inside_the_vault_syncs_under_its_link_path() {
+        use std::os::unix::fs::symlink;
+        let (base, vault, _outside) = symlink_tmp("inside-file");
+        fs::create_dir_all(vault.join("real")).unwrap();
+        fs::write(vault.join("real/note.md"), "note").unwrap();
+        symlink(vault.join("real/note.md"), vault.join("alias.md")).unwrap();
+        symlink(vault.join("real/note.md"), vault.join("alias.txt")).unwrap();
+
+        assert_eq!(
+            local_rels(&vault, &[]),
+            vec!["alias.md".to_string(), "real/note.md".to_string()],
+            "only the .md link name syncs, content is read through the link"
+        );
+        let files = local_files_with(&vault, &[]);
+        let alias = files.iter().find(|(n, _, _)| n.rel == "alias.md").unwrap();
+        assert_eq!(alias.1, sha256_hex(b"note"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_ignore_still_matches_symlink_paths() {
+        use std::os::unix::fs::symlink;
+        let (base, vault, _outside) = symlink_tmp("ignore");
+        fs::create_dir_all(vault.join("real")).unwrap();
+        fs::write(vault.join("real/note.md"), "note").unwrap();
+        symlink(vault.join("real/note.md"), vault.join("alias.md")).unwrap();
+
+        let ignore = vec!["alias.md".to_string()];
+        assert_eq!(local_rels(&vault, &ignore), vec!["real/note.md".to_string()]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_md_and_assets_still_sync_next_to_symlinks() {
+        use std::os::unix::fs::symlink;
+        let (base, vault, outside) = symlink_tmp("normal");
+        fs::create_dir_all(vault.join("assets")).unwrap();
+        fs::write(vault.join("note.md"), "n").unwrap();
+        fs::write(vault.join("assets/pic.png"), tiny_png()).unwrap();
+        fs::write(outside.join("secret.md"), "s").unwrap();
+        symlink(outside.join("secret.md"), vault.join("外链.md")).unwrap();
+
+        assert_eq!(local_rels(&vault, &[]), vec!["assets/pic.png".to_string(), "note.md".to_string()]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s3_mock_does_not_upload_files_reached_through_outside_symlinks() {
+        use std::os::unix::fs::symlink;
+        let mock = MockS3::start();
+        let root = std::env::temp_dir().join(format!("runenote-s3-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let outside = root.join("outside");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(vault.join("keep.md"), "keep\n").unwrap();
+        fs::write(outside.join("secret.md"), "secret\n").unwrap();
+        symlink(&outside, vault.join("leak")).unwrap();
+
+        let client = S3Client::from_config(&s3_cfg(&mock.url()));
+        let mut manifest = SyncManifest::default();
+        let r = sync_vault(&vault, &client, &mut manifest, "20261220-120000").unwrap();
+        assert!(r.errors.is_empty(), "{r:?}");
+        assert_eq!(r.uploaded, 1, "only the real note is uploaded: {r:?}");
+        assert_eq!(mock.keys(), vec!["runenote/keep.md".to_string()]);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.3.7 — 2026-12-20
+
+真实语料 bench + sync 软链接安全 + 粘贴反馈（小批，按日常随手用尺度）。
+
+- **真实语料 bench**：新增 `scripts/bench-real-vault.py` + `docs/BENCH-real-vault-2026-12-20.md`；从 `~/notes` 只读硬链接 8,314 篇 / 88.4 MiB 到独立 `~/AlmaProjects/runenote-bench`（inode 一致 8314/8314，源 0 变化）；本地临时 Hub 首推 8,314 篇 **57.4 s**、无变更轮 **1.07 s**（serve 峰值 RSS 292MB，Hub 数据 94.7 MiB）；`check-note --all` 372.7ms/7.09s 两次；AI HTTP 冒烟用本地 magpie 免费模型 `bj-magpie/usa-magpie/openrouter/prime-intellect/intellect-4:free` HTTP 200 / 9.57 s / 正文非空；debug 0.3.6 headless home 10.0s / search 14.5s（release 0.3.5 的 headless 场景在本机超时，报告如实标注并说明仅 debug 场景数字）。
+- **sync 软链接安全**：`sync::walk_syncable` 对齐 vault 扫描 #85：根 canonical、外部/坏软链接跳过不读、内部软链接跟随且 canonical visited 去重防环、路径按链接路径应用 `sync.ignore`；新增 9 个 symlink 测试（外部目录/文件、坏链、内部去重、循环等）；`docs/SYNC-DEPLOY.md §7.1`。
+- **粘贴反馈**：`paste_image_bytes` 成功 toast 明确带 `assets/pasted-…` + 「切换预览 ⌘E 可看图」；编辑模式/未聚焦/预览模式均保证 editor.text、tab.draft、磁盘三处一致；编辑模式焦点回编辑器、光标在链接后；6 秒同图去重不变；新增预览模式粘贴测试等。
+- 测试：**682 passed / 4 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（235 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
+- 部署：待三端+Hub 统一 0.3.7（P16 从 0.3.6、其他从 0.3.5）。
+
 ## v0.3.6 — 2026-12-20
 
 窗口问题热修复：Windows 启动闪 cmd 窗 + 编辑器非焦点时图片粘贴静默无反应。

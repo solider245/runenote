@@ -3125,18 +3125,24 @@ impl AppState {
         };
         let link = assets::image_markdown(&note_rel, &asset_rel);
         let tab_id = self.tabs[idx].id;
-        if self.editor_tab == Some(tab_id) && self.tabs[idx].mode == EditorMode::Edit {
-            // Caret/selection insertion: `TextEdit::insert` replaces a selection.
+        let editing = self.editor_tab == Some(tab_id) && self.tabs[idx].mode == EditorMode::Edit;
+        if editing {
+            // 编辑模式下插入到 caret/选区处（`insert` 替换选区），草稿与编辑器缓冲区同步；
+            // 把光标落到插入的链接之后，焦点交回编辑器，粘贴后可见插入并可继续输入。
+            let at = self.editor.anchor.min(self.editor.focus);
             self.editor.insert(&link);
             self.tabs[idx].draft = self.editor.text.clone();
+            let caret = (at + link.len()).min(self.editor.text.len());
+            self.editor.set_selection(caret, caret);
+            self.editor.focused = true;
         } else {
-            {
-                let draft = &mut self.tabs[idx].draft;
-                if !draft.is_empty() && !draft.ends_with('\n') {
-                    draft.push('\n');
-                }
-                draft.push_str(&link);
+            // 非编辑模式（或编辑器未绑定当前标签）：只把资源+链接落到草稿与磁盘，
+            // 不切模式、不抢焦点；编辑器缓冲区若绑定当前标签则与草稿保持一致。
+            let draft = &mut self.tabs[idx].draft;
+            if !draft.is_empty() && !draft.ends_with('\n') {
+                draft.push('\n');
             }
+            draft.push_str(&link);
             if self.editor_tab == Some(tab_id) {
                 let draft = self.tabs[idx].draft.clone();
                 self.editor.replace_text(draft);
@@ -3145,7 +3151,7 @@ impl AppState {
         self.tabs[idx].dirty = true;
         if self.save_tab_if_dirty(idx) {
             self.last_image_paste = Some((digest, std::time::Instant::now()));
-            self.set_toast(format!("已粘贴图片 {asset_rel}"));
+            self.set_toast(format!("已粘贴图片 {asset_rel}（切换预览 ⌘E 可看图）"));
             true
         } else {
             false
@@ -7960,6 +7966,7 @@ mod image_paste_tests {
     fn paste_inserts_at_the_selection_saves_and_toasts() {
         let mut s = with_note("sub/note.md", "abc\n");
         s.editor.set_selection(1, 2); // replace "b"
+        s.editor.focused = true;
         assert!(s.paste_image_bytes(&png_bytes()));
 
         let tab = s.active_tab().unwrap();
@@ -7971,10 +7978,19 @@ mod image_paste_tests {
             tab.full_text(),
             "the saved note matches the draft"
         );
+        // editor 缓冲区与草稿/磁盘一致，光标（折叠选区）落在插入的链接之后，焦点在编辑器。
+        assert_eq!(s.editor.text, tab.draft);
+        let text = &s.editor.text;
+        let start = text.find("![pasted image]").expect("link inserted");
+        let end = start + text[start..].find(')').expect("link closed") + 1;
+        assert_eq!(s.editor.range(), (end, end), "caret right after the link: {}", text);
+        assert!(s.editor.focused, "editor regains focus after paste");
         let files: Vec<_> = fs::read_dir(root(&s).join("assets")).unwrap().flatten().collect();
         assert_eq!(files.len(), 1);
         assert!(files[0].file_name().to_string_lossy().ends_with(".png"));
-        assert!(s.toast.as_deref().unwrap().contains("已粘贴图片 assets/pasted-"));
+        let msg = s.toast.as_deref().unwrap();
+        assert!(msg.contains("已粘贴图片 assets/pasted-"), "{msg}");
+        assert!(msg.contains("切换预览 ⌘E 可看图"), "{msg}");
     }
 
     #[test]
@@ -7985,10 +8001,38 @@ mod image_paste_tests {
         assert!(s.paste_image_bytes(&png_bytes()));
         let tab = s.active_tab().unwrap();
         assert!(tab.draft.starts_with("body\n![pasted image](assets/pasted-"), "{}", tab.draft);
+        // 预览模式下不切回编辑，不抢焦点；编辑器缓冲区仍与草稿/磁盘一致。
+        assert_eq!(tab.mode, EditorMode::Preview);
+        assert_eq!(s.editor.text, tab.draft);
         assert_eq!(
             fs::read_to_string(root(&s).join("note.md")).unwrap(),
             tab.full_text()
         );
+        let msg = s.toast.as_deref().unwrap();
+        assert!(msg.contains("已粘贴图片 assets/pasted-"), "{msg}");
+        assert!(msg.contains("切换预览 ⌘E 可看图"), "{msg}");
+    }
+
+    #[test]
+    fn paste_into_unfocused_edit_tab_syncs_text_and_regains_focus() {
+        let mut s = with_note("note.md", "body\n");
+        s.editor.focused = false;
+        s.editor.set_caret(0);
+        assert!(s.paste_image_bytes(&png_bytes()));
+        let tab = s.active_tab().unwrap();
+        assert!(tab.draft.starts_with("![pasted image](assets/pasted-"), "{}", tab.draft);
+        assert_eq!(s.editor.text, tab.draft, "editor text must match the draft");
+        assert_eq!(
+            fs::read_to_string(root(&s).join("note.md")).unwrap(),
+            tab.full_text(),
+            "the saved note matches the draft"
+        );
+        assert!(s.editor.focused, "paste should give the editor focus back");
+        let caret = s.editor.range();
+        assert_eq!(caret.0, caret.1, "selection collapsed after the link: {caret:?}");
+        assert_eq!(&s.editor.text[caret.0..], "body\n", "caret right after the link");
+        let msg = s.toast.as_deref().unwrap();
+        assert!(msg.contains("已粘贴图片 assets/pasted-"), "{msg}");
     }
 
     #[test]

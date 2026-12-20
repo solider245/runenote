@@ -232,7 +232,19 @@ runenote sync --json
 - 本文不写真实 token，不声称已执行/已验证未做的步骤；
 - 仅改动 `docs/SYNC-DEPLOY.md` 与 `docs/serve-hub.md` 末尾指向本文，不 commit/push。
 
+### 7.1 软链接（symlink）扫描规则
+
+本地扫描（`src/sync.rs::walk_syncable`，S3 与 Hub 共用）与 vault 扫描（`src/vault.rs`，#85）使用同一套规则：
+
+- **根目录先 canonicalize**：所有判断都基于解析后的真实路径 `root_canon`。
+- **外部链接跳过**：软链接解析后不在 vault 根内（目录或文件）一律不跟随、不读取，避免软链接/bench 目录把 vault 外内容同步出去。
+- **坏链跳过**：`canonicalize` 失败（目标不存在、权限不足等）直接跳过。
+- **内部链接跟随**：解析后仍在根内的目录按目录递归；`.md` 文件或 `assets/**` 白名单文件按现有同步规则处理（8 MiB 上限、隐藏/构建目录忽略不变）。相对路径取**链接路径**（如 `alias.md`、`alias/a.md`），因此 `sync.ignore` 仍按将要上传的 rel path 匹配。
+- **去重防环**：已进入的 canonical 目录只扫一次（visited 集合）。同一真实目录经普通路径与内部链接各出现一次时只扫一次；指向自身、父级或成环的链接不会无限递归。
+
 ---
+
+
 
 ## 9. 自动化运维脚本（2026-12-20 新增）
 

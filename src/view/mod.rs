@@ -1128,10 +1128,55 @@ mod tests {
             "draft: {draft:?}; editor: {:?}",
             rt.state.editor.text
         );
+        // 编辑器缓冲区与草稿/磁盘一致，焦点回到编辑器，光标落在链接后，toast 带资源路径与预览提示。
+        assert!(
+            rt.state.editor.text.contains("![pasted image](assets/pasted-"),
+            "editor: {:?}",
+            rt.state.editor.text
+        );
+        assert_eq!(rt.state.editor.text, draft);
+        assert!(rt.state.editor.focused, "editor should regain focus after paste");
+        let caret = rt.state.editor.range();
+        assert_eq!(caret.0, caret.1, "selection collapsed: {caret:?}");
+        let msg = rt.state.toast.as_deref().unwrap();
+        assert!(msg.contains("已粘贴图片 assets/pasted-"), "{msg}");
+        assert!(msg.contains("切换预览 ⌘E 可看图"), "{msg}");
         let files: Vec<_> = fs::read_dir(root.join("vault/assets")).unwrap().flatten().collect();
         assert_eq!(files.len(), 1, "one asset file");
         let disk = fs::read_to_string(root.join("vault/a.md")).unwrap();
         assert!(disk.contains("![pasted image](assets/pasted-"), "{disk}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L3: 预览模式下的根粘贴不切入编辑模式，只把资源+链接写进草稿与磁盘。
+    #[test]
+    fn pasting_an_image_in_preview_mode_saves_asset_without_switching_mode() {
+        let (root, mut rt) = runtime("image-paste-preview");
+        rt.update(|s, _| {
+            s.open_note("a.md");
+            s.set_mode(crate::state::EditorMode::Preview);
+            s.editor.focused = false;
+        });
+        rt.frame(0.0);
+        let image = rune::ClipboardImage::from_rgba(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]).unwrap();
+        rt.paste_content(rune::ClipboardContent::new("").with_image(image));
+        rt.frame(0.0);
+
+        assert_eq!(
+            rt.state.active_tab().unwrap().mode,
+            crate::state::EditorMode::Preview,
+            "paste in preview must not switch to edit"
+        );
+        let tab = rt.state.active_tab().unwrap();
+        assert!(
+            tab.draft.contains("![pasted image](assets/pasted-"),
+            "draft: {:?}",
+            tab.draft
+        );
+        let disk = fs::read_to_string(root.join("vault/a.md")).unwrap();
+        assert!(disk.contains("![pasted image](assets/pasted-"), "{disk}");
+        let files: Vec<_> = fs::read_dir(root.join("vault/assets")).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1, "one asset file");
         let _ = fs::remove_dir_all(&root);
     }
 
