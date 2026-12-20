@@ -42,3 +42,10 @@
 - v0.3.7 tag `5c1e86e`；Release run `50588943489` success；R2 latest sha `f492aeb9…`；assets Linux `2388919d…` / mac `f66924bf…` / Windows `2b4f2c9c…`。
 - Hub + omarchy/mac/P16 全部 0.3.7（omarchy/mac previous=0.3.5、P16 previous=0.3.6）；mac/P16 sync seq28 skipped17，omarchy seq28 skipped15；新备份 `140922` 上传 R2 sha `3a0d3140…` 一致。
 - 遗留：omarchy 本地缺 `templates/daily.md`、`空.md`（Hub 有、manifest 记录 17）；本批未重跑更新点击 E2E（直接换二进制 + 指针 + sync 验证）。
+
+
+## 追加修复（2026-12-20 14:3x，main 未发版）
+
+- omarchy 缺失的两篇经确认是本地缺失（Hub 默认 `hub_delete=false` 不自动补回，属既有语义）；已从 Hub 原样手工补回，三端 17 文件一致，无源码改动。
+- bench config 完整 schema 修复（`scripts/bench-real-vault.py`；omarchy/P16 bench app 更新）。
+- P16 实际数据只读测试：`check-note --all` 11.0s、GUI 窗口 527ms、侧栏扫描 8314 条 445ms；截图 `out/gui/v0.3.7-real-p16/`。

@@ -422,3 +422,12 @@ hub-restore-drill.sh [--host HOST|--local] [--archive PATH] [--backup-dir DIR]
 - 遗留：omarchy 本地缺 `templates/daily.md` 和 `空.md`（Hub 远端存在且 manifest files=17 记录过；sync 报 skipped15，未自动补回，待查/确认是否曾本地删除）；本次未擅自修改。
 - 新备份 `runenote-hub-20261220-140922.tar.gz` 经 `hub-offsite.sh --apply` 上传 R2 回读 sha `3a0d31400af28a6ce47222633a2d6aff4021bb2fbb65210b37cde320fe4501c4` 一致；`runenote-hub-offsite.timer` 每日 03:40 保持。
 - 本批未重跑更新点击 E2E；三端为直接换官方二进制 + 指 current/previous + sync/`--version` 验证（按用户「不想投太多精力」要求）。
+
+
+### 8.9 2026-12-20 14:3x 补充：omarchy 缺文件说明 + P16 实际语料测试
+
+- **omarchy 缺文件说明**：Hub 同步按 `since=hub_seq` 增量拉取；`templates/daily.md`、`空.md` 的 manifest 记录（17 个）与远端都在，但 cursor 已到 28，本地文件缺失不在 delta 中。既有设计 `hub_sync_keeps_deletions_local_by_default` 明确 **`hub_delete=false` 时本地删除保留在本地、不自动补回**，所以 sync `skipped15` 是预期行为，不是 sync bug（曾尝试改自动补回，被该既有测试拦下并已撤回）。
+- **已手工从 Hub 原样补回 omarchy**（sha 与 manifest 一致：`templates/daily.md` 70B、`空.md` 0B）；随后 omarchy sync `skipped17 seq28`，三端文件数一致 17。
+- **bench 配置 schema 修复**：`scripts/bench-real-vault.py` 旧 bench app config 缺 top-level 字段导致 RuneNote 反序列化失败回退默认（AI 显示 gpt-4o-mini/未配置 Key）；已改成完整 Config schema 并更新 omarchy/P16 的 bench app config（AI 指向本地网关免费模型）。
+- **P16 实际数据只读测试（0.3.7 官方 exe）**：独立 bench app `C:\Users\xiebing\runenote-bench\app` 指向真实 `C:\Users\xiebing\notes`（8,315 md / quiet.md 库；未修改该目录、不动正式配置）。`check-note --all --json` 11.0s exit 0 ok=true；GUI 窗口 527ms 出现，等待后截图显示侧栏「扫描 8314 条 · 445ms」并列出真实目录（EdgeEver / Obsidian / Clippings 等），已关闭；证据 `out/gui/v0.3.7-real-p16/01-real-notes.png`。
+- **说明**：P16 日常笔记在 `C:\Users\xiebing\notes`（quiet.md/Syncthing），RuneNote 默认 vault 是 `C:\Users\xiebing\Documents\RuneVault`（18 篇 + 冲突副本）；两者独立，没有搬移/覆盖用户笔记。

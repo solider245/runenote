@@ -474,8 +474,10 @@ def diff_signatures(before: dict, after: dict) -> dict:
 
 
 def bench_config(vault: Path) -> dict:
+    """Full Config schema (missing top-level fields make RuneNote fall back to defaults)."""
     return {
         "vault_path": str(vault),
+        "theme": "system",
         "ai": {
             "base_url": DEFAULT_AI_BASE,
             "api_key": "local",
@@ -483,10 +485,19 @@ def bench_config(vault: Path) -> dict:
             "max_tokens": 4096,
             "temperature": 0.2,
         },
+        "window": {"w": 1280.0, "h": 800.0},
         "sync": {
             "enabled": False,
+            "endpoint": "",
+            "region": "auto",
+            "bucket": "",
+            "prefix": "runenote/",
+            "access_key": "",
+            "secret_key": "",
+            "delete_remote": False,
             "hub_url": "",
             "hub_token": "",
+            "hub_delete": False,
             "ignore": [
                 "**/.obsidian/**",
                 "**/.trash/**",
@@ -495,10 +506,33 @@ def bench_config(vault: Path) -> dict:
                 "**/.stfolder/**",
                 "**/*.sync-conflict-*",
             ],
+            "interval_minutes": 0,
         },
-        "update": {"enabled": False},
+        "notify": {
+            "enabled": False,
+            "bot_token": "",
+            "chat_id": "",
+            "on_sync": True,
+            "on_sync_fail": True,
+            "on_ai_error": False,
+        },
+        "git": {
+            "auto_commit": False,
+            "debounce_secs": 2.0,
+            "commit_template": "runenote: {note} {time}",
+        },
+        "update": {
+            "enabled": False,
+            "url": "https://github.com/solider245/runenote/releases/latest/download/latest.json",
+        },
+        "search": {"max_hits": 100},
+        "left_width": 260.0,
+        "right_width": 320.0,
+        "autosave": True,
+        "auto_rename_untitled_notes": False,
+        "editor_font_size": 13.0,
+        "editor_line_height": 17.5,
     }
-
 
 def write_bench_config(app_dir: Path, vault: Path) -> Path:
     app_dir.mkdir(parents=True, exist_ok=True)

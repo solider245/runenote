@@ -191,3 +191,8 @@ python3 scripts/bench-real-vault.py --reuse-vault --skip-sync --skip-ai \
 ```
 
 脚本选项：`--source`、`--bench-dir`、`--mode hardlink|copy`、`--limit`、`--bin`、`--skip-sync`、`--skip-ai`、`--reuse-vault`、`--out`、`--scene-timeout`、`--check-timeout`、`--sync-timeout`、`--ai-timeout`、`--ai-base`、`--ai-model`、`--help`。
+
+
+## 9. 追加说明（2026-12-20 14:3x）
+
+- 初版报告的 bench app `config.json` 少了 top-level 字段，RuneNote 会反序列化失败并回退默认配置（AI 模型/落盘会被默认覆盖）。`scripts/bench-real-vault.py` 已改为输出完整 Config schema；omarchy 与 P16 的 bench app config 已同步更新。基准数字不受影响（脚本场景/CLI 直接传 `--vault` + `RUNENOTE_APP_DIR`），但用 bench app 打开 GUI 时 AI 配置现在才真正生效。

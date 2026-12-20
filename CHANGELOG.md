@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **真实语料 bench 配置修复**：`scripts/bench-real-vault.py` 输出完整 Config schema（原精简 config 反序列化失败会回退默认，AI 显示未配置）；omarchy/P16 bench app 配置已更新。
+- **实测**：omarchy 手工从 Hub 补回 `templates/daily.md`、`空.md`（Hub 默认 `hub_delete=false` 不会自动补回本地缺失文件，这是既有语义，不是 sync bug）后三端 17 文件一致；P16 官方 0.3.7 用独立 bench app 只读打开 `C:\Users\xiebing\notes`（8,315 md）：GUI 窗口 527ms、侧栏扫描 8314 条 445ms、`check-note --all` 11.0s；未改真实笔记。
+- 测试：682 passed / 4 ignored（本补充仅脚本/文档，无新增 Rust 改动）。
+
 ## v0.3.7 — 2026-12-20
 
 真实语料 bench + sync 软链接安全 + 粘贴反馈（小批，按日常随手用尺度）。
