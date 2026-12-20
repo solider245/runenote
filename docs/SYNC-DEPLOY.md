@@ -440,3 +440,11 @@ hub-restore-drill.sh [--host HOST|--local] [--archive PATH] [--backup-dir DIR]
 - P16 启动实测：launcher VBS → `runenote-0.3.8.exe`，无 `git.exe` / `tasklist.exe` spawn（非 git vault 早退；stale lock 清理后无 tasklist）；无新可见 console 窗口。
 - v0.3.8 新功能：多 Vault 切换（`recent_vaults` 列表、侧栏标题/设置按钮/命令面板/⌘⇧O、系统文件夹选择器、弹窗切 Vault，失败保留旧状态）。
 - 遗留：v0.3.7 更新点击 E2E 仍按「直接换官方二进制 + 指针 + sync/--version 验证」处理，未跑点击 E2E；P16 bench 配置保留 `C:\Users\xiebing\runenote-bench\app` 指向真实 `notes`。
+
+
+### 8.11 2026-12-20 16:0x 最终状态（v0.3.9 收口）
+
+- 生产 Hub 运行 **v0.3.9**（`/health` → `{"notes":17,"ok":true,"seq":28,"service":"runenote-hub","version":"0.3.9"}`），上一版备份 `bin/runenote.bak-20261220-160237`（0.3.8）。
+- 三端均 **0.3.9**：omarchy current=0.3.9 / previous=0.3.8（sync service success seq28 skipped17）；mac current=0.3.9 / previous=0.3.8；P16 current=0.3.9 / previous=0.3.8（官方 sha `497a410b…`，sync 0/0/17 seq28）。
+- v0.3.9 修复：Rune 启用 `native-file-dialog`，P16 实测「打开其他 Vault…」原生文件夹选择器弹出（bench app 日志 `vault picker: 请求系统文件夹选择器`，无失败）；日志 `app_dir/runenote.log` 记录错误类 toast、vault picker 请求/选中/取消/失败、Vault 切换（redact 后写入），设置→关于显示日志路径+打开按钮；应用数据目录 `C:\Users\xiebing\AppData\Roaming\RuneNote`。
+- 遗留：更新点击 E2E 仍按官方二进制直换 + 指针 + sync/--version 验证（没跑点击 E2E）；P16 正式 app 若仍开着旧实例，关掉重开才是 0.3.9。

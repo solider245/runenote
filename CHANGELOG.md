@@ -13,6 +13,7 @@
 - **应用日志增强**：日志文件在应用数据目录 `app_dir/runenote.log`（默认 `C:\Users\xiebing\AppData\Roaming\RuneNote\runenote.log`，1 MiB 轮转到 `.1`）。现在除启动/扫描/panic 外，还会写：出错类 toast（失败/错误/无法/超时/不可用/冲突等，正常刷新不刷屏）、Vault 文件夹选择器请求/选中/取消/失败、Vault 切换目标；凭据仍先 redact 再写。
 - **日志入口可见**：设置→关于显示完整日志文件路径和「打开应用数据目录（含日志）」按钮。
 - 测试：**697 passed / 4 ignored**；`cargo check` 0 warnings；`scripts/run-acceptance.sh` 全绿（232 秒，15 场景 + 插件 CLI 冒烟 + secret scan）。
+- 发布与落机：tag `v0.3.9`（`391c857`）；Release run `50597836521` success（含 native-file-dialog 后 mac 构建约 12 分钟）；assets sha Linux `e626d901…` / mac `cbc57381…` / Windows `497a410b…`；R2 latest.json sha `41d1e61c…`。Hub 升至 0.3.9（旧二进制 `bin/runenote.bak-20261220-160237`）→ `/health` notes17/seq28/version0.3.9；omarchy/mac/P16 均 0.3.9（previous=0.3.8），三端 sync seq28 skipped17 0 conflicts。P16 用独立 bench app 实测点击「打开其他 Vault…」：日志写入 `vault picker: 请求系统文件夹选择器` 且无失败记录（系统原生文件夹选择器已弹出等待选择），随后关闭测试实例并清理 bench 辅助文件。
 
 ## Unreleased
 
