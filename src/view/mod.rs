@@ -74,6 +74,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 || s.tab_menu_open
                 || s.move_note_open
                 || s.note_menu_open
+                || s.sidebar_menu_open
                 || s.mcp_form.open
                 || s.rename_open
                 || s.delete_confirm
@@ -133,14 +134,25 @@ fn tab_bar(s: &AppState, k: &Kit) -> El {
         .px(8.0)
         .gap(4.0);
     if s.view == View::Notes {
+        // v0.5.0 Lane A: tabs live in a horizontal strip that scrolls instead of pushing
+        // the command/settings buttons off the bar. Each tab is width-capped and truncated.
+        let mut strip = row()
+            .key("tab-strip")
+            .grow(1.0)
+            .min_w(0.0)
+            .items_center()
+            .gap(4.0)
+            .scroll_x();
         for (i, tab) in s.tabs.iter().enumerate() {
             let active = s.active_tab == Some(i);
             let title = if tab.dirty { format!("● {}", tab.title) } else { tab.title.clone() };
-            let truncated = title.chars().count() > 26;
-            let label = crate::state::truncate_title(&title, 26);
+            let truncated = title.chars().count() > 20;
+            let label = crate::state::truncate_title(&title, 20);
             let mut tab_el = row()
                 .key(format!("tab-{i}"))
                 .h(28.0)
+                .max_w(180.0)
+                .min_w(0.0)
                 .px(10.0)
                 .gap(6.0)
                 .center_y()
@@ -173,9 +185,9 @@ fn tab_bar(s: &AppState, k: &Kit) -> El {
                         .on_press(move |s: &mut AppState| s.close_tab(i))
                         .child(text("×").font(k.ty.small).color(c.text_muted)),
                 );
-            bar = bar.child(tab_el);
+            strip = strip.child(tab_el);
         }
-        bar = bar.child(
+        strip = strip.child(
             Button::new("+")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
@@ -186,18 +198,21 @@ fn tab_bar(s: &AppState, k: &Kit) -> El {
                 .build(k)
                 .key("tab-new"),
         );
+        bar = bar.child(strip);
     } else {
-        bar = bar.child(
-            text(match s.view {
-                View::Mcp => "MCP 管理器",
-                View::Skills => "Skill 管理器",
-                View::Notes => "笔记",
-            })
-            .font(k.ty.ui_medium)
-            .color(c.text_muted),
-        );
+        bar = bar
+            .child(
+                text(match s.view {
+                    View::Mcp => "MCP 管理器",
+                    View::Skills => "Skill 管理器",
+                    View::Notes => "笔记",
+                })
+                .font(k.ty.ui_medium)
+                .color(c.text_muted),
+            )
+            .child(spacer());
     }
-    bar = bar.child(spacer()).child(
+    bar = bar.child(
         Button::new("命令 ⌘K")
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
@@ -730,7 +745,8 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // #45: 无历史不显示 chips；有历史且查询为空时展示，点击 chip 填入查询并触发搜索。
+    // #45 / v0.5.0: 无历史不显示 chips；有历史但搜索框未聚焦也不显示；聚焦且查询为空时
+    // 展示，点击 chip 填入查询并触发搜索。
     #[test]
     fn search_recent_chips_render_and_fill_query() {
         let (root, mut rt) = runtime("search-chips");
@@ -745,6 +761,13 @@ mod tests {
             s.search.record_recent_search("紫水晶");
             s.search.record_recent_search("石英");
         });
+        rt.frame(0.0);
+        assert!(
+            rt.find("search-recent-chips").is_none(),
+            "搜索框未聚焦时不显示 chips（不常驻挤占侧栏）"
+        );
+
+        rt.update(|s, _| s.search.query.focused = true);
         rt.frame(0.0);
         assert!(rt.find("search-recent-chips").is_some());
         assert!(rt.find("search-chip-紫水晶").is_some());
@@ -1247,6 +1270,29 @@ mod tests {
             .unwrap_or_default();
         assert!(visible.ends_with('…'), "visible title is truncated: {visible}");
         assert_ne!(visible, expected);
+    }
+
+    // v0.5.0 Lane A: many long tabs must not push the command/settings buttons off the bar.
+    #[test]
+    fn many_long_tabs_keep_the_bar_actions() {
+        let (root, mut rt) = runtime("tab-overflow");
+        rt.update(|s, _| {
+            for i in 0..8 {
+                s.new_note();
+                if let Some(idx) = s.active_tab {
+                    s.tabs[idx].title = format!("这是一个非常长的标签标题 {i} 用来撑爆标签栏宽度");
+                }
+            }
+        });
+        rt.frame(0.0);
+
+        assert!(rt.find("tab-strip").is_some(), "tabs live in their own scrollable strip");
+        assert!(rt.find("open-palette").is_some(), "命令按钮 stays in the bar");
+        assert!(rt.find("open-settings").is_some(), "设置按钮 stays in the bar");
+        for i in 0..8 {
+            assert!(rt.find(&format!("tab-label-{i}")).is_some(), "tab {i} still renders");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     // #50: hovering a preview link records an external URL in AppState; internal wikilinks

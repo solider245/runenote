@@ -2739,6 +2739,8 @@ pub struct AppState {
     pub backlinks_stale: bool,
     pub note_menu_open: bool,
     pub note_menu_target: Option<String>,
+    /// v0.5.0 Lane A: the sidebar's `⋯` overflow menu (new folder / collapse / sort / refresh).
+    pub sidebar_menu_open: bool,
     /// #47: target-folder picker for moving a note, opened from the note menu / palette.
     pub move_note_open: bool,
     pub move_note_target: Option<String>,
@@ -3057,6 +3059,7 @@ impl AppState {
             backlinks: Vec::new(),
             backlinks_stale: true,
             note_menu_open: false,
+            sidebar_menu_open: false,
             note_menu_target: None,
             move_note_open: false,
             move_note_target: None,
@@ -5376,6 +5379,15 @@ impl AppState {
     pub fn close_note_menu(&mut self) {
         self.note_menu_open = false;
         self.note_menu_target = None;
+    }
+
+    /// v0.5.0 Lane A: open/close the sidebar `⋯` overflow menu.
+    pub fn open_sidebar_menu(&mut self) {
+        self.sidebar_menu_open = true;
+    }
+
+    pub fn close_sidebar_menu(&mut self) {
+        self.sidebar_menu_open = false;
     }
 
     /// #47: open the target-folder picker for `rel` (the note menu closes behind it).
