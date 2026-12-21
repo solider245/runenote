@@ -13,7 +13,7 @@ pub mod skills_view;
 use rune::{Cx, El, Icon, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Toast, ToastRegion};
 
-use crate::state::{AppState, RightTab, View};
+use crate::state::{AppState, RightTab, SettingsSection, View};
 use crate::theme;
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -213,7 +213,7 @@ fn tab_bar(s: &AppState, k: &Kit) -> El {
         Button::new("设置 ⌘,")
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press(|s: &mut AppState| s.settings_open = true)
+            .on_press(|s: &mut AppState| s.open_settings(SettingsSection::General))
             .build(k)
             .key("open-settings"),
     );
@@ -268,7 +268,7 @@ fn ribbon(s: &AppState, k: &Kit) -> El {
             item("ribbon-sync", &icons::CLOUD, false, s, k).on_press(|s: &mut AppState| s.start_sync()),
         )
         .child(
-            item("ribbon-ai", &icons::SLIDERS, notes_active && s.right_tab == RightTab::Ai, s, k).on_press(
+            item("ribbon-ai", &icons::AI, notes_active && s.right_tab == RightTab::Ai, s, k).on_press(
                 |s: &mut AppState| {
                     s.view = View::Notes;
                     s.right_tab = RightTab::Ai;
@@ -284,7 +284,8 @@ fn ribbon(s: &AppState, k: &Kit) -> El {
         )
         .child(spacer())
         .child(
-            item("ribbon-settings", &icons::SLIDERS, false, s, k).on_press(|s: &mut AppState| s.settings_open = true),
+            item("ribbon-settings", &icons::SLIDERS, false, s, k)
+                .on_press(|s: &mut AppState| s.open_settings(SettingsSection::General)),
         );
     col_el
 }
@@ -353,7 +354,11 @@ fn status_bar(s: &AppState, k: &Kit) -> El {
                 .hover(c.hover)
                 .help(s.sync_status_full())
                 .on_press(|s: &mut AppState| {
-                    if !s.sync.running {
+                    // v0.5.0: an unconfigured sync chip is a door into 设置 → 同步;
+                    // once configured it keeps its original "sync now" behaviour.
+                    if !s.config.sync.configured() {
+                        s.open_settings(SettingsSection::Sync);
+                    } else if !s.sync.running {
                         s.start_sync();
                     }
                 })
@@ -372,7 +377,28 @@ fn status_bar(s: &AppState, k: &Kit) -> El {
                 .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.copy_short_sha(tx))
                 .child(text(git).font(k.ty.small).color(c.text_muted)),
         )
-        .child(text(ai).font(k.ty.small).color(c.text_muted).key("status-ai"))
+        .child(
+            row()
+                .key("status-ai")
+                .role("button")
+                .h(20.0)
+                .px(6.0)
+                .radius(4.0)
+                .center_y()
+                .hover(c.hover)
+                .help("打开 AI 设置")
+                .on_press(|s: &mut AppState| s.open_settings(SettingsSection::Ai))
+                .child(
+                    text(ai)
+                        .font(k.ty.small)
+                        .color(if s.config.ai.api_key.trim().is_empty() {
+                            c.text_accent
+                        } else {
+                            c.text_muted
+                        })
+                        .key("status-ai-label"),
+                ),
+        )
         .child(
             text(s.last_saved_label())
                 .font(k.ty.small)

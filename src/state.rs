@@ -1600,6 +1600,61 @@ impl SettingsSection {
             SettingsSection::About => "关于",
         }
     }
+
+    /// Stable ASCII key used in element keys (`settings-nav-…`, `settings-reset-…`) and in
+    /// the settings-search result rows (`settings-search-result-…`).
+    pub fn key(self) -> &'static str {
+        match self {
+            SettingsSection::General => "general",
+            SettingsSection::Ai => "ai",
+            SettingsSection::Sync => "sync",
+            SettingsSection::Notify => "notify",
+            SettingsSection::Git => "git",
+            SettingsSection::Plugins => "plugins",
+            SettingsSection::About => "about",
+        }
+    }
+
+    /// Lowercase keywords the settings search matches against (Chinese + English names of
+    /// the fields inside each section). Keep this in sync with the section contents.
+    pub fn search_terms(self) -> &'static str {
+        match self {
+            SettingsSection::General => {
+                "通用 主题 外观 字号 字体 布局 编辑器 vault 库 配置 配置文件 路径 自动保存 搜索 收藏夹"
+            }
+            SettingsSection::Ai => {
+                "ai 模型 model key 密钥 api base url 地址 端点 检索 搜索 embedding 向量 索引 \
+                 温度 temperature token 视觉 vision 提示 prompt 确认"
+            }
+            SettingsSection::Sync => "同步 hub s3 云 云端 bucket 桶 区域 region 前缀 备份 端点 access key",
+            SettingsSection::Notify => "通知 telegram tg 机器人 bot token 聊天 chat 消息 推送",
+            SettingsSection::Git => "git 提交 commit 模板 自动提交 版本控制",
+            SettingsSection::Plugins => "插件 plugin mcp skill 技能 扩展 权限",
+            SettingsSection::About => "关于 更新 update 版本 version 引导 onboarding 首次 帮助 日志",
+        }
+    }
+}
+
+/// Settings-center search: split the query on whitespace and return every section whose
+/// label or [`SettingsSection::search_terms`] contains all terms (case-insensitive).
+/// An empty query matches nothing (the search result list stays hidden).
+pub fn settings_search_matches(query: &str) -> Vec<SettingsSection> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    SettingsSection::ALL
+        .iter()
+        .copied()
+        .filter(|sec| {
+            let hay = format!("{} {}", sec.label().to_lowercase(), sec.search_terms());
+            terms.iter().all(|term| hay.contains(term))
+        })
+        .collect()
 }
 
 pub struct SettingsEdits {
@@ -2603,6 +2658,10 @@ pub struct AppState {
     pub recent_notes: Vec<String>,
     pub settings_open: bool,
     pub settings_section: SettingsSection,
+    /// v0.5.0: settings-center search box (matches section keywords, see
+    /// [`settings_search_matches`]). Kept separately from [`SettingsEdits`] because it is
+    /// UI state only and never persisted.
+    pub settings_search: TextEdit,
     pub edits: SettingsEdits,
     pub view: View,
     pub ai: AiState,
@@ -2950,7 +3009,8 @@ impl AppState {
             quick_index: 0,
             recent_notes: Vec::new(),
             settings_open: false,
-            settings_section: SettingsSection::Ai,
+            settings_section: SettingsSection::General,
+            settings_search: TextEdit::new(""),
             edits,
             view: View::Notes,
             ai: AiState::default(),
@@ -5462,6 +5522,17 @@ impl AppState {
 
     // --- #80 设置分区恢复默认 -------------------------------------------------
 
+    /// v0.5.0: the single settings entry. Every door (⌘, / top button / ribbon / command
+    /// palette / status bar) goes through here so the target section is explicit and the
+    /// search box starts empty. `open-settings` and the default buttons pass
+    /// [`SettingsSection::General`].
+    pub fn open_settings(&mut self, section: SettingsSection) {
+        self.settings_open = true;
+        self.settings_section = section;
+        self.settings_search = TextEdit::new("");
+        self.reload_plugins();
+    }
+
     /// 把 `sec` 对应的 Config 字段与同步的 `SettingsEdits` 回到默认值并持久化。
     /// 只碰该分区自己的配置：不动 vault 笔记，不动插件安装/启用状态，不动其他分区。
     pub fn reset_settings_section(&mut self, sec: SettingsSection) {
@@ -7195,10 +7266,14 @@ impl AppState {
                 self.config.theme = self.theme;
                 self.persist_config();
             }
-            "open-settings" => {
-                self.settings_open = true;
-                self.reload_plugins();
-            }
+            "open-settings" => self.open_settings(SettingsSection::General),
+            "settings-general" => self.open_settings(SettingsSection::General),
+            "settings-ai" => self.open_settings(SettingsSection::Ai),
+            "settings-sync" => self.open_settings(SettingsSection::Sync),
+            "settings-notify" => self.open_settings(SettingsSection::Notify),
+            "settings-git" => self.open_settings(SettingsSection::Git),
+            "settings-plugins" => self.open_settings(SettingsSection::Plugins),
+            "settings-about" => self.open_settings(SettingsSection::About),
             "ai-panel" => {
                 self.view = View::Notes;
                 self.right_tab = RightTab::Ai;
@@ -7304,6 +7379,13 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("toggle-mode", "切换编辑/预览", "⌘E"),
     ("toggle-theme", "切换主题", ""),
     ("open-settings", "打开设置", "⌘,"),
+    ("settings-general", "设置：通用", ""),
+    ("settings-ai", "设置：AI", ""),
+    ("settings-sync", "设置：同步", ""),
+    ("settings-notify", "设置：通知", ""),
+    ("settings-git", "设置：Git", ""),
+    ("settings-plugins", "设置：插件", ""),
+    ("settings-about", "设置：关于", ""),
     ("ai-panel", "AI 面板", ""),
     ("mcp", "MCP 管理器", ""),
     ("skills", "Skill 管理器", ""),
@@ -9330,6 +9412,67 @@ mod ui_robust_tests {
         assert_eq!(SettingsSection::ALL.len(), 7);
         assert!(SettingsSection::ALL.contains(&SettingsSection::Plugins));
         assert_eq!(SettingsSection::Plugins.label(), "插件");
+        // Stable ASCII keys are unique and drive the reset/search element keys.
+        let keys: Vec<&str> = SettingsSection::ALL.iter().map(|s| s.key()).collect();
+        assert_eq!(keys, ["general", "ai", "sync", "notify", "git", "plugins", "about"]);
+    }
+
+    #[test]
+    fn settings_default_to_general_and_search_starts_empty() {
+        let (root, s) = state_with_vault("settings-default");
+        assert_eq!(s.settings_section, SettingsSection::General);
+        assert!(s.settings_search.text.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_search_maps_keywords_to_sections() {
+        assert_eq!(settings_search_matches("模型"), vec![SettingsSection::Ai]);
+        assert_eq!(settings_search_matches("主题"), vec![SettingsSection::General]);
+        assert_eq!(settings_search_matches("同步"), vec![SettingsSection::Sync]);
+        assert_eq!(settings_search_matches("插件"), vec![SettingsSection::Plugins]);
+        assert!(settings_search_matches("base url").contains(&SettingsSection::Ai));
+        assert!(settings_search_matches("embedding").contains(&SettingsSection::Ai));
+        assert!(settings_search_matches("hUb").contains(&SettingsSection::Sync), "case-insensitive");
+        assert!(settings_search_matches("telegram").contains(&SettingsSection::Notify));
+        assert!(settings_search_matches("配置文件").contains(&SettingsSection::General));
+        assert!(settings_search_matches("更新").contains(&SettingsSection::About));
+        assert!(settings_search_matches("   ").is_empty());
+        assert!(settings_search_matches("不存在的设置词").is_empty());
+        // Every section is reachable from its own first keyword.
+        for sec in SettingsSection::ALL {
+            let first = sec.search_terms().split_whitespace().next().unwrap();
+            assert!(settings_search_matches(first).contains(&sec), "{first} should hit {sec:?}");
+        }
+    }
+
+    #[test]
+    fn settings_commands_open_and_target_each_section() {
+        let (root, mut s) = state_with_vault("settings-commands");
+        let expected = [
+            ("settings-general", SettingsSection::General),
+            ("settings-ai", SettingsSection::Ai),
+            ("settings-sync", SettingsSection::Sync),
+            ("settings-notify", SettingsSection::Notify),
+            ("settings-git", SettingsSection::Git),
+            ("settings-plugins", SettingsSection::Plugins),
+            ("settings-about", SettingsSection::About),
+        ];
+        let ids: Vec<&str> = COMMANDS.iter().map(|(id, _, _)| *id).collect();
+        for (id, sec) in expected {
+            assert!(ids.contains(&id), "missing command {id}");
+            s.settings_open = false;
+            // A previous visit must not win over the command's own target.
+            s.settings_section = SettingsSection::About;
+            s.run_command(id);
+            assert!(s.settings_open, "{id} should open settings");
+            assert_eq!(s.settings_section, sec, "{id}");
+        }
+        // The plain command (and ⌘, in app.rs, via the same default) opens General.
+        s.settings_section = SettingsSection::Ai;
+        s.run_command("open-settings");
+        assert_eq!(s.settings_section, SettingsSection::General);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
