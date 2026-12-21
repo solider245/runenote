@@ -27,6 +27,11 @@ pub static SLIDERS: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M3 5H13M3 11H13" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="6" cy="5" r="1.6" fill="currentColor"/><circle cx="10.5" cy="11" r="1.6" fill="currentColor"/>"#,
 };
+pub static AI: Icon = Icon {
+    name: "rn-ai",
+    view: 16.0,
+    body: r#"<path d="M3 4.5H13V11.5H8.2L5.4 13.6V11.5H3Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M8 6.2L8.8 8L10.6 8.8L8.8 9.6L8 11.4L7.2 9.6L5.4 8.8L7.2 8Z" fill="currentColor"/>"#,
+};
 pub static MCP: Icon = Icon {
     name: "rn-mcp",
     view: 16.0,

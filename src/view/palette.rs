@@ -626,4 +626,29 @@ mod tests {
         assert!(rt.find("vault-switcher-cancel").is_some());
         let _ = fs::remove_dir_all(&root);
     }
+
+    // v0.5.0: every settings section has a palette command and they filter normally.
+    #[test]
+    fn settings_commands_are_listed_and_filterable() {
+        let ids = [
+            "settings-general",
+            "settings-ai",
+            "settings-sync",
+            "settings-notify",
+            "settings-git",
+            "settings-plugins",
+            "settings-about",
+        ];
+        let all = super::palette_entries("");
+        for id in ids {
+            assert!(all.iter().any(|(cmd, _, _)| *cmd == id), "missing {id} in the palette table");
+        }
+        let filtered = super::palette_entries("设置");
+        for id in ids {
+            assert!(
+                filtered.iter().any(|(cmd, _, _)| *cmd == id),
+                "{id} should match 设置"
+            );
+        }
+    }
 }

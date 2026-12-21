@@ -45,22 +45,31 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         SettingsSection::Plugins => plugins_section(s, k),
         SettingsSection::About => about_section(s, k),
     };
-    let body = row()
+    let body = col()
         .key("settings-body")
         .w_full()
         .h_full()
-        .gap(14.0)
-        .child(nav)
-        .child(el().w(1.0).h_full().fill(c.border_base))
+        .gap(10.0)
+        .child(settings_search_box(s, k))
         .child(
-            col()
-                .key("settings-content")
+            row()
+                .key("settings-main")
+                .w_full()
                 .grow(1.0)
-                .min_w(0.0)
                 .min_h(0.0)
-                .scroll(rune::ScrollSpec::default())
-                .gap(10.0)
-                .child(content),
+                .gap(14.0)
+                .child(nav)
+                .child(el().w(1.0).h_full().fill(c.border_base))
+                .child(
+                    col()
+                        .key("settings-content")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .scroll(rune::ScrollSpec::default())
+                        .gap(10.0)
+                        .child(content),
+                ),
         );
     let footer = row()
         .w_full()
@@ -89,7 +98,9 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     Dialog::new("settings", "设置")
         .open(s.settings_open)
         .width(780.0)
-        .height(620.0)
+        // v0.5.0: +60 for the search row so the longest sections (Sync) keep every
+        // control inside the visible viewport.
+        .height(680.0)
         .body_padded(true)
         .on_close(|s: &mut AppState| {
             s.settings_open = false;
@@ -98,6 +109,46 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .footer(footer)
         .build(k, layer);
     git_history_dialog(s, k, layer);
+}
+
+/// v0.5.0 settings-center search: the query matches section keywords
+/// ([`crate::state::settings_search_matches`]); each result jumps straight to that
+/// section and clears the box. An empty query renders only the input.
+fn settings_search_box(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let query = s.settings_search.text.trim();
+    let box_el = col().w_full().gap(6.0).child(
+        TextInput::new(&s.settings_search)
+            .placeholder("搜索设置…（模型 / 主题 / 同步 / 插件）")
+            .width(None)
+            .on_edit(|s: &mut AppState| &mut s.settings_search)
+            .build(k)
+            .key("settings-search"),
+    );
+    if query.is_empty() {
+        return box_el;
+    }
+    let matches = crate::state::settings_search_matches(query);
+    if matches.is_empty() {
+        return box_el.child(
+            text("没有匹配的设置项").font(k.ty.small).color(c.text_muted).key("settings-search-empty"),
+        );
+    }
+    let mut results = row().key("settings-search-results").w_full().gap(4.0).items_center();
+    for sec in matches {
+        results = results.child(
+            Button::new(format!("跳到：{}", sec.label()))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    s.settings_section = sec;
+                    s.settings_search = TextEdit::new("");
+                })
+                .build(k)
+                .key(format!("settings-search-result-{}", sec.key())),
+        );
+    }
+    box_el.child(results)
 }
 
 fn heading(k: &Kit, title: &str) -> El {
@@ -144,15 +195,7 @@ fn sync_mode_badge(k: &Kit, mode: SyncMode) -> El {
 fn settings_reset_button(s: &AppState, k: &Kit, sec: SettingsSection) -> El {
     let pending = s.settings_reset_section == Some(sec);
     let label = if pending { "再点一次确认" } else { "恢复此分区默认" };
-    let sec_key = match sec {
-        SettingsSection::General => "general",
-        SettingsSection::Ai => "ai",
-        SettingsSection::Sync => "sync",
-        SettingsSection::Notify => "notify",
-        SettingsSection::Git => "git",
-        SettingsSection::Plugins => "plugins",
-        SettingsSection::About => "about",
-    };
+    let sec_key = sec.key();
     let sec_for_move = sec;
     row()
         .w_full()
@@ -250,7 +293,67 @@ fn general_section(s: &AppState, k: &Kit) -> El {
             .build(k).key("settings-search-max-hits"), Some("正文搜索最多返回多少条命中（1–1000，越界自动收敛）")))
         .child(layout_settings_group(s, k))
         .child(views_settings_group(s, k))
+        .child(config_paths_group(s, k))
         .child(settings_reset_button(s, k, SettingsSection::General))
+}
+
+/// The three hand-editable config files: `(key suffix, label, path)`. The app config always
+/// exists; the two vault files are only known once a vault is open.
+fn config_file_paths(s: &AppState) -> [(&'static str, &'static str, Option<String>); 3] {
+    let vault = s.vault.as_ref().map(|v| v.root.clone());
+    [
+        ("config", "应用配置", Some(s.app_dir.join("config.json").display().to_string())),
+        (
+            "layouts",
+            "布局覆盖",
+            vault.as_ref().map(|r| r.join(".runenote/layouts.json").display().to_string()),
+        ),
+        (
+            "views",
+            "虚拟视图",
+            vault.as_ref().map(|r| r.join(".runenote/views.json").display().to_string()),
+        ),
+    ]
+}
+
+/// v0.5.0 (#4): make the scattered config files visible from the settings page instead of
+/// hiding them. The page stays the central entry; JSON is the advanced escape hatch.
+fn config_paths_group(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let mut group = col()
+        .key("settings-config-paths")
+        .w_full()
+        .gap(4.0)
+        .child(heading(k, "配置文件位置"))
+        .child(
+            text("以下 JSON 是高级入口；日常修改请用本页设置。")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap()
+                .wrap_anywhere(),
+        );
+    for (key, label, path) in config_file_paths(s) {
+        let value = match path {
+            Some(p) => text(p).font(k.ty.mono).color(c.text_base),
+            None => text("打开 Vault 后显示").font(k.ty.small).color(c.text_faint),
+        };
+        group = group.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(text(label).font(k.ty.small).color(c.text_muted).w(64.0).shrink_by(0.0))
+                .child(value.wrap().wrap_anywhere().key(format!("settings-config-path-{key}"))),
+        );
+    }
+    group.child(
+        Button::new("打开应用数据目录")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut AppState| s.open_app_dir())
+            .build(k)
+            .key("settings-open-app-dir"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2522,6 +2625,145 @@ mod tests {
         assert_eq!(s.edits.ai_search_top_k.text, "6");
         assert_eq!(s.edits.ai_search_snippet_chars.text, "600");
         assert_eq!(s.edits.ai_search_total_chars.text, "4000");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // v0.5.0 (#5): the settings search box matches section keywords and jumps on click.
+    #[test]
+    fn settings_search_matches_and_jumps_to_section() {
+        use rune::{Env, Runtime};
+        let (root, state) = state_with_vault("settings-search-jump");
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            s.settings_open = true;
+            s.settings_section = SettingsSection::General;
+            s.settings_search = TextEdit::new("模型");
+        });
+        rt.frame(0.0);
+        assert!(rt.find("settings-search").is_some());
+        assert!(rt.find("settings-search-result-ai").is_some());
+        assert!(rt.find("settings-search-result-general").is_none(), "模型 only matches AI");
+
+        rt.click("settings-search-result-ai");
+        rt.frame(0.0);
+        assert_eq!(rt.state.settings_section, SettingsSection::Ai);
+        assert!(rt.state.settings_search.text.is_empty(), "clicking a result clears the box");
+
+        // 主题 → General, 同步 → Sync, 插件 → Plugins, 关于 → About.
+        for (query, want) in [
+            ("主题", SettingsSection::General),
+            ("同步", SettingsSection::Sync),
+            ("插件", SettingsSection::Plugins),
+            ("关于", SettingsSection::About),
+        ] {
+            rt.update(|s, _| s.settings_search = TextEdit::new(query));
+            rt.frame(0.0);
+            let key = format!("settings-search-result-{}", want.key());
+            assert!(rt.find(&key).is_some(), "{query} should offer {key}");
+            rt.click(&key);
+            rt.frame(0.0);
+            assert_eq!(rt.state.settings_section, want, "{query}");
+        }
+
+        // An unmatched query explains itself instead of showing an empty row.
+        rt.update(|s, _| s.settings_search = TextEdit::new("zzz-没有这个词"));
+        rt.frame(0.0);
+        assert!(rt.find("settings-search-empty").is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // v0.5.0 (#5): the top button and the ribbon button both open 设置 → 通用.
+    #[test]
+    fn settings_entry_buttons_open_general_by_default() {
+        use rune::{Env, Runtime};
+        let (root, state) = state_with_vault("settings-entry-default");
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        // A previous visit left the dialog on AI; the entry must still land on General.
+        rt.update(|s, _| s.settings_section = SettingsSection::Ai);
+        rt.frame(0.0);
+        rt.click("open-settings");
+        rt.frame(0.0);
+        assert!(rt.state.settings_open);
+        assert_eq!(rt.state.settings_section, SettingsSection::General);
+
+        rt.update(|s, _| s.settings_open = false);
+        rt.frame(0.0);
+        rt.click("ribbon-settings");
+        rt.frame(0.0);
+        assert_eq!(rt.state.settings_section, SettingsSection::General);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // v0.5.0 (#5): the status-bar AI chip is a door into 设置 → AI.
+    #[test]
+    fn status_ai_chip_opens_ai_settings() {
+        use rune::{Env, Runtime};
+        let (root, state) = state_with_vault("status-ai-chip");
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.state.config.ai.api_key.trim().is_empty());
+        assert!(rt.find("status-ai").is_some());
+        rt.click("status-ai");
+        rt.frame(0.0);
+        assert!(rt.state.settings_open);
+        assert_eq!(rt.state.settings_section, SettingsSection::Ai);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // v0.5.0 (#5): an unconfigured sync chip opens 设置 → 同步 instead of doing nothing.
+    #[test]
+    fn status_sync_chip_opens_sync_settings_when_unconfigured() {
+        use rune::{Env, Runtime};
+        let (root, state) = state_with_vault("status-sync-chip");
+        assert!(!state.config.sync.configured());
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click("status-sync");
+        rt.frame(0.0);
+        assert!(rt.state.settings_open);
+        assert_eq!(rt.state.settings_section, SettingsSection::Sync);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // v0.5.0 (#4): the General section names the three hand-editable config files.
+    #[test]
+    fn general_section_lists_config_file_locations() {
+        use rune::{Env, Runtime};
+        let (root, state) = state_with_vault("config-paths");
+        let paths = config_file_paths(&state);
+        assert_eq!(paths[0].0, "config");
+        assert_eq!(
+            paths[0].2.as_deref().unwrap(),
+            state.app_dir.join("config.json").display().to_string()
+        );
+        assert!(paths[1].2.as_deref().unwrap().ends_with(".runenote/layouts.json"));
+        assert!(paths[2].2.as_deref().unwrap().ends_with(".runenote/views.json"));
+
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            s.settings_open = true;
+            s.settings_section = SettingsSection::General;
+        });
+        rt.frame(0.0);
+        for key in [
+            "settings-config-path-config",
+            "settings-config-path-layouts",
+            "settings-config-path-views",
+            "settings-open-app-dir",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+
+        // Without a vault the app config is still listed; the vault files say why not.
+        let mut no_vault = AppState::setup(root.join("app-no-vault"), None);
+        no_vault.vault = None;
+        let paths = config_file_paths(&no_vault);
+        assert!(paths[0].2.is_some());
+        assert!(paths[1].2.is_none());
+        assert!(paths[2].2.is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
