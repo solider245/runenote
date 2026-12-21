@@ -14,6 +14,8 @@
 - **embed-index CLI**：新增 `runenote embed-index`（`--status` / `--dry-run` / `--apply` / `--limit N` / `--batch N` / `--json`），默认只读、显式 `--apply` 才请求；按 `(rel, sha256)` 断点续跑、每 `--batch` 条成功落盘、连续失败 3 次自动停；key 只显示是否配置与长度。详见 `docs/PLAN-v22-embed-cli-2026-12-22.md`。
 - **Hub 干净镜像 + 入口/备份可见性（lane C，2026-12-22）**：新增 `scripts/deploy/hub-rebuild.py`（默认 dry-run；备份 → 临时 Hub 灌入 → 校验 → 换目录 → 改 bind → 重启 → 回滚文件）与集成测试；生产 Hub 从混合数据（8033）重建为 `/vol2/1000/notes/Obsidian` 的 8128 篇精确镜像（seq 8128），旧目录/备份保留、服务改绑 `0.0.0.0:8787`；`hub-backup.sh` 增加每次备份的状态文件、可选 Telegram 失败告警与 `status` 子命令。
 
+- **发布与落机（2026-12-22 05:1x）**：tag `v0.5.1`（`94283aa`，commit `7ceb100`）；Release run `50896220920` success；assets sha Linux `ad623e847de22b1d14ef74daa5f4fa6b9268f571026d55709bd302527cbae95e` / mac `63693a7fbada1ca45f85e447a6ce63c16e56ac9cf85bfe5bcd74ff108a6e6788` / Windows `e833b69309b9d1603d7277db29e04ea8001d30b3d4be8232fea40f5eae9458e1`；`check_release_assets.sh 0.5.1` 全过；R2 `runenote-release` 5 对象同步，`latest.json` 回读 sha `07ce5c6d5f53975a3f266e5d1a79ede79b5ff3805e69e5873ea8d5242c360e0e` 一致。Hub **0.5.1**（旧二进制 `bin/runenote.bak-20261222-051612`；数据 8128 篇干净镜像、bind 0.0.0.0:8787；health notes8128/seq8128/version0.5.1）。omarchy / macmini / P16 / wow 均 **0.5.1**（current=0.5.1 / previous=0.5.0；官方 sha 与 `--version` 通过；配置/图标保留；未强杀 GUI）；wow 新 exe 冒烟 5/5 PASS（`SUMMARY|fail=0`）。
+
 ## v0.5.0 — 2026-12-21「日常顺手」
 
 ### v0.5.0 日常顺手

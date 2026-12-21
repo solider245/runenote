@@ -565,3 +565,13 @@ python3 scripts/deploy/hub-rebuild.py --rollback-from /vol2/1000/runenote-hub/hu
 - 新 exe 在 `wow` 冒烟 5/5 PASS（`SUMMARY|fail=0`）：`version` 0.5.0（376ms）、`check-note`（165ms，files=3）、`layout`（49ms）、`mcp-observe`（160ms，8 tools / write denied）、`mcp-allow-all`（52ms，write ok）。
 - 验证：1035 passed / 8 ignored；check 0 warnings；acceptance 绿（364 秒，含冷编译；热态 323 秒）；guardrails OK。
 - 代码内容：v0.5.0 六项（侧栏降噪、长标题/标签溢出、设置中心/直达、首次引导/AI 接管、打开新笔记首帧性能、图标修复）+ 多笔记 P1。
+
+
+### 8.18 2026-12-22 05:1x 状态（v0.5.1 单页引导/AI 接入 + Hub 干净镜像 + 夜间六 lane）
+
+- Hub 数据（03:28 重建）：8033 混合数据 → **8128 篇精确镜像**（来源 `/vol2/1000/notes/Obsidian`；备份 `runenote-hub-20261222-032833-pre-rebuild.tar.gz`；旧目录 `hub-old-20261222-032833`；回滚文件 `/vol2/1000/runenote-hub/rollback-20261222-033122.txt`）；服务绑 `0.0.0.0:8787`；三端旧 sync-state 改名为 `sync-state.json.bak-20261222-035318`；`hub-backup.sh status` 最近一次 ok（03:53，9060 条目，sha `47a394de…`）。
+- 发布：tag `v0.5.1`（`94283aa`，commit `7ceb100`）；Release run `50896220920` success；assets sha Linux `ad623e847de22b1d14ef74daa5f4fa6b9268f571026d55709bd302527cbae95e` / mac `63693a7fbada1ca45f85e447a6ce63c16e56ac9cf85bfe5bcd74ff108a6e6788` / Windows `e833b69309b9d1603d7277db29e04ea8001d30b3d4be8232fea40f5eae9458e1`；`check_release_assets.sh 0.5.1` 全过；R2 `runenote-release` 5 对象同步，`latest.json` 回读 sha `07ce5c6d5f53975a3f266e5d1a79ede79b5ff3805e69e5873ea8d5242c360e0e` 一致。
+- Hub **0.5.1**（旧二进制 `/vol2/1000/runenote-hub/bin/runenote.bak-20261222-051612`；health notes8128/seq8128/version0.5.1，bind 0.0.0.0:8787）。
+- omarchy / macmini / P16 / wow 均 **0.5.1**（current=0.5.1 / previous=0.5.0；官方 sha 与 `--version` 通过；配置/图标保留；未强杀 GUI）。
+- wow 新 exe 冒烟 5/5 PASS（`SUMMARY|fail=0`）：version / check-note / layout / mcp-observe / mcp-allow-all。
+- 夜间六 lane：vault-index 修复、sync-status 失败可见性/告警、hub-mirror 干净镜像、ai-leftovers 节流/OR 回退、embed-cli、views-ui；全量 **1070 passed / 8 ignored**；acceptance 全绿（495 秒）。

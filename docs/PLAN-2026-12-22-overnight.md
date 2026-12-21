@@ -43,3 +43,11 @@
 - Hub：重建前 tar 备份到 `/vol2/1000/runenote-hub-backups/`，失败恢复旧 hub 目录并重启服务；旧备份保留不删。
 - 三端 sync-state：清前复制为 `sync-state.json.bak-<timestamp>`。
 - 发布：v0.5.1 tag/旧指针保留 previous=0.5.0；Hub 旧二进制按脚本备份。
+
+
+## 执行结果（2026-12-22 05:1x）
+
+- **六条 lane 全部完成合入并归档**：vault-index（`88b99f5`，经 `e317794` 合并）、sync-status（`ef8c31d`）、hub-mirror（`8cedda5`，经 `3688f01`）、ai-leftovers（`51c8017`）、embed-cli（`97e715b`，经 `8b0aa10`）、views-ui（`45ca748`）；worktree/分支/线程均已清理归档。主线修正 search OR 回退测试矛盾（`1139d96`）。
+- **v0.5.1 已发布并落机**：tag `94283aa` / commit `7ceb100`；Release run `50896220920` success；assets sha Linux `ad623e84…` / mac `63693a7f…` / Windows `e833b693…`；`check_release_assets.sh 0.5.1` 全过；R2 latest sha `07ce5c6d…`。Hub 0.5.1（旧二进制 `runenote.bak-20261222-051612`；数据 8128 篇干净镜像、bind 0.0.0.0:8787）；omarchy/macmini/P16/wow 均 0.5.1（current=0.5.1 / previous=0.5.0）；wow 冒烟 5/5 PASS。
+- **验收**：check 0 warnings；全量 **1070 passed / 8 ignored**；acceptance 全绿（495 秒）；guardrails OK；Hub 重建集成测试 4/4；go/no-go 全部通过。
+- **遗留**：Hub 外网入口未开放（LAN token 可达；公网方案待确认）；整库 embedding 索引未全量跑（CLI 就绪，避免烧免费额度）；布局自定义增强/旧副本清理等仍在 `docs/plans.md`。
