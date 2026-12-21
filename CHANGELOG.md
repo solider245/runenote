@@ -2,6 +2,8 @@
 
 ## Unreleased — 多笔记 P1（2026-12-21，已合入 main，未发版）
 
+- **Windows 快捷方式图标修复（2026-12-21）**：新增 `assets/icon.ico`（16/24/32/48/64/128/256 多尺寸，由 `assets/icon.png` 生成）；`scripts/install/windows.ps1` 默认改用 `assets/icon.ico` 并复制到 `%APPDATA%\RuneNote\icon.ico`，快捷方式 `IconLocation` 指向 `icon.ico,0`（原默认 `icon.png` 不能被 Windows 快捷方式用作图标；wow 快捷方式指向的 exe 又无内嵌图标资源，导致两边空白）。wow/P16 现有快捷方式已修复。
+
 - **自定义提问自动附相关笔记**：`send_ai` 用提问文本检索相关笔记并随请求附带；`ai_search.auto_attach` 默认开、Settings → AI 可关；零命中/无 vault 保持原行为；来源列表与日志显示附了哪些笔记（仅元数据，无正文/key）。
 - **当前文件夹范围**：`ai_search.scope` = `vault` / `current_folder`，AI 面板与 Settings 可切换并持久化；当前笔记目录及子树；无打开笔记回退全库并有提示。
 - **预算进 Settings**：`ai_search` 保存 `top_k`（1–20，默认 6）、`snippet_chars`（100–4000，默认 600）、`total_chars`（200–20000，默认 4000）；加载/使用时双重 clamp，旧 config 缺字段用默认值；检索、截断、提示、来源列表、日志统一使用新值。

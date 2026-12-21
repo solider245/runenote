@@ -32,7 +32,7 @@
     bin\current 与 runenote-<版本>.exe 均在此目录下 bin/ 子目录。
 
 .PARAMETER IconSrc
-    图标文件（快捷方式图标回退），缺省为仓库根 assets/icon.png。
+    快捷方式图标文件（建议 .ico），缺省为仓库根 assets/icon.ico。
 
 .EXAMPLE
     .\scripts\install\windows.ps1
@@ -102,7 +102,7 @@ $CURRENT_PTR = Join-Path $BIN_DIR 'current'
 if (-not [string]::IsNullOrEmpty($IconSrc)) {
     $ICON_SRC = $IconSrc
 } else {
-    $ICON_SRC = Join-Path $ROOT 'assets/icon.png'
+    $ICON_SRC = Join-Path $ROOT 'assets/icon.ico'
 }
 
 $DESKTOP_DIR = "$env:USERPROFILE\Desktop"
@@ -112,6 +112,7 @@ $APP_LINK_DESKTOP = Join-Path $DESKTOP_DIR $LINK_NAME
 $APP_LINK_START = Join-Path $START_MENU_DIR $LINK_NAME
 $LAUNCHER_VBS = Join-Path $BIN_DIR $LAUNCHER_VBS_NAME
 $LAUNCHER_CMD = Join-Path $BIN_DIR $LAUNCHER_CMD_NAME   # 仅兼容，不写入主入口逻辑
+$ICON_DEST = Join-Path $APP_DIR 'icon.ico'
 
 if (-not [string]::IsNullOrEmpty($env:WINDIR)) {
     $WSCRIPT = Join-Path $env:WINDIR 'System32\wscript.exe'
@@ -154,9 +155,9 @@ if (-not $doApply) {
     Say "binary    = $BINARY"
     Say "1) VBS 启动器（主入口，无控制台） = $LAUNCHER_VBS （读 bin\\current，wscript 启动当前版本）"
     Say "   cmd 启动器（仅兼容，非主入口） = $LAUNCHER_CMD"
-    Say "2) 快捷方式   = $APP_LINK_DESKTOP （目标 $WSCRIPT，参数 $VBS_RUN_ARG，图标 $ICON_SRC）"
+    Say "2) 快捷方式   = $APP_LINK_DESKTOP （目标 $WSCRIPT，参数 $VBS_RUN_ARG，图标 $ICON_DEST）"
     Say "3) 快捷方式   = $APP_LINK_START   同上"
-    if ($HAVE_ICON) { Say "   图标可用：$ICON_SRC" } else { Say "   图标缺失：$ICON_SRC（快捷方式图标回退到 $BINARY/系统默认）" }
+    if ($HAVE_ICON) { Say "   图标可用：$ICON_SRC -> $ICON_DEST" } else { Say "   图标缺失：$ICON_SRC（快捷方式图标回退到 $BINARY/系统默认）" }
     if ($Autostart) {
         $tr = "`"$WSCRIPT`" $VBS_RUN_ARG"
         Say "4) 自启任务   = schtasks /create /tn `"$TASK_NAME`" /tr $tr /sc onlogon /rl LIMITED /f"
@@ -244,6 +245,11 @@ if not exist "%TARGET%" (
 Say "写入 $LAUNCHER_CMD（仅兼容，非主入口）"
 
 # 2) 快捷方式（目标改为 wscript.exe，参数 //B "<vbs>"; 仅在写入时触 COM）
+if ($HAVE_ICON) {
+    New-Item -ItemType Directory -Path $APP_DIR -Force | Out-Null
+    Copy-Item -LiteralPath $ICON_SRC -Destination $ICON_DEST -Force
+    Say "拷贝图标 $ICON_SRC -> $ICON_DEST"
+}
 $shell = New-Object -ComObject WScript.Shell
 
 foreach ($linkPath in @($APP_LINK_DESKTOP, $APP_LINK_START)) {
@@ -257,9 +263,9 @@ foreach ($linkPath in @($APP_LINK_DESKTOP, $APP_LINK_START)) {
     $shortcut.WorkingDirectory = $BIN_DIR
     $shortcut.Description = $SHORTCUT_DESC
     if ($HAVE_ICON) {
-        $shortcut.IconLocation = $ICON_SRC
+        $shortcut.IconLocation = "$ICON_DEST,0"
     } else {
-        $shortcut.IconLocation = $BINARY
+        $shortcut.IconLocation = "$BINARY,0"
     }
     $shortcut.Save()
     Say "写入快捷方式 $linkPath （目标 $WSCRIPT，参数 $VBS_RUN_ARG）"
