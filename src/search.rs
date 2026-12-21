@@ -184,8 +184,12 @@ fn contains_ascii_ci(hay: &[u8], needle: &[u8], skip: &[usize; 256]) -> bool {
 }
 
 /// Case-insensitive substring search across note bodies. Multi-word queries require every
-/// term to appear on the same line (AND). Bodies over [`MAX_BODY_SEARCH_BYTES`] are skipped.
-/// Returns note/line/snippet hits, capped at `max_hits` (clamped to `1..=MAX_HITS_LIMIT`).
+/// term to appear on the same line (AND). When that finds nothing, the query falls back to
+/// OR matching: lines with any term are returned, ranked by how many terms they match, how
+/// often, and whether the note title matches too (see [`search_body_any`]); a query that
+/// does match under AND keeps exactly its old results. Bodies over
+/// [`MAX_BODY_SEARCH_BYTES`] are skipped. Returns note/line/snippet hits, capped at
+/// `max_hits` (clamped to `1..=MAX_HITS_LIMIT`).
 ///
 /// `bodies` is generic over its pair types so callers can pass owned `(String, String)`
 /// pairs or borrowed `(&str, &str)` views of a body cache without copying the bodies.
@@ -275,7 +279,91 @@ where
         }
     }
     hits.sort_by(|a, b| a.rel.cmp(&b.rel).then(a.line.cmp(&b.line)));
+    // AND found nothing: retry with OR so a question whose terms live in different notes
+    // still retrieves something. A single term is its own OR, so there is nothing to gain.
+    if hits.is_empty() && terms.len() > 1 {
+        return search_body_any(notes, bodies, &terms, max_hits);
+    }
     hits
+}
+
+/// OR fallback for a multi-term body query whose AND pass found no line. Every line that
+/// contains at least one term is a hit, weighted by how many distinct terms it matches,
+/// how many occurrences it has, and a bonus when the note title contains query terms, so
+/// the best candidate lines still come first. Capped at `max_hits` after ranking.
+fn search_body_any<S, B>(notes: &[NoteMeta], bodies: &[(S, B)], terms: &[String], max_hits: usize) -> Vec<SearchHit>
+where
+    S: AsRef<str>,
+    B: AsRef<str>,
+{
+    debug_assert!(!terms.is_empty());
+    let mut titles: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::with_capacity(notes.len());
+    for n in notes {
+        titles.entry(n.rel.as_str()).or_insert(n.title.as_str());
+    }
+    let mut lower = String::new();
+    let mut scored: Vec<(i64, SearchHit)> = Vec::new();
+    for (rel, body) in bodies {
+        let (rel, body) = (rel.as_ref(), body.as_ref());
+        if !body_searchable(body.len()) {
+            continue;
+        }
+        let title_lower = titles.get(rel).map(|t| t.to_lowercase()).unwrap_or_default();
+        let title_matched =
+            terms.iter().filter(|t| title_lower.contains(t.as_str())).count() as i64;
+        for (idx, line) in body.lines().enumerate() {
+            lower.clear();
+            if line.contains('Σ') {
+                lower.push_str(&line.to_lowercase());
+            } else {
+                for c in line.chars() {
+                    if c.is_ascii() {
+                        lower.push(c.to_ascii_lowercase());
+                    } else {
+                        lower.extend(c.to_lowercase());
+                    }
+                }
+            }
+            let mut matched = 0i64;
+            let mut occurrences = 0usize;
+            let mut snippet_term: Option<&str> = None;
+            for t in terms {
+                let n = lower.matches(t.as_str()).count();
+                if n > 0 {
+                    matched += 1;
+                    occurrences += n;
+                    if snippet_term.is_none() {
+                        snippet_term = Some(t);
+                    }
+                }
+            }
+            if matched == 0 {
+                continue;
+            }
+            let score = matched * 100 + title_matched * 50 + occurrences.min(20) as i64;
+            let title = titles
+                .get(rel)
+                .map(|t| (*t).to_string())
+                .unwrap_or_else(|| NoteMeta::from_rel(rel).title);
+            scored.push((
+                score,
+                SearchHit {
+                    rel: rel.to_string(),
+                    title,
+                    line: idx + 1,
+                    snippet: make_snippet(line, snippet_term.unwrap_or(&terms[0])),
+                },
+            ));
+        }
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.rel.cmp(&b.1.rel))
+            .then_with(|| a.1.line.cmp(&b.1.line))
+    });
+    scored.truncate(max_hits);
+    scored.into_iter().map(|(_, hit)| hit).collect()
 }
 
 /// Clamp a snippet to ~120 chars, centred on the first query term so the match stays visible.
@@ -400,6 +488,57 @@ mod tests {
         assert_eq!(hits[0].line, 3);
         // single term still matches both lines
         assert_eq!(search_body(&n, &[("a.md".to_string(), body)], "alpha", DEFAULT_MAX_HITS).len(), 2);
+    }
+
+    #[test]
+    fn body_search_falls_back_to_any_term_when_and_has_no_hits() {
+        let n = vec![NoteMeta::from_rel("a.md"), NoteMeta::from_rel("b.md")];
+        let bodies = vec![
+            ("a.md".to_string(), "alpha only\n".to_string()),
+            ("b.md".to_string(), "beta only\n".to_string()),
+        ];
+        let hits = search_body(&n, &bodies, "alpha beta", DEFAULT_MAX_HITS);
+        assert_eq!(hits.len(), 2, "OR fallback returns both one-term lines: {hits:?}");
+        let rels: Vec<&str> = hits.iter().map(|h| h.rel.as_str()).collect();
+        assert_eq!(rels, vec!["a.md", "b.md"]);
+    }
+
+    #[test]
+    fn body_search_keeps_and_semantics_when_a_line_matches_every_term() {
+        let n = vec![NoteMeta::from_rel("a.md")];
+        let body = "alpha only\nalpha beta together\nbeta only\n".to_string();
+        let hits = search_body(&n, &[("a.md".to_string(), body)], "alpha beta", DEFAULT_MAX_HITS);
+        assert_eq!(hits.len(), 1, "a successful AND pass must not widen to OR: {hits:?}");
+        assert_eq!(hits[0].line, 2);
+    }
+
+    #[test]
+    fn body_search_or_fallback_ranks_more_terms_and_title_matches_first() {
+        let n = vec![
+            NoteMeta::from_rel("alpha.md"),
+            NoteMeta::from_rel("plain.md"),
+            NoteMeta::from_rel("zzz.md"),
+        ];
+        let bodies = vec![
+            ("alpha.md".to_string(), "alpha\n".to_string()),
+            ("plain.md".to_string(), "alpha beta\n".to_string()),
+            ("zzz.md".to_string(), "alpha\n".to_string()),
+        ];
+        let hits = search_body(&n, &bodies, "alpha beta", DEFAULT_MAX_HITS);
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        // Two matched terms beat a one-term line even when its title matches.
+        assert_eq!(hits[0].rel, "plain.md");
+        // Equal line content: the note whose title contains the term wins over one that doesn't.
+        assert_eq!(hits[1].rel, "alpha.md");
+        assert_eq!(hits[2].rel, "zzz.md");
+    }
+
+    #[test]
+    fn body_search_or_fallback_respects_max_hits() {
+        let n = vec![NoteMeta::from_rel("a.md")];
+        let body = "alpha\nbeta\nalpha beta\n".to_string();
+        let hits = search_body(&n, &[("a.md".to_string(), body)], "alpha beta", 2);
+        assert_eq!(hits.len(), 2);
     }
 
     #[test]
