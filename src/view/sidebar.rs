@@ -70,8 +70,12 @@ pub fn build(s: &AppState, k: &Kit) -> El {
         .and_then(|v| v.root.file_name())
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "Vault".into());
+    let vault_help = format!("当前 Vault：{vault_name}（点击切换）");
+    let vault_label = vault_name.clone();
     panel = panel
         .child(
+            // v0.5.0 Lane A: one compact row only. The vault button truncates its name,
+            // `+` creates a note and `⋯` holds folder/collapse/sort/refresh.
             row()
                 .key("sidebar-head")
                 .w_full()
@@ -84,15 +88,20 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .label_with(move |font, ink| {
-                            text(format!("文件 · {vault_name} ▾")).font(font).color(ink)
+                            text(format!("文件 · {vault_label} ▾"))
+                                .font(font)
+                                .color(ink)
+                                .truncate()
                         })
                         .on_press(|s: &mut AppState| s.open_vault_switcher())
                         .build(k)
-                        .key("vault-switcher-button"),
+                        .key("vault-switcher-button")
+                        .max_w(170.0)
+                        .help(vault_help),
                 )
                 .child(spacer())
                 .child(
-                    Button::new("+ 笔记")
+                    Button::new("+")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut AppState| {
@@ -100,39 +109,17 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                             s.new_note();
                         })
                         .build(k)
-                        .key("sidebar-new-note"),
+                        .key("sidebar-new-note")
+                        .help("新建笔记"),
                 )
                 .child(
-                    Button::new("文件夹")
+                    Button::new("⋯")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| s.new_folder())
+                        .on_press(|s: &mut AppState| s.open_sidebar_menu())
                         .build(k)
-                        .key("sidebar-new-folder"),
-                )
-                .child(
-                    Button::new("折叠")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| s.collapse_all_tree())
-                        .build(k)
-                        .key("sidebar-collapse-all"),
-                )
-                .child(
-                    Button::new(s.tree_sort.label())
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| s.toggle_tree_sort())
-                        .build(k)
-                        .key("sidebar-sort"),
-                )
-                .child(
-                    Button::new("⟳")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| s.refresh_vault())
-                        .build(k)
-                        .key("sidebar-refresh"),
+                        .key("sidebar-more")
+                        .help("更多：文件夹 / 折叠 / 排序 / 刷新"),
                 ),
         )
         .child(
@@ -154,8 +141,11 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                 .build(k)
                 .key("sidebar-search"),
         );
-    // #45: 查询为空且有搜索历史时，在搜索框下方展示最近搜索 chips，点击填入并搜索。
-    if s.search.query.text.trim().is_empty() && !s.search.recent_searches.is_empty() {
+    // #45 / v0.5.0: 最近搜索 chips 只在搜索框聚焦且查询为空时出现，避免常驻挤占侧栏。
+    if s.search.query.focused
+        && s.search.query.text.trim().is_empty()
+        && !s.search.recent_searches.is_empty()
+    {
         panel = panel.child(search_history_chips(s, k));
     }
     let mode_idx = if s.search.mode == SearchMode::Body { 1 } else { 0 };
@@ -168,11 +158,21 @@ pub fn build(s: &AppState, k: &Kit) -> El {
             .build(k)
             .key("search-mode"),
     );
-    // #61: the status bar has no tooltip API, so the last scan's note count + duration is shown
-    // inline here (the same text is written to `runenote.log`).
-    if let Some(summary) = s.last_scan {
+    // #61 / v0.5.0: the finished scan summary no longer sits in the sidebar forever (it is
+    // still written to `runenote.log`). Only an in-flight scan keeps a progress line here.
+    let scan_progress = s
+        .scan_session
+        .as_ref()
+        .map(|session| session.progress_label())
+        .or_else(|| {
+            // Same condition as the tree placeholder: a pending vault only matters while
+            // there is no loaded vault yet.
+            (s.vault.is_none() && s.vault_pending.is_some())
+                .then(|| "正在扫描 vault…".to_string())
+        });
+    if let Some(label) = scan_progress {
         panel = panel.child(
-            text(summary.label())
+            text(label)
                 .font(k.ty.small)
                 .color(c.text_faint)
                 .key("sidebar-scan-summary")
@@ -193,6 +193,11 @@ pub fn build(s: &AppState, k: &Kit) -> El {
         if let Some(views) = views_section(s, k) {
             content = content.child(views);
         }
+        content = content.child(section_head("文件", "sidebar-files-head", k));
+    } else if s.search.mode == SearchMode::Body {
+        content = content.child(section_head("正文搜索", "sidebar-body-head", k));
+    } else {
+        content = content.child(section_head("搜索结果", "sidebar-results-head", k));
     }
     content = content.child(inner);
     panel.child(
@@ -205,6 +210,18 @@ pub fn build(s: &AppState, k: &Kit) -> El {
             .gap(2.0)
             .child(content),
     )
+}
+
+/// v0.5.0 Lane A: a small section label so the views block, the file tree and search
+/// results read as distinct regions instead of one long list.
+fn section_head(label: &str, key: &str, k: &Kit) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .h(22.0)
+        .items_center()
+        .px(6.0)
+        .child(text(label.to_string()).font(k.ty.small).color(k.c.text_faint))
 }
 
 /// Saved virtual views + the active view's results. Returns `None` when the layout
@@ -396,7 +413,11 @@ fn tree(s: &AppState, k: &Kit, query: &str) -> El {
                         let rel = rel.clone();
                         move |s: &mut AppState, _p, _tx| s.open_note_menu(&rel)
                     })
-                    .child(text(n.title.clone()).font(k.ty.ui).color(if active { c.text_base } else { c.text_muted })),
+                    .child(
+                        text(n.title.clone())
+                            .font(if active { k.ty.ui_medium } else { k.ty.ui })
+                            .color(if active { c.text_accent } else { c.text_muted }),
+                    ),
             );
         }
         return list;
@@ -458,7 +479,7 @@ fn tree(s: &AppState, k: &Kit, query: &str) -> El {
                         .child(
                             text(title)
                                 .font(if active { k.ty.ui_medium } else { k.ty.ui })
-                                .color(if active { c.text_base } else { c.text_muted }),
+                                .color(if active { c.text_accent } else { c.text_muted }),
                         ),
                 );
             }
@@ -538,6 +559,88 @@ pub fn build_overlays(s: &AppState, k: &Kit, layer: &mut Vec<rune::El>) {
     note_menu_dialog(s, k, layer);
     move_note_dialog(s, k, layer);
     tab_menu_dialog(s, k, layer);
+    sidebar_menu_dialog(s, k, layer);
+}
+
+/// v0.5.0 Lane A: the sidebar `⋯` menu. It only routes to the existing state methods, so
+/// the old header buttons' behaviour is unchanged, just one click deeper.
+fn sidebar_menu_dialog(s: &AppState, k: &Kit, layer: &mut Vec<rune::El>) {
+    use rune_kit::{Button, ButtonVariant, ControlSize, Dialog};
+    if !s.sidebar_menu_open {
+        return;
+    }
+    let mut body = col().key("sidebar-menu").w_full().gap(6.0);
+    if let Some(summary) = s.last_scan {
+        // The idle sidebar no longer shows the scan summary; it stays one click away here.
+        body = body.child(
+            text(summary.label())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .px(6.0)
+                .key("sidebar-menu-scan"),
+        );
+    }
+    let body = body
+        .child(
+            Button::new("新建文件夹…")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    s.close_sidebar_menu();
+                    s.new_folder();
+                })
+                .build(k)
+                .key("sidebar-menu-new-folder"),
+        )
+        .child(
+            Button::new("折叠全部")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    s.close_sidebar_menu();
+                    s.collapse_all_tree();
+                })
+                .build(k)
+                .key("sidebar-menu-collapse"),
+        )
+        .child(
+            Button::new(format!("排序：{}", s.tree_sort.label()))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    s.close_sidebar_menu();
+                    s.toggle_tree_sort();
+                })
+                .build(k)
+                .key("sidebar-menu-sort"),
+        )
+        .child(
+            Button::new("刷新 Vault")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    s.close_sidebar_menu();
+                    s.refresh_vault();
+                })
+                .build(k)
+                .key("sidebar-menu-refresh"),
+        )
+        .child(
+            Button::new("取消")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.close_sidebar_menu())
+                .build(k)
+                .key("sidebar-menu-cancel"),
+        );
+    Dialog::new("sidebar-menu", "侧栏操作")
+        .open(true)
+        .width(260.0)
+        .height(280.0)
+        .body_padded(true)
+        .on_close(|s: &mut AppState| s.close_sidebar_menu())
+        .child(body)
+        .build(k, layer);
 }
 
 fn note_menu_dialog(s: &AppState, k: &Kit, layer: &mut Vec<rune::El>) {
@@ -828,9 +931,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // #69/#61: finishing clears the progress line and leaves the scan summary + tree behind.
+    // #69/#61 + v0.5.0: finishing clears the progress line; the summary no longer stays
+    // in the sidebar when idle (it still goes to `runenote.log`), and the tree appears.
     #[test]
-    fn finished_scan_clears_progress_and_shows_the_summary() {
+    fn finished_scan_clears_progress_and_hides_the_summary() {
         let (root, mut rt) = runtime("scan-done", true, None);
         rt.update(|s, _| {
             let path = s.vault_pending.clone().unwrap();
@@ -839,10 +943,13 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("vault-scanning").is_none(), "progress disappears once the vault is loaded");
-        let summary = element_text(&rt, "sidebar-scan-summary");
-        assert!(summary.starts_with("扫描 3 条 · "), "{summary}");
-        assert!(summary.ends_with(" ms"), "{summary}");
+        assert!(
+            rt.find("sidebar-scan-summary").is_none(),
+            "an idle sidebar no longer shows the last scan summary"
+        );
+        assert!(rt.state.last_scan.is_some(), "the summary is still recorded for the log");
         assert!(rt.find("tree-note-a.md").is_some());
+        assert!(rt.find("sidebar-files-head").is_some(), "the file tree has a section header");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -886,15 +993,16 @@ mod tests {
         (root, rt)
     }
 
-    // #46: the header button folds every folder; root rows stay and clicking re-expands.
+    // #46 / v0.5.0: 折叠全部 lives in the `⋯` menu; root rows stay and clicking re-expands.
     #[test]
     fn collapse_all_button_folds_and_reopens_the_tree() {
         let (root, mut rt) = nested_runtime("collapse-button");
-        assert!(rt.find("sidebar-collapse-all").is_some());
         assert!(rt.find("tree-dir-文件夹").is_some());
         assert!(rt.find("tree-note-文件夹/嵌套.md").is_some(), "top-level folder starts expanded");
 
-        rt.click("sidebar-collapse-all");
+        rt.click("sidebar-more");
+        rt.frame(0.0);
+        rt.click("sidebar-menu-collapse");
         rt.frame(0.0);
         assert!(rt.find("tree-dir-文件夹").is_some(), "root folder remains visible");
         assert!(rt.find("tree-note-a.md").is_some(), "root note remains visible");
@@ -934,16 +1042,41 @@ mod tests {
     fn vault_header_button_opens_the_vault_switcher() {
         let (root, mut rt) = runtime("vault-header", false, None);
         assert!(rt.find("vault-switcher-button").is_some());
-        // 标题变按钮后，头部其余按钮仍然可见可点（没被挤出 260px 侧栏）。
-        let before = rt.state.tree_sort;
-        rt.click("sidebar-sort");
-        rt.frame(0.0);
-        assert_ne!(rt.state.tree_sort, before, "sidebar-sort stays clickable");
+        assert!(rt.find("sidebar-more").is_some(), "the overflow menu sits on the first row");
         assert!(!rt.state.vault_switcher_open);
         rt.click("vault-switcher-button");
         rt.frame(0.0);
         assert!(rt.state.vault_switcher_open);
         assert!(rt.find("vault-switcher-dialog").is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v0.5.0 Lane A: the `⋯` menu holds folder/collapse/sort/refresh and runs the same
+    // state methods the old header buttons called.
+    #[test]
+    fn sidebar_more_menu_runs_actions_and_closes() {
+        let (root, mut rt) = nested_runtime("more-menu");
+        let before = rt.state.tree_sort;
+        rt.click("sidebar-more");
+        rt.frame(0.0);
+        assert!(rt.state.sidebar_menu_open);
+        assert!(rt.find("sidebar-menu-new-folder").is_some());
+        assert!(rt.find("sidebar-menu-collapse").is_some());
+        assert!(rt.find("sidebar-menu-sort").is_some());
+        assert!(rt.find("sidebar-menu-refresh").is_some());
+
+        rt.click("sidebar-menu-sort");
+        rt.frame(0.0);
+        assert_ne!(rt.state.tree_sort, before, "the menu item really reorders the tree");
+        assert!(!rt.state.sidebar_menu_open, "the menu closes after an action");
+        assert!(rt.find("sidebar-menu-sort").is_none());
+
+        // Collapse from the menu folds the nested folder like the old button did.
+        rt.click("sidebar-more");
+        rt.frame(0.0);
+        rt.click("sidebar-menu-collapse");
+        rt.frame(0.0);
+        assert!(rt.find("tree-note-文件夹/嵌套.md").is_none());
         let _ = fs::remove_dir_all(&root);
     }
 

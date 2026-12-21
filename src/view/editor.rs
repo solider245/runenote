@@ -852,6 +852,37 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // v0.5.0 Lane A: a long title and a long path shrink/ellipsize, but the header actions
+    // stay in the rendered tree instead of being pushed out.
+    #[test]
+    fn long_title_and_path_keep_header_actions() {
+        use std::fs;
+        use rune::{Env, Runtime};
+        let root = std::env::temp_dir()
+            .join(format!("runenote-editor-header-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let dir = "一个非常非常深的目录层级用来把路径撑得特别长";
+        fs::create_dir_all(vault.join(dir)).unwrap();
+        let rel = format!("{dir}/这是一篇标题特别特别长的笔记用来测试头部会不会把按钮挤掉.md");
+        fs::write(vault.join(&rel), "# hi\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        crate::state::save_config(&app_dir, &crate::state::Config::default()).unwrap();
+        let mut state = AppState::setup(app_dir, Some(vault));
+        state.open_note(&rel);
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("editor-header").is_some());
+        assert!(rt.find("active-title").is_some());
+        assert!(rt.find("active-path").is_some());
+        assert!(rt.find("editor-rename").is_some(), "rename stays visible next to a long title");
+        assert!(rt.find("editor-delete").is_some());
+        assert!(rt.find("mode-toggle").is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // L1: the editor field menu only grows selection actions when text is selected.
     #[test]
     fn selection_field_menu_only_adds_actions_with_a_selection() {
