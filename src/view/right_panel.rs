@@ -8,7 +8,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, CopyButton, Kit, Markdown, Se
 
 use crate::ai_confirm::{ApplyKind, DiffKind};
 use crate::links::{MAX_RELATED, RelatedNote, RelatedSource};
-use crate::state::{AiSearchScope, AppState, EditorMode, RightTab};
+use crate::state::{AiSearchScope, AppState, EditorMode, RightTab, SettingsSection};
 use crate::vault;
 
 /// Smallest width the panel is drawn at, whatever the layout preset says.
@@ -186,14 +186,7 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
         .active_tab()
         .is_some_and(|tab| s.editor_tab == Some(tab.id) && tab.mode == EditorMode::Edit);
     if s.ai.messages.is_empty() {
-        messages = messages.child(
-            text("选择上方动作，或在下方输入问题。AI 只会返回文本，不会修改文件。")
-                .font(k.ty.small)
-                .color(c.text_muted)
-                .wrap()
-                .wrap_anywhere()
-                .px(4.0),
-        );
+        messages = messages.child(ai_empty_card(s, k));
     }
     for (i, m) in s.ai.messages.iter().enumerate() {
         if m.error {
@@ -605,6 +598,86 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
         panel = panel.child(card);
     }
     panel.child(input_row)
+}
+
+/// Empty-conversation guidance (v0.5.0, #6): an unconfigured AI gets a Settings CTA,
+/// a configured one gets the same actions as quick buttons plus a takeover entry.
+/// Every button routes through the existing staging/confirmation entry points.
+fn ai_empty_card(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let mut card = col()
+        .key("ai-empty")
+        .w_full()
+        .gap(6.0)
+        .px(8.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(c.layer_02);
+    if !s.ai_chat_ready() {
+        return card
+            .child(
+                text("AI 未配置")
+                    .font(k.ty.ui_medium)
+                    .color(c.text_base)
+                    .key("ai-empty-title"),
+            )
+            .child(
+                text("填好 Base URL、API Key 与模型后就能在这里对话。")
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .wrap()
+                    .wrap_anywhere(),
+            )
+            .child(
+                Button::new("去设置 AI")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| {
+                        s.settings_open = true;
+                        s.settings_section = SettingsSection::Ai;
+                    })
+                    .build(k)
+                    .key("ai-empty-settings"),
+            );
+    }
+    card = card
+        .child(
+            text("可以这样用 AI")
+                .font(k.ty.ui_medium)
+                .color(c.text_base)
+                .key("ai-empty-title"),
+        )
+        .child(
+            text("快捷动作只会准备请求，发送和写回都要你确认。")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap()
+                .wrap_anywhere(),
+        );
+    let action = |key: &str, label: &str, press: fn(&mut AppState)| -> El {
+        Button::new(label)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(press)
+            .build(k)
+            .key(key)
+    };
+    card.child(
+        row()
+            .w_full()
+            .gap(4.0)
+            .items_center()
+            .child(action("ai-quick-summarize", "总结当前笔记", |s| {
+                s.stage_ai_summarize();
+            }))
+            .child(action("ai-quick-check", "检查笔记", |s| s.send_ai_check_note()))
+            .child(action("ai-quick-rewrite", "改写当前笔记", |s| {
+                s.stage_ai_rewrite();
+            })),
+    )
+    .child(action("ai-quick-takeover", "让 AI 接管当前笔记", |s| {
+        s.begin_ai_takeover();
+    }))
 }
 
 /// Pre-send confirmation card (`ai-pending-send` / `ai-pending-cancel`).
@@ -2122,3 +2195,77 @@ mod tests {
     }
 }
 
+
+/// v0.5.0 (#6): the empty AI conversation offers a Settings CTA or the quick actions.
+#[cfg(test)]
+mod ai_empty_tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use rune::{Env, Runtime};
+
+    use crate::state::{AppState, Config, RightTab, SettingsSection};
+
+    fn runtime(name: &str) -> (PathBuf, Runtime<AppState>) {
+        let root =
+            std::env::temp_dir().join(format!("runenote-ai-empty-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("a.md"), "# A\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        crate::state::save_config(&app_dir, &Config::default()).unwrap();
+        let state = AppState::setup(app_dir, Some(vault));
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        (root, rt)
+    }
+
+    #[test]
+    fn empty_ai_panel_offers_settings_cta_or_quick_actions() {
+        let (root, mut rt) = runtime("cta");
+        rt.update(|s, _| {
+            s.right_tab = RightTab::Ai;
+            s.ai.messages.clear();
+            s.config.ai.base_url = String::new();
+            s.config.ai.model = String::new();
+        });
+        rt.frame(0.0);
+        assert!(rt.find("ai-empty-settings").is_some(), "unconfigured → Settings CTA");
+        assert!(rt.find("ai-quick-takeover").is_none());
+
+        rt.update(|s, _| {
+            s.config.ai.base_url = "http://127.0.0.1:3435/v1".into();
+            s.config.ai.model = "chat-model".into();
+        });
+        rt.frame(0.0);
+        assert!(rt.find("ai-empty-settings").is_none());
+        for key in ["ai-quick-summarize", "ai-quick-check", "ai-quick-rewrite", "ai-quick-takeover"] {
+            assert!(rt.find(key).is_some(), "configured → {key}");
+        }
+
+        // Once a conversation exists the empty card is gone.
+        rt.update(|s, _| s.ai.messages.push(crate::ai::AiMessage::user("hi")));
+        rt.frame(0.0);
+        assert!(rt.find("ai-quick-takeover").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_cta_opens_the_ai_section() {
+        let (root, mut rt) = runtime("cta-click");
+        rt.update(|s, _| {
+            s.right_tab = RightTab::Ai;
+            s.settings_open = false;
+            s.config.ai.base_url = String::new();
+            s.config.ai.model = String::new();
+        });
+        rt.frame(0.0);
+        rt.click("ai-empty-settings");
+        rt.frame(0.0);
+        assert!(rt.state.settings_open);
+        assert_eq!(rt.state.settings_section, SettingsSection::Ai);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

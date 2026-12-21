@@ -4,6 +4,7 @@
 pub mod editor;
 pub mod icons;
 pub mod mcp_view;
+pub mod onboarding;
 pub mod palette;
 pub mod right_panel;
 pub mod settings;
@@ -22,6 +23,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let k = theme::kit_for(dark);
     let c = &k.c;
     let mut layer: Vec<El> = Vec::new();
+    // First-run guide sits under the other overlays so 「切换 Vault」 / 设置 opened from it
+    // stay on top.
+    onboarding::build_overlays(s, &k, &mut layer);
     palette::build_overlays(s, &k, &mut layer);
     editor::build_overlays(s, &k, &mut layer);
     mcp_view::build_overlays(s, &k, &mut layer);

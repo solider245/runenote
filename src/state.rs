@@ -691,6 +691,10 @@ pub struct Config {
     /// v0.3.8: 最近使用的 Vault（规范化绝对路径，最新在前、去重、上限
     /// [`RECENT_VAULTS_LEN`]）；旧 config.json 没有这一项时从空列表开始。
     pub recent_vaults: Vec<String>,
+    /// v0.5.0 首次引导是否已跳过/完成。旧 config.json 没有这一项时 serde 默认
+    /// `false`：老用户启动会看到一次引导，跳过/完成后写回 `true`，不再弹出。
+    /// 引导状态只落 `config.json`，从不写 vault。
+    pub onboarding_done: bool,
 }
 
 /// Editor font presets offered in Settings → General (small, default, large, extra large).
@@ -728,6 +732,7 @@ impl Default for Config {
             editor_line_height: 17.5,
             last_note: None,
             recent_vaults: Vec::new(),
+            onboarding_done: false,
         }
     }
 }
@@ -2777,6 +2782,15 @@ pub struct AppState {
     /// 设置对话框内「恢复此分区默认」首次点击后置 `true`，由 `poll` 转为
     /// `settings_reset_until`（view 写不出帧时间 t，故拆两步）。
     pub settings_reset_arm: bool,
+    /// v0.5.0 首次引导弹窗：启动时 `!config.onboarding_done` 则为 `true`；命令面板
+    /// `onboarding` 可随时重新打开（step 归零）。
+    pub onboarding_open: bool,
+    /// 当前引导步骤：0 = Vault，1 = AI，2 = 开始。
+    pub onboarding_step: u8,
+    /// 引导 AI 表单的三个草稿字段（点「保存并下一步」才写进 `config.ai`）。
+    pub onboarding_ai_base: TextEdit,
+    pub onboarding_ai_key: TextEdit,
+    pub onboarding_ai_model: TextEdit,
 }
 
 /// #49: 把笔记首行 `# 标题` 转成一个安全的文件名 slug：保留字母、数字、中日韩
@@ -2928,6 +2942,13 @@ impl AppState {
         let right_width = config.right_width.max(160.0);
         // scan once at startup; focus/settings refresh through `reload_plugins`.
         let plugins = crate::plugins::scan_plugins(&app_dir);
+        // v0.5.0: 新装或旧 config.json（缺字段 → serde 默认 false）启动时弹一次引导。
+        // 只在真实 GUI 启动路径（`setup_shell`）弹：headless 的 `setup`（capture、场景渲染、
+        // 全部验收测试）保持安静，否则一个模态引导会抢走这些测试的点击与焦点。
+        let onboarding_open = defer_vault && !config.onboarding_done;
+        let onboarding_ai_base = TextEdit::new(&config.ai.base_url);
+        let onboarding_ai_key = TextEdit::new(&config.ai.api_key);
+        let onboarding_ai_model = TextEdit::new(&config.ai.model);
         let mut s = AppState {
             app_dir,
             theme: config.theme,
@@ -3052,6 +3073,11 @@ impl AppState {
             settings_reset_section: None,
             settings_reset_until: None,
             settings_reset_arm: false,
+            onboarding_open,
+            onboarding_step: 0,
+            onboarding_ai_base,
+            onboarding_ai_key,
+            onboarding_ai_model,
         };
         // v0.4.0: the three built-in layouts + `app_dir/layouts.json` overrides. A missing
         // file falls back to the built-ins, migrated from the legacy left/right widths.
@@ -7243,8 +7269,138 @@ impl AppState {
                 Some(rel) => self.open_move_note(&rel),
                 None => self.set_toast("没有打开的笔记"),
             },
+            "onboarding" => self.open_onboarding(),
+            "ai-takeover" => {
+                self.begin_ai_takeover();
+            }
             _ => {}
         }
+    }
+}
+
+/// Highest onboarding step index (0 = Vault, 1 = AI, 2 = 开始).
+pub const ONBOARDING_LAST_STEP: u8 = 2;
+
+/// v0.5.0: prompt pre-filled by 「AI 接管当前笔记」. Editable and never sent automatically.
+pub const AI_TAKEOVER_PROMPT: &str =
+    "请先阅读当前笔记，总结要点并给出可继续补充的建议；不要直接修改文件。";
+
+/// v0.5.0 onboarding + AI takeover state helpers. The onboarding only ever writes
+/// `config.json`; nothing here touches the vault (except the explicit 「写一篇笔记」).
+impl AppState {
+    /// Whether the chat role has enough configuration to send a request (model + base URL;
+    /// a local gateway may legitimately run without a key, same rule as `send_ai_request`).
+    pub fn ai_chat_ready(&self) -> bool {
+        self.config.ai.role(crate::ai_config::AiRole::Chat).is_enabled()
+    }
+
+    /// (Re)open the first-run guide at step 0 with the AI form seeded from `config.ai`.
+    pub fn open_onboarding(&mut self) {
+        self.onboarding_step = 0;
+        self.onboarding_ai_base = TextEdit::new(&self.config.ai.base_url);
+        self.onboarding_ai_key = TextEdit::new(&self.config.ai.api_key);
+        self.onboarding_ai_model = TextEdit::new(&self.config.ai.model);
+        self.onboarding_open = true;
+    }
+
+    /// Skip or finish the guide: close it, remember it in `config.json` (never the vault)
+    /// and persist so it does not pop up again on the next start.
+    pub fn finish_onboarding(&mut self) {
+        self.onboarding_open = false;
+        self.onboarding_step = 0;
+        self.config.onboarding_done = true;
+        self.persist_config();
+    }
+
+    pub fn onboarding_next(&mut self) {
+        if self.onboarding_step < ONBOARDING_LAST_STEP {
+            self.onboarding_step += 1;
+        }
+    }
+
+    pub fn onboarding_back(&mut self) {
+        self.onboarding_step = self.onboarding_step.saturating_sub(1);
+    }
+
+    /// 「保存并下一步」: copy the three AI drafts into `config.ai`, keep the Settings form
+    /// in sync and persist. Nothing is written to the vault.
+    pub fn onboarding_save_ai(&mut self) {
+        self.config.ai.base_url = self.onboarding_ai_base.text.trim().to_string();
+        self.config.ai.api_key = self.onboarding_ai_key.text.trim().to_string();
+        self.config.ai.model = self.onboarding_ai_model.text.trim().to_string();
+        self.edits.ai_base_url = TextEdit::new(&self.config.ai.base_url);
+        self.edits.ai_api_key = TextEdit::new(&self.config.ai.api_key);
+        self.edits.ai_model = TextEdit::new(&self.config.ai.model);
+        self.persist_config();
+        self.set_toast("AI 配置已保存");
+        self.onboarding_next();
+    }
+
+    /// 「稍后配置」: advance without touching `config.ai`.
+    pub fn onboarding_skip_ai(&mut self) {
+        self.onboarding_next();
+    }
+
+    /// Run the connection test against the AI form drafts without committing them:
+    /// the values are put in `config.ai` only for the duration of `start_ai_test`
+    /// (which clones the base URL and key before spawning) and then restored.
+    pub fn onboarding_test_ai(&mut self) {
+        let base = self.onboarding_ai_base.text.trim().to_string();
+        if base.is_empty() {
+            self.set_toast("先填 Base URL 再测试");
+            return;
+        }
+        let saved_base = self.config.ai.base_url.clone();
+        let saved_key = self.config.ai.api_key.clone();
+        self.config.ai.base_url = base;
+        self.config.ai.api_key = self.onboarding_ai_key.text.trim().to_string();
+        self.start_ai_test();
+        self.config.ai.base_url = saved_base;
+        self.config.ai.api_key = saved_key;
+    }
+
+    /// Step 3 「写一篇笔记」.
+    pub fn onboarding_start_note(&mut self) {
+        if self.new_note().is_some() {
+            self.finish_onboarding();
+        }
+    }
+
+    /// Step 3 「从剪贴板新建」: arm the existing async clipboard path and close the guide.
+    pub fn onboarding_start_clipboard(&mut self) {
+        self.clipboard_new_pending = true;
+        self.finish_onboarding();
+    }
+
+    /// Step 3 「让 AI 接管当前笔记」: only closes the guide when the takeover actually
+    /// started (a missing note / unconfigured AI keeps the guide open with its toast).
+    pub fn onboarding_start_takeover(&mut self) {
+        if self.begin_ai_takeover() {
+            self.finish_onboarding();
+        }
+    }
+
+    /// Put the takeover prompt in the AI box for the active note. Never sends a request
+    /// and never writes a file: it only switches panels and pre-fills editable text.
+    /// Returns false (with a toast / Settings CTA) when there is nothing to take over.
+    pub fn begin_ai_takeover(&mut self) -> bool {
+        if self.active_tab.is_none() {
+            self.set_toast("先打开一篇笔记，再让 AI 接管");
+            return false;
+        }
+        if !self.ai_chat_ready() {
+            self.set_toast("AI 未配置：先去设置 → AI 填好地址与模型");
+            self.settings_open = true;
+            self.settings_section = SettingsSection::Ai;
+            return false;
+        }
+        self.view = View::Notes;
+        self.right_tab = RightTab::Ai;
+        self.ai.include_note = true;
+        self.ai.input = TextEdit::new(AI_TAKEOVER_PROMPT);
+        self.ai.input.focused = true;
+        self.set_toast("已把接管提示词放进 AI 输入框（不会自动发送）");
+        true
     }
 }
 
@@ -7304,7 +7460,9 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("toggle-mode", "切换编辑/预览", "⌘E"),
     ("toggle-theme", "切换主题", ""),
     ("open-settings", "打开设置", "⌘,"),
+    ("onboarding", "首次引导 / 使用引导", ""),
     ("ai-panel", "AI 面板", ""),
+    ("ai-takeover", "AI 接管当前笔记", ""),
     ("mcp", "MCP 管理器", ""),
     ("skills", "Skill 管理器", ""),
     ("refresh", "刷新 vault", ""),
@@ -12867,6 +13025,196 @@ mod multi_note_p1_tests {
         assert!(s.confirm_cross_apply());
         assert_eq!(fs::read_to_string(vault_dir.join("b.md")).unwrap(), "# B\n\n改后\n");
         assert_eq!(s.clipboard_copy, None);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// v0.5.0 first-run guide + AI takeover: config persistence, step navigation and the
+/// "never writes the vault / never sends a request" guarantees.
+#[cfg(test)]
+mod onboarding_state_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("runenote-onboarding-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// App dir + one-note vault, set up through the normal `AppState::setup` path.
+    fn state_with_vault(name: &str) -> (PathBuf, AppState) {
+        state_with_vault_inner(name, false)
+    }
+
+    /// Same, through the real GUI startup path (`setup_shell`, scans deferred then flushed):
+    /// only that path auto-opens the first-run guide.
+    fn state_with_vault_shell(name: &str) -> (PathBuf, AppState) {
+        state_with_vault_inner(name, true)
+    }
+
+    fn state_with_vault_inner(name: &str, shell: bool) -> (PathBuf, AppState) {
+        let root = tmp(name);
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(vault_dir.join("a.md"), "# A\n\n原文\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let s = if shell {
+            let mut s = AppState::setup_shell(app_dir, Some(vault_dir));
+            s.flush_pending_vault();
+            s
+        } else {
+            AppState::setup(app_dir, Some(vault_dir))
+        };
+        (root, s)
+    }
+
+    /// Every file under `dir` (relative name + bytes), for "nothing was written" checks.
+    fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let rel = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                for (name, bytes) in snapshot(&path) {
+                    out.push((format!("{rel}/{name}"), bytes));
+                }
+            } else {
+                out.push((rel, fs::read(&path).unwrap()));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn fresh_config_opens_the_guide_and_finishing_persists() {
+        let (root, mut s) = state_with_vault_shell("fresh");
+        assert!(s.onboarding_open, "a brand-new install shows the guide");
+        assert!(!s.config.onboarding_done);
+        s.finish_onboarding();
+        assert!(!s.onboarding_open);
+        assert!(s.config.onboarding_done);
+        assert!(load_config(&s.app_dir).onboarding_done, "skip/finish is persisted");
+        let vault = s.vault.as_ref().unwrap().root.clone();
+        let mut reloaded = AppState::setup_shell(s.app_dir.clone(), Some(vault));
+        reloaded.flush_pending_vault();
+        assert!(!reloaded.onboarding_open, "the next start does not show it again");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // An old config.json has no `onboarding_done`: it shows the guide once, then the
+    // persisted `true` keeps it away.
+    #[test]
+    fn old_config_without_onboarding_field_shows_the_guide_once() {
+        let root = tmp("old-config");
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(config_path(&app_dir), r#"{"theme":"Dark"}"#).unwrap();
+        let mut s = AppState::setup_shell(app_dir.clone(), Some(vault.clone()));
+        s.flush_pending_vault();
+        assert!(s.onboarding_open, "missing field deserializes to false → one-time guide");
+        s.finish_onboarding();
+        let mut reloaded = AppState::setup_shell(app_dir, Some(vault));
+        reloaded.flush_pending_vault();
+        assert!(!reloaded.onboarding_open);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn step_navigation_and_ai_form_save_or_skip_never_touch_the_vault() {
+        let (root, mut s) = state_with_vault("ai-form");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        let before = snapshot(&vault_dir);
+        let original_ai = s.config.ai.clone();
+
+        assert_eq!(s.onboarding_step, 0);
+        s.onboarding_next();
+        assert_eq!(s.onboarding_step, 1);
+        s.onboarding_ai_base = TextEdit::new(" http://127.0.0.1:3435/v1 ");
+        s.onboarding_ai_key = TextEdit::new("sk-test");
+        s.onboarding_ai_model = TextEdit::new("chat-model");
+        s.onboarding_save_ai();
+        assert_eq!(s.onboarding_step, 2, "saving advances");
+        assert_eq!(s.config.ai.base_url, "http://127.0.0.1:3435/v1", "drafts are trimmed");
+        assert_eq!(s.config.ai.model, "chat-model");
+        assert_eq!(load_config(&s.app_dir).ai.model, "chat-model", "saved to config.json");
+
+        // 「稍后配置」 advances without leaking the draft into config.
+        s.onboarding_back();
+        assert_eq!(s.onboarding_step, 1);
+        s.onboarding_ai_model = TextEdit::new("draft-only");
+        s.onboarding_skip_ai();
+        assert_eq!(s.onboarding_step, 2);
+        assert_eq!(s.config.ai.model, "chat-model");
+
+        // `back` saturates at 0 instead of underflowing.
+        s.onboarding_back();
+        s.onboarding_back();
+        s.onboarding_back();
+        assert_eq!(s.onboarding_step, 0);
+
+        assert_eq!(snapshot(&vault_dir), before, "the guide never writes the vault");
+        assert_ne!(s.config.ai.model, original_ai.model);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn takeover_prefills_the_prompt_without_sending_or_writing() {
+        let (root, mut s) = state_with_vault("takeover");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        s.open_note("a.md");
+        s.config.ai.base_url = "http://127.0.0.1:3435/v1".into();
+        s.config.ai.model = "chat-model".into();
+        let before = fs::read_to_string(vault_dir.join("a.md")).unwrap();
+
+        assert!(s.begin_ai_takeover());
+        assert_eq!(s.right_tab, RightTab::Ai);
+        assert_eq!(s.view, View::Notes);
+        assert!(s.ai.include_note);
+        assert_eq!(s.ai.input.text, AI_TAKEOVER_PROMPT);
+        assert!(s.ai.input.focused);
+        assert!(s.ai.messages.is_empty(), "nothing is sent");
+        assert!(s.ai_pending.is_none());
+        assert_eq!(fs::read_to_string(vault_dir.join("a.md")).unwrap(), before, "no file write");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn takeover_without_a_note_or_ai_config_is_safe() {
+        let (root, mut s) = state_with_vault("takeover-guard");
+        // No active tab (the startup scan opens a note, so clear it explicitly).
+        s.tabs.clear();
+        s.active_tab = None;
+        assert!(!s.begin_ai_takeover());
+        assert!(s.ai.messages.is_empty());
+        assert!(s.toast.as_deref().unwrap_or("").contains("先打开"));
+
+        // Note open, AI unconfigured: Settings → AI opens, nothing is sent.
+        s.open_note("a.md");
+        s.config.ai.base_url = String::new();
+        s.config.ai.model = String::new();
+        assert!(!s.begin_ai_takeover());
+        assert!(s.settings_open);
+        assert_eq!(s.settings_section, SettingsSection::Ai);
+        assert!(s.ai.messages.is_empty());
+        assert!(s.ai.input.text.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn onboarding_and_takeover_commands_are_registered() {
+        let (root, mut s) = state_with_vault("commands");
+        s.finish_onboarding();
+        s.run_command("onboarding");
+        assert!(s.onboarding_open, "the palette command reopens the guide");
+        assert_eq!(s.onboarding_step, 0);
+        let ids: Vec<&str> = COMMANDS.iter().map(|(id, _, _)| *id).collect();
+        assert!(ids.contains(&"onboarding"));
+        assert!(ids.contains(&"ai-takeover"));
         let _ = fs::remove_dir_all(&root);
     }
 }
