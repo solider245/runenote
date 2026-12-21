@@ -6,5 +6,5 @@
 - **首次引导 + AI 接管**：首次启动三步引导（Vault → AI 配置，可跳过/测试 → 写笔记 / 剪贴板新建 / 让 AI 接管当前笔记），只写 `config.json` 不写 vault；AI 接管只打开面板、附当前笔记、预填可编辑提示词，**不自动发请求、不写文件**；AI 面板空对话给出总结/检查/改写/接管快捷动作。
 - **打开新笔记首帧优化**：`open_note`/`switch_tab` 阶段计时日志（>16ms 写 `runenote.log`）；`last_note` 改 1 秒防抖落盘（关闭仍立即保存）；`note_mtime` 二分查找；链接图后台读每 128 篇让出 2ms；2k 库连开 20 篇 debug p50 36µs / max 150µs，期间 config 写入 0 次。
 - **同时带入**：Windows 快捷方式 `icon.ico` 图标修复；多笔记 P1（自动附相关笔记、当前文件夹范围、检索预算进 Settings、跨笔记改写 diff 确认）。
-- **验证**：1035 passed / 8 ignored；check 0 warnings；acceptance 全绿（323 秒）；guardrails OK。
+- **验证**：1035 passed / 8 ignored；check 0 warnings；acceptance 全绿（364 秒，含冷编译；热态 323 秒）；guardrails OK。
 - **已知限制**：455KB 切编辑首帧仍来自 Rune TextArea 全量 shaping/layout；正文搜索仍线性扫描（已去分配与 stat）；多笔记 P1 检索仍关键词 AND，跨笔记改写整篇替换粒度；SMB 大库首次链接图构建仍会扫全库（后台、小批让出）。

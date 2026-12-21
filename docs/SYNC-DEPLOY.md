@@ -487,3 +487,12 @@ hub-restore-drill.sh [--host HOST|--local] [--archive PATH] [--backup-dir DIR]
 - 三端 **0.4.3**（current=0.4.3 / previous=0.4.2；官方 sha 与 `--version` 通过；AI 三槽位配置保留；未强杀运行中的 GUI，下次启动即新版本）。
 - 新 exe 在 `wow` 冒烟全 PASS（`SUMMARY|fail=0`）：`--version`、`check-note`、`layout`、`mcp-observe`（8 tools / write denied）、`mcp-allow-all`（write ok）。
 - 代码内容：Agent 工具 + `mcp-serve` v1（8 工具、默认 observe、base_sha 乐观锁、原子写 0600、脱敏审计、256KiB/8MiB 限额）；性能第二轮与遗留收口（侧栏树/语义缓存/AI 长回复/find/preview key 等，995 passed / 8 ignored，acceptance 247 秒）。
+
+### 8.17 2026-12-21 23:5x 状态（v0.5.0 日常顺手）
+
+- 发布：tag `v0.5.0`（`a525699`，commit `1f5d20e`）；Release run `50833785907` success；assets sha Linux `7bf0e84949065358438fb783b9eb58110b44322b60b921b8105302c1883d34d1` / mac `d972cd94ecb30bfaae614eb63064121f61b82d29c37e90e4c7c26b64aba9228c` / Windows `b200bdadd021f241fe3cc4f39cea1e35c7a2af0e6853b413a5fbf23acdde2309`；`check_release_assets.sh 0.5.0` 全过；R2 `runenote-release` 5 对象同步，`latest.json` 回读 sha `74b0b0480e8150562cdfa94436eb4ab798c852b15829c8f5b5ecb2d2489e99ca` 一致。
+- Hub **0.5.0**（旧二进制 `/vol2/1000/runenote-hub/bin/runenote.bak-20261221-234842`；health notes8033/seq8044/version0.5.0，数据未动）。
+- omarchy / macmini / P16 / wow 均 **0.5.0**（current=0.5.0 / previous=0.4.3；官方 sha 与 `--version` 通过；配置/图标保留；未强杀运行中的 GUI，下次启动即新版本；wow 应用也同步更新）。
+- 新 exe 在 `wow` 冒烟 5/5 PASS（`SUMMARY|fail=0`）：`version` 0.5.0（376ms）、`check-note`（165ms，files=3）、`layout`（49ms）、`mcp-observe`（160ms，8 tools / write denied）、`mcp-allow-all`（52ms，write ok）。
+- 验证：1035 passed / 8 ignored；check 0 warnings；acceptance 绿（364 秒，含冷编译；热态 323 秒）；guardrails OK。
+- 代码内容：v0.5.0 六项（侧栏降噪、长标题/标签溢出、设置中心/直达、首次引导/AI 接管、打开新笔记首帧性能、图标修复）+ 多笔记 P1。

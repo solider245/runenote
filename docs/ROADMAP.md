@@ -1,8 +1,8 @@
 # RuneNote 总路线（ROADMAP）
 
 本文固化 RuneNote 的产品与技术路线，供 AI 与维护者参考；与 `CHANGELOG.md` 保持一致，以仓库现状为准。
-已发布基线：**v0.4.3**（2026-12-21，tag `ef42854`；Agent 工具 + `mcp-serve` v1、多笔记 P1、性能两轮收口）。
-当前 main：**v0.5.0「日常顺手」已实现并通过验收（未发版）**（2026-12-21，1035 passed / 8 ignored；acceptance 323 秒；任务书 `docs/PLAN-v0.5.0-usability-2026-12-21.md`）。
+已发布基线：**v0.5.0「日常顺手」**（2026-12-21，tag `a525699`；六项日常顺手 + Windows 图标修复 + 多笔记 P1；1035 passed / 8 ignored）。
+当前 main：**v0.5.0 已发布并落机**（Release run `50833785907`；Hub + omarchy/macmini/P16/wow 均 0.5.0；wow 冒烟 5/5 PASS；acceptance 364 秒；任务书 `docs/PLAN-v0.5.0-usability-2026-12-21.md`）。
 
 ## 总路线
 
@@ -48,10 +48,11 @@
 - 发布有校验（`checksums.txt` + `latest.json`），三端更新 E2E，About 页可切换/回滚已下载版本（`bin/current` / `bin/previous` / `bin/ignored`）；
 - 机器改动有台账（EdgeEver 台账）；发布前有回退点（tag + 记录的前一 commit）。
 
-**当前状态（v0.4.3）**
-- v0.4.3：995 passed / 8 ignored；acceptance 247 秒；v0.4.3 三端与 Hub 已落机（tag `ef42854`，Release run `50763828695`）；v0.5.0（main 未发版）：**1035 passed / 8 ignored**、acceptance 323 秒、guardrails OK；
-- 测试基线随 v0.5.0 提高，验收脚本必须覆盖新增的 UI/引导/打开性能测试；
-- 发布回退点：`rollback/pre-v0.5.0-20261221`（v0.5.0 发布前打）。
+**当前状态（v0.5.0）**
+- v0.5.0：**1035 passed / 8 ignored**；acceptance 364 秒（热态 323 秒）；check 0 warnings；guardrails OK；tag `a525699`（commit `1f5d20e`）；Release run `50833785907` success；Hub + omarchy/macmini/P16/wow 已落机（Hub health notes8033/seq8044/version0.5.0；wow-smoke 5/5 PASS）；
+- v0.4.3：995 passed / 8 ignored；acceptance 247 秒；tag `ef42854`，Release run `50763828695`；
+- 测试基线已提高；验收脚本覆盖新增的 UI/引导/打开性能测试；
+- 发布回退点：`rollback/pre-v0.5.0-20261221`（v0.5.0 发布前打）；v0.5.0 已发布可回滚至 0.4.3（各端 `previous=0.4.3`，Hub 旧二进制 `bin/runenote.bak-20261221-234842`）。
 
 ## v0.5.0「日常顺手」范围（2026-12-21）
 
