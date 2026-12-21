@@ -10,6 +10,8 @@
 - 验收（2026-12-22 02:3x）：`cargo check --bin runenote --tests` 0 warnings；全量 **1046 passed / 8 ignored**（v0.5.0 基线 1035；引导 v2 +3，AI 接入 +8）；`scripts/run-acceptance.sh` 全绿（737 秒，含冷编译与高负载）；`scripts/guardrails.sh` OK；CLI 冒烟 `setup --dry-run` / `setup` 写入 / 幂等 / `doctor --json` / 无 key 泄漏全通过。
 - **多笔记 P1 遗留收口**：自动附相关笔记按「提问 + 检索设置 + vault 代次」签名缓存 30 秒（同签名不重复全库校验，换提问/rescan/过期即失效）；正文检索在关键词 AND 零命中时回退 OR，按命中词种数、出现次数与标题命中加权排序（AND 有命中保持原语义）。
 
+- **视图侧栏表单（v22 views-ui lane）**：侧栏「视图」支持新建/编辑/删除（名称/查询/文件夹/标签），写入 `.runenote/views.json`（0600 原子写），空名/重名内联报错；字段 Enter 提交、Esc 关闭，key 稳定可键盘操作；新增渲染与状态测试。
+
 ## v0.5.0 — 2026-12-21「日常顺手」
 
 ### v0.5.0 日常顺手

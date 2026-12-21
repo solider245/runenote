@@ -2743,6 +2743,39 @@ pub struct LinkBuildOutcome {
     pub error: Option<String>,
 }
 
+/// Sidebar 「视图」 create/edit form (v0.5.2 views-ui lane). UI-only scratch state:
+/// nothing here is persisted; [`AppState::views_form_submit`] writes through the
+/// saved-view store (`<vault>/.runenote/views.json`, 0600 atomic).
+pub struct ViewsForm {
+    pub open: bool,
+    /// Id of the view being edited; `None` while creating a new one.
+    pub editing: Option<String>,
+    pub name: TextEdit,
+    pub query: TextEdit,
+    pub folder: TextEdit,
+    /// Comma-separated tags, split on submit.
+    pub tags: TextEdit,
+    /// Inline validation / save error shown under the fields.
+    pub error: Option<String>,
+    /// Delete is two-step: the first press arms it, the second removes the view.
+    pub delete_armed: bool,
+}
+
+impl Default for ViewsForm {
+    fn default() -> Self {
+        Self {
+            open: false,
+            editing: None,
+            name: TextEdit::new(""),
+            query: TextEdit::new(""),
+            folder: TextEdit::new(""),
+            tags: TextEdit::new(""),
+            error: None,
+            delete_armed: false,
+        }
+    }
+}
+
 pub struct AppState {
     pub app_dir: PathBuf,
     pub config: Config,
@@ -2815,6 +2848,8 @@ pub struct AppState {
     pub view_results: Vec<String>,
     /// The view id [`AppState::view_results`] belongs to.
     pub view_results_for: Option<String>,
+    /// Sidebar create/edit form for saved views (UI-only, never persisted).
+    pub views_form: ViewsForm,
     /// v0.4.0: the three built-in layouts plus `app_dir/layouts.json` overrides.
     pub layout_config: crate::layout::LayoutConfig,
     /// Fingerprint of `app_dir/layouts.json` at the last load (focus reload skips no-ops).
@@ -3170,6 +3205,7 @@ impl AppState {
             active_view_id: None,
             view_results: Vec::new(),
             view_results_for: None,
+            views_form: ViewsForm::default(),
             layout_config: crate::layout::LayoutConfig::builtin(),
             layout_sig: None,
             mcp: Vec::new(),
@@ -8643,6 +8679,8 @@ impl AppState {
         self.active_view_id = None;
         self.view_results.clear();
         self.view_results_for = None;
+        // A form bound to the old vault's views must not survive a switch.
+        self.views_form = ViewsForm::default();
         let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
             self.views_store = None;
             return;
@@ -8797,6 +8835,113 @@ impl AppState {
         self.view_results_for = None;
         self.set_toast("已删除视图");
         true
+    }
+
+    // --- 视图表单（侧栏新建 / 编辑 / 删除） ----------------------------------
+
+    /// Open the sidebar form in create mode with empty fields.
+    pub fn views_form_open_new(&mut self) {
+        if self.views_store.is_none() {
+            self.set_toast("没有打开的 vault");
+            return;
+        }
+        self.views_form = ViewsForm { open: true, ..ViewsForm::default() };
+    }
+
+    /// Open the sidebar form pre-filled with the view `id` for editing.
+    pub fn views_form_open_edit(&mut self, id: &str) {
+        let Some(view) = self.views_store.as_ref().and_then(|s| s.find_by_id(id)).cloned() else {
+            self.set_toast("视图不存在");
+            return;
+        };
+        let tags = view.tags.as_ref().map(|t| t.join(", ")).unwrap_or_default();
+        self.views_form = ViewsForm {
+            open: true,
+            editing: Some(view.id),
+            name: TextEdit::new(&view.name),
+            query: TextEdit::new(&view.query),
+            folder: TextEdit::new(view.folder.as_deref().unwrap_or("")),
+            tags: TextEdit::new(&tags),
+            error: None,
+            delete_armed: false,
+        };
+    }
+
+    /// Close the form and drop its scratch state.
+    pub fn views_form_close(&mut self) {
+        self.views_form = ViewsForm::default();
+    }
+
+    /// Read the form fields (name, query, folder, tags) after trimming.
+    fn views_form_values(&self) -> (String, String, Option<String>, Option<Vec<String>>) {
+        let name = self.views_form.name.text.trim().to_string();
+        let query = self.views_form.query.text.trim().to_string();
+        let folder = self.views_form.folder.text.trim().to_string();
+        let folder = (!folder.is_empty()).then_some(folder);
+        let tags: Vec<String> = self
+            .views_form
+            .tags
+            .text
+            .split([',', '，'])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect();
+        let tags = (!tags.is_empty()).then_some(tags);
+        (name, query, folder, tags)
+    }
+
+    /// Validate and save the form: creates a view when `editing` is `None`, otherwise
+    /// replaces that view in place (its id stays stable). On success the form closes;
+    /// on failure it stays open with the message in `views_form.error`.
+    pub fn views_form_submit(&mut self) {
+        if !self.views_form.open {
+            return;
+        }
+        let (name, query, folder, tags) = self.views_form_values();
+        let editing = self.views_form.editing.clone();
+        let outcome = match &editing {
+            Some(id) => {
+                let view = crate::views::View {
+                    id: id.clone(),
+                    name,
+                    query,
+                    folder,
+                    tags,
+                };
+                self.update_saved_view(id, view)
+            }
+            None => self.add_saved_view(&name, &query, folder, tags).map(|_| ()),
+        };
+        match outcome {
+            Ok(()) => {
+                let was_edit = editing.is_some();
+                self.views_form = ViewsForm::default();
+                if was_edit && self.active_view_id != editing {
+                    self.set_toast("视图已保存");
+                }
+            }
+            Err(e) => {
+                self.views_form.error = Some(e);
+            }
+        }
+    }
+
+    /// Two-step delete of the view being edited: the first call arms the button, the
+    /// second removes the view and closes the form. Returns `true` when it was deleted.
+    pub fn views_form_delete(&mut self) -> bool {
+        let Some(id) = self.views_form.editing.clone() else { return false };
+        if !self.views_form.delete_armed {
+            self.views_form.delete_armed = true;
+            return false;
+        }
+        if self.remove_saved_view(&id) {
+            self.views_form = ViewsForm::default();
+            true
+        } else {
+            self.views_form.error = Some("删除视图失败".to_string());
+            false
+        }
     }
 }
 
@@ -13330,6 +13475,75 @@ mod v040_state_tests {
         assert!(s.remove_saved_view(&id));
         assert!(s.saved_views().is_empty());
         assert!(crate::views::ViewsStore::load(&vault_dir).unwrap().views().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn views_form_creates_edits_deletes_and_reports_errors() {
+        let (root, mut s) = state_with_vault("views-form");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+
+        // Create: fields are trimmed, folder/tags become Some, and the file lands on disk.
+        s.views_form_open_new();
+        assert!(s.views_form.open);
+        s.views_form.name = TextEdit::new("表单视图");
+        s.views_form.query = TextEdit::new("a");
+        s.views_form.folder = TextEdit::new("项目");
+        s.views_form.tags = TextEdit::new("工作, 2026");
+        s.views_form_submit();
+        assert!(!s.views_form.open, "a successful save closes the form");
+        assert!(s.views_form.error.is_none());
+        assert_eq!(s.saved_views().len(), 1);
+        let stored = crate::views::ViewsStore::load(&vault_dir).unwrap();
+        assert_eq!(stored.views().len(), 1, "the form persists through the store");
+        let saved = &stored.views()[0];
+        assert_eq!(saved.name, "表单视图");
+        assert_eq!(saved.folder.as_deref(), Some("项目"));
+        assert_eq!(
+            saved.tags.as_deref(),
+            Some(&["工作".to_string(), "2026".to_string()][..])
+        );
+        let id = saved.id.clone();
+
+        // Empty / duplicate names keep the form open with an inline error, nothing written.
+        s.views_form_open_new();
+        s.views_form.name = TextEdit::new("   ");
+        s.views_form_submit();
+        assert!(s.views_form.open);
+        assert_eq!(s.views_form.error.as_deref(), Some("视图名称不能为空"));
+        s.views_form.name = TextEdit::new("表单视图");
+        s.views_form_submit();
+        assert!(s.views_form.open);
+        assert_eq!(s.views_form.error.as_deref(), Some("已有同名视图"));
+        assert_eq!(crate::views::ViewsStore::load(&vault_dir).unwrap().views().len(), 1);
+
+        // Edit: pre-filled, id stable, new query persisted.
+        s.views_form_open_edit(&id);
+        assert_eq!(s.views_form.name.text, "表单视图");
+        assert_eq!(s.views_form.editing.as_deref(), Some(id.as_str()));
+        assert_eq!(s.views_form.tags.text, "工作, 2026");
+        s.views_form.query = TextEdit::new("b");
+        s.views_form_submit();
+        assert!(!s.views_form.open);
+        let stored = crate::views::ViewsStore::load(&vault_dir).unwrap();
+        assert_eq!(stored.views()[0].id, id);
+        assert_eq!(stored.views()[0].query, "b");
+
+        // Delete is two-step: the first press only arms it.
+        s.views_form_open_edit(&id);
+        assert!(!s.views_form_delete());
+        assert!(s.views_form.delete_armed);
+        assert_eq!(s.saved_views().len(), 1);
+        assert!(s.views_form_delete());
+        assert!(!s.views_form.open);
+        assert!(crate::views::ViewsStore::load(&vault_dir).unwrap().views().is_empty());
+
+        // Switching vault drops an open form bound to the old views.
+        s.views_form_open_new();
+        let other = root.join("vault2");
+        fs::create_dir_all(&other).unwrap();
+        s.switch_vault(&other).unwrap();
+        assert!(!s.views_form.open);
         let _ = fs::remove_dir_all(&root);
     }
 
