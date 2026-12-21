@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.5.1（未发布）· 引导 v2：单页 · 默认 AI 接管
+
+- **首次引导砍成单页**：去掉步骤条与 Vault / 「开始」两步。AI 已配置时主按钮是「让 AI 接管当前笔记」：关闭引导并标记完成 → 打开右侧 AI 面板、勾选附加当前笔记、预填可编辑提示词并聚焦输入框；**不自动发送、不写 vault**。没有打开的笔记时先打开欢迎/最近一篇（空库则新建 `欢迎.md`）再接管。
+- **未配置 AI 时同页填写**：Base URL / API Key / Model + 「保存并让 AI 接管」（Base URL 或模型为空显示内联错误，不关引导）+「跳过」。保存写入 `config.json` 后直接接管，不再要求先配 AI 再点下一步。
+- 引导始终只写 `config.json`（`onboarding_done`），不发任何网络请求；命令面板 `onboarding` / `ai-takeover` 保留。
+- 验证：`cargo check --bin runenote --tests` 0 warnings；全量 **1038 passed / 8 ignored**（基线 1035，新增 3）。
+
 ## v0.5.0 — 2026-12-21「日常顺手」
 
 ### v0.5.0 日常顺手

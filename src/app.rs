@@ -164,7 +164,6 @@ pub fn headless_scene_run() -> bool {
 
 fn reset_overlays(s: &mut AppState) {
     s.onboarding_open = false;
-    s.onboarding_step = 0;
     s.palette_open = false;
     s.quick_open = false;
     s.settings_open = false;

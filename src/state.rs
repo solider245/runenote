@@ -2882,15 +2882,15 @@ pub struct AppState {
     /// 设置对话框内「恢复此分区默认」首次点击后置 `true`，由 `poll` 转为
     /// `settings_reset_until`（view 写不出帧时间 t，故拆两步）。
     pub settings_reset_arm: bool,
-    /// v0.5.0 首次引导弹窗：启动时 `!config.onboarding_done` 则为 `true`；命令面板
-    /// `onboarding` 可随时重新打开（step 归零）。
+    /// v0.5.1 单页首次引导弹窗：启动时 `!config.onboarding_done` 则为 `true`；
+    /// 命令面板 `onboarding` 可随时重新打开。
     pub onboarding_open: bool,
-    /// 当前引导步骤：0 = Vault，1 = AI，2 = 开始。
-    pub onboarding_step: u8,
-    /// 引导 AI 表单的三个草稿字段（点「保存并下一步」才写进 `config.ai`）。
+    /// 引导 AI 表单的三个草稿字段（未配置 AI 时显示；点「保存并让 AI 接管」才写进 `config.ai`）。
     pub onboarding_ai_base: TextEdit,
     pub onboarding_ai_key: TextEdit,
     pub onboarding_ai_model: TextEdit,
+    /// 未配置表单的内联错误（Base URL / 模型为空时设置；不改动即不关引导）。
+    pub onboarding_ai_error: Option<String>,
 }
 
 /// #49: 把笔记首行 `# 标题` 转成一个安全的文件名 slug：保留字母、数字、中日韩
@@ -3042,7 +3042,7 @@ impl AppState {
         let right_width = config.right_width.max(160.0);
         // scan once at startup; focus/settings refresh through `reload_plugins`.
         let plugins = crate::plugins::scan_plugins(&app_dir);
-        // v0.5.0: 新装或旧 config.json（缺字段 → serde 默认 false）启动时弹一次引导。
+        // v0.5.1: 新装或旧 config.json（缺字段 → serde 默认 false）启动时弹一次引导。
         // 只在真实 GUI 启动路径（`setup_shell`）弹：headless 的 `setup`（capture、场景渲染、
         // 全部验收测试）保持安静，否则一个模态引导会抢走这些测试的点击与焦点。
         let onboarding_open = defer_vault && !config.onboarding_done;
@@ -3178,10 +3178,10 @@ impl AppState {
             settings_reset_until: None,
             settings_reset_arm: false,
             onboarding_open,
-            onboarding_step: 0,
             onboarding_ai_base,
             onboarding_ai_key,
             onboarding_ai_model,
+            onboarding_ai_error: None,
         };
         // v0.4.0: the three built-in layouts + `app_dir/layouts.json` overrides. A missing
         // file falls back to the built-ins, migrated from the legacy left/right widths.
@@ -7491,15 +7491,12 @@ impl AppState {
     }
 }
 
-/// Highest onboarding step index (0 = Vault, 1 = AI, 2 = 开始).
-pub const ONBOARDING_LAST_STEP: u8 = 2;
-
 /// v0.5.0: prompt pre-filled by 「AI 接管当前笔记」. Editable and never sent automatically.
 pub const AI_TAKEOVER_PROMPT: &str =
     "请先阅读当前笔记，总结要点并给出可继续补充的建议；不要直接修改文件。";
 
-/// v0.5.0 onboarding + AI takeover state helpers. The onboarding only ever writes
-/// `config.json`; nothing here touches the vault (except the explicit 「写一篇笔记」).
+/// v0.5.1 single-page onboarding + AI takeover state helpers. The onboarding only ever
+/// writes `config.json`; opening a note for the takeover is the one vault read.
 impl AppState {
     /// Whether the chat role has enough configuration to send a request (model + base URL;
     /// a local gateway may legitimately run without a key, same rule as `send_ai_request`).
@@ -7507,12 +7504,12 @@ impl AppState {
         self.config.ai.role(crate::ai_config::AiRole::Chat).is_enabled()
     }
 
-    /// (Re)open the first-run guide at step 0 with the AI form seeded from `config.ai`.
+    /// (Re)open the first-run guide with the AI form seeded from `config.ai`.
     pub fn open_onboarding(&mut self) {
-        self.onboarding_step = 0;
         self.onboarding_ai_base = TextEdit::new(&self.config.ai.base_url);
         self.onboarding_ai_key = TextEdit::new(&self.config.ai.api_key);
         self.onboarding_ai_model = TextEdit::new(&self.config.ai.model);
+        self.onboarding_ai_error = None;
         self.onboarding_open = true;
     }
 
@@ -7520,76 +7517,66 @@ impl AppState {
     /// and persist so it does not pop up again on the next start.
     pub fn finish_onboarding(&mut self) {
         self.onboarding_open = false;
-        self.onboarding_step = 0;
+        self.onboarding_ai_error = None;
         self.config.onboarding_done = true;
         self.persist_config();
     }
 
-    pub fn onboarding_next(&mut self) {
-        if self.onboarding_step < ONBOARDING_LAST_STEP {
-            self.onboarding_step += 1;
-        }
-    }
-
-    pub fn onboarding_back(&mut self) {
-        self.onboarding_step = self.onboarding_step.saturating_sub(1);
-    }
-
-    /// 「保存并下一步」: copy the three AI drafts into `config.ai`, keep the Settings form
-    /// in sync and persist. Nothing is written to the vault.
+    /// 「保存并让 AI 接管」: validate the three drafts, copy them into `config.ai`, keep the
+    /// Settings form in sync and persist, then run the takeover. With Base URL or model
+    /// missing it sets the inline error and keeps the guide open (`config.json` untouched).
     pub fn onboarding_save_ai(&mut self) {
-        self.config.ai.base_url = self.onboarding_ai_base.text.trim().to_string();
+        let base = self.onboarding_ai_base.text.trim().to_string();
+        let model = self.onboarding_ai_model.text.trim().to_string();
+        if base.is_empty() || model.is_empty() {
+            self.onboarding_ai_error = Some("Base URL 和模型都要填（本地网关 Key 可空）".into());
+            return;
+        }
+        self.onboarding_ai_error = None;
+        self.config.ai.base_url = base;
         self.config.ai.api_key = self.onboarding_ai_key.text.trim().to_string();
-        self.config.ai.model = self.onboarding_ai_model.text.trim().to_string();
+        self.config.ai.model = model;
         self.edits.ai_base_url = TextEdit::new(&self.config.ai.base_url);
         self.edits.ai_api_key = TextEdit::new(&self.config.ai.api_key);
         self.edits.ai_model = TextEdit::new(&self.config.ai.model);
         self.persist_config();
-        self.set_toast("AI 配置已保存");
-        self.onboarding_next();
+        self.onboarding_start_takeover();
     }
 
-    /// 「稍后配置」: advance without touching `config.ai`.
-    pub fn onboarding_skip_ai(&mut self) {
-        self.onboarding_next();
-    }
-
-    /// Run the connection test against the AI form drafts without committing them:
-    /// the values are put in `config.ai` only for the duration of `start_ai_test`
-    /// (which clones the base URL and key before spawning) and then restored.
-    pub fn onboarding_test_ai(&mut self) {
-        let base = self.onboarding_ai_base.text.trim().to_string();
-        if base.is_empty() {
-            self.set_toast("先填 Base URL 再测试");
-            return;
-        }
-        let saved_base = self.config.ai.base_url.clone();
-        let saved_key = self.config.ai.api_key.clone();
-        self.config.ai.base_url = base;
-        self.config.ai.api_key = self.onboarding_ai_key.text.trim().to_string();
-        self.start_ai_test();
-        self.config.ai.base_url = saved_base;
-        self.config.ai.api_key = saved_key;
-    }
-
-    /// Step 3 「写一篇笔记」.
-    pub fn onboarding_start_note(&mut self) {
-        if self.new_note().is_some() {
-            self.finish_onboarding();
-        }
-    }
-
-    /// Step 3 「从剪贴板新建」: arm the existing async clipboard path and close the guide.
-    pub fn onboarding_start_clipboard(&mut self) {
-        self.clipboard_new_pending = true;
-        self.finish_onboarding();
-    }
-
-    /// Step 3 「让 AI 接管当前笔记」: only closes the guide when the takeover actually
-    /// started (a missing note / unconfigured AI keeps the guide open with its toast).
+    /// 「让 AI 接管当前笔记」 from the guide: opens a welcome/recent note first when nothing
+    /// is open (creating `欢迎.md` in an empty vault), then runs the takeover. Only closes
+    /// the guide when the takeover actually started; a failed one keeps it open.
     pub fn onboarding_start_takeover(&mut self) {
+        self.ensure_note_for_takeover();
         if self.begin_ai_takeover() {
             self.finish_onboarding();
+        }
+    }
+
+    /// Make sure the takeover has a note: keep the active tab, else open the last note, the
+    /// welcome note, or the first note, else create `欢迎.md`. A no-op when a tab is open.
+    fn ensure_note_for_takeover(&mut self) {
+        if self.active_tab.is_some() {
+            return;
+        }
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        let notes = self.vault.as_ref().map(|v| v.notes.clone()).unwrap_or_default();
+        let target = self
+            .config
+            .last_note
+            .clone()
+            .filter(|rel| notes.iter().any(|n| &n.rel == rel))
+            .or_else(|| vault::resolve_wikilink(&notes, "欢迎"))
+            .or_else(|| notes.first().map(|n| n.rel.clone()));
+        match target {
+            Some(rel) => self.open_note(&rel),
+            None => {
+                let content = "# 欢迎使用 RuneNote\n\n";
+                if vault::write_note(&root, "欢迎.md", content).is_ok() {
+                    self.refresh_vault();
+                    self.open_note("欢迎.md");
+                }
+            }
         }
     }
 
@@ -13458,8 +13445,8 @@ mod multi_note_p1_tests {
     }
 }
 
-/// v0.5.0 first-run guide + AI takeover: config persistence, step navigation and the
-/// "never writes the vault / never sends a request" guarantees.
+/// v0.5.1 single-page first-run guide + AI takeover: config persistence, the AI form and
+/// the "never writes the vault / never sends a request" guarantees.
 #[cfg(test)]
 mod onboarding_state_tests {
     use super::*;
@@ -13554,40 +13541,72 @@ mod onboarding_state_tests {
     }
 
     #[test]
-    fn step_navigation_and_ai_form_save_or_skip_never_touch_the_vault() {
+    fn ai_form_save_validates_then_saves_and_takes_over_without_touching_the_vault() {
         let (root, mut s) = state_with_vault("ai-form");
         let vault_dir = s.vault.as_ref().unwrap().root.clone();
         let before = snapshot(&vault_dir);
-        let original_ai = s.config.ai.clone();
+        s.config.ai.base_url = String::new();
+        s.config.ai.model = String::new();
+        s.open_onboarding();
 
-        assert_eq!(s.onboarding_step, 0);
-        s.onboarding_next();
-        assert_eq!(s.onboarding_step, 1);
+        // Empty Base URL / model → inline error, config untouched, guide stays open.
+        s.onboarding_ai_base = TextEdit::new("  ");
+        s.onboarding_ai_model = TextEdit::new("");
+        s.onboarding_save_ai();
+        assert!(s.onboarding_ai_error.is_some());
+        assert!(s.onboarding_open);
+        assert_eq!(s.config.ai.base_url, "");
+        assert!(!s.config.onboarding_done);
+
+        // Valid drafts are trimmed, saved to config.json and the takeover runs.
         s.onboarding_ai_base = TextEdit::new(" http://127.0.0.1:3435/v1 ");
         s.onboarding_ai_key = TextEdit::new("sk-test");
-        s.onboarding_ai_model = TextEdit::new("chat-model");
+        s.onboarding_ai_model = TextEdit::new(" chat-model ");
         s.onboarding_save_ai();
-        assert_eq!(s.onboarding_step, 2, "saving advances");
+        assert!(s.onboarding_ai_error.is_none());
         assert_eq!(s.config.ai.base_url, "http://127.0.0.1:3435/v1", "drafts are trimmed");
         assert_eq!(s.config.ai.model, "chat-model");
         assert_eq!(load_config(&s.app_dir).ai.model, "chat-model", "saved to config.json");
-
-        // 「稍后配置」 advances without leaking the draft into config.
-        s.onboarding_back();
-        assert_eq!(s.onboarding_step, 1);
-        s.onboarding_ai_model = TextEdit::new("draft-only");
-        s.onboarding_skip_ai();
-        assert_eq!(s.onboarding_step, 2);
-        assert_eq!(s.config.ai.model, "chat-model");
-
-        // `back` saturates at 0 instead of underflowing.
-        s.onboarding_back();
-        s.onboarding_back();
-        s.onboarding_back();
-        assert_eq!(s.onboarding_step, 0);
+        assert!(!s.onboarding_open, "a successful takeover closes the guide");
+        assert!(s.config.onboarding_done);
+        assert_eq!(s.right_tab, RightTab::Ai);
+        assert_eq!(s.ai.input.text, AI_TAKEOVER_PROMPT);
+        assert!(s.ai.messages.is_empty(), "nothing is sent");
 
         assert_eq!(snapshot(&vault_dir), before, "the guide never writes the vault");
-        assert_ne!(s.config.ai.model, original_ai.model);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn guide_takeover_opens_or_creates_a_note_first() {
+        let (root, mut s) = state_with_vault("takeover-open-note");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        s.config.ai.base_url = "http://127.0.0.1:3435/v1".into();
+        s.config.ai.model = "chat-model".into();
+        s.config.last_note = None;
+        s.tabs.clear();
+        s.active_tab = None;
+
+        // An existing welcome note is opened before the takeover.
+        fs::write(vault_dir.join("欢迎.md"), "# 欢迎\n").unwrap();
+        s.refresh_vault();
+        s.open_onboarding();
+        s.onboarding_start_takeover();
+        assert_eq!(s.active_tab().unwrap().note_path, "欢迎.md");
+        assert!(!s.onboarding_open);
+
+        // An empty vault gets a fresh welcome note.
+        fs::remove_file(vault_dir.join("a.md")).unwrap();
+        fs::remove_file(vault_dir.join("欢迎.md")).unwrap();
+        s.refresh_vault();
+        s.tabs.clear();
+        s.active_tab = None;
+        s.config.last_note = None;
+        s.open_onboarding();
+        s.onboarding_start_takeover();
+        assert!(vault_dir.join("欢迎.md").is_file());
+        assert_eq!(s.active_tab().unwrap().note_path, "欢迎.md");
+        assert!(!s.onboarding_open);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -13640,7 +13659,6 @@ mod onboarding_state_tests {
         s.finish_onboarding();
         s.run_command("onboarding");
         assert!(s.onboarding_open, "the palette command reopens the guide");
-        assert_eq!(s.onboarding_step, 0);
         let ids: Vec<&str> = COMMANDS.iter().map(|(id, _, _)| *id).collect();
         assert!(ids.contains(&"onboarding"));
         assert!(ids.contains(&"ai-takeover"));

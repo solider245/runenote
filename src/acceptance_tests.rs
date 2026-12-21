@@ -2819,15 +2819,9 @@ fn v05_onboarding_to_ai_takeover_and_settings_direct_entries() {
         s.open_onboarding();
     });
     rt.frame(0.0);
-    assert!(rt.find("onboarding-vault").is_some(), "guide opens on step 1");
-    rt.click("onboarding-next");
-    rt.frame(0.0);
-    assert!(rt.find("onboarding-ai").is_some(), "guide reaches AI step");
-    assert!(rt.find("onboarding-ai-base").is_some());
-    rt.click("onboarding-ai-save");
-    rt.frame(0.0);
-    assert_eq!(rt.state.onboarding_step, 2);
-    assert_eq!(rt.state.right_tab, crate::state::RightTab::Ai);
+    assert!(rt.find("onboarding-vault").is_none(), "no separate Vault step");
+    assert!(rt.find("onboarding-start-ai").is_some(), "one page with the takeover CTA");
+    assert!(rt.find("onboarding-skip").is_some());
     rt.click("onboarding-start-ai");
     rt.frame(0.0);
     assert!(!rt.state.onboarding_open, "guide closes after takeover");
