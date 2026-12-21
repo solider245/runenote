@@ -20,7 +20,7 @@
 // API has no caller yet. Tests exercise all of it; drop this once it is wired up.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use crate::ai::{AiMessage, ai_answer_block, truncate_chars};
+use crate::ai::{AiMessage, ai_answer_block};
 
 /// Role names used by the three-slot AI configuration (`ai_config`).
 pub const ROLE_CHAT: &str = "chat";
@@ -213,17 +213,25 @@ fn non_empty_or<'a>(value: &'a str, fallback: &'a str) -> &'a str {
 }
 
 /// One-line excerpt with newlines made visible and an ellipsis when cut.
+///
+/// Only the first `limit` characters are scanned (and at most one more to
+/// decide the ellipsis), so a multi-megabyte prompt costs O(limit) instead of
+/// flattening the whole string into a new allocation first.
 fn preview_text(text: &str, limit: usize) -> String {
-    let flat: String = text
-        .chars()
-        .map(|c| if c == '\n' || c == '\r' { '⏎' } else { c })
-        .collect();
-    let cut = truncate_chars(&flat, limit);
-    if cut.len() < flat.len() {
-        format!("{cut}…")
-    } else {
-        cut.to_string()
+    // '⏎' is 3 bytes, every other char at most 4; cap the reservation by the
+    // input so short strings do not over-allocate.
+    let mut out = String::with_capacity(text.len().min(limit.saturating_mul(4)) + '…'.len_utf8());
+    let mut chars = text.chars();
+    for _ in 0..limit {
+        match chars.next() {
+            Some(c) => out.push(if c == '\n' || c == '\r' { '⏎' } else { c }),
+            None => return out,
+        }
     }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
 }
 
 /// Host[:port] of a base URL with scheme, userinfo, path, query and fragment
@@ -245,6 +253,11 @@ pub fn sanitize_base_url(raw: &str) -> String {
 /// Mask `sk-…` tokens and `Bearer …` credentials. Used by the confirmation
 /// summaries so a key pasted into a prompt, query or URL can never be shown.
 pub fn redact_secrets(text: &str) -> String {
+    // Fast path: nothing to mask. Keeps the common (short summary) case to a
+    // single allocation instead of two full-capacity copies.
+    if !text.contains("sk-") && !text.contains("Bearer ") {
+        return text.to_string();
+    }
     let masked = mask_sk_tokens(text);
     mask_bearer_tokens(&masked)
 }
@@ -388,14 +401,14 @@ impl ApplyPreview {
             }
         };
         let diff = line_diff(original, &new_text);
-        let added_lines = diff
-            .iter()
-            .filter(|line| line.kind == DiffKind::Add)
-            .count();
-        let removed_lines = diff
-            .iter()
-            .filter(|line| line.kind == DiffKind::Del)
-            .count();
+        let (mut added_lines, mut removed_lines) = (0, 0);
+        for line in &diff {
+            match line.kind {
+                DiffKind::Add => added_lines += 1,
+                DiffKind::Del => removed_lines += 1,
+                DiffKind::Same => {}
+            }
+        }
         Ok(Self {
             target_rel: target_rel.into(),
             kind,
@@ -844,6 +857,97 @@ mod tests {
             [ROLE_CHAT, ROLE_VISION, ROLE_EMBEDDING],
             ["chat", "vision", "embedding"]
         );
+    }
+
+    /// The pre-optimization implementation, kept as the behavior reference:
+    /// flatten the whole text, then cut to `limit` chars.
+    fn preview_text_reference(text: &str, limit: usize) -> String {
+        let flat: String = text
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { '⏎' } else { c })
+            .collect();
+        let cut = crate::ai::truncate_chars(&flat, limit);
+        if cut.len() < flat.len() {
+            format!("{cut}…")
+        } else {
+            cut.to_string()
+        }
+    }
+
+    #[test]
+    fn preview_text_is_a_bounded_prefix_of_the_flattened_text() {
+        let cases = [
+            String::new(),
+            "短".to_string(),
+            "行一\n行二\r\n行三".to_string(),
+            "🙂中é".repeat(50),
+        ];
+        for text in &cases {
+            for limit in [0, 1, 2, 3, 5, 80, 1000] {
+                assert_eq!(
+                    preview_text(text, limit),
+                    preview_text_reference(text, limit),
+                    "{text:?} limit={limit}"
+                );
+            }
+        }
+        // 1 MiB input: same result as the full-flatten reference.
+        let big = format!("{}{}", "a".repeat(1 << 20), "尾");
+        assert_eq!(preview_text(&big, 80), preview_text_reference(&big, 80));
+        assert_eq!(preview_text(&big, 80).chars().count(), 81, "80 chars + …");
+    }
+
+    #[test]
+    fn redacted_preview_never_leaks_a_key_crossing_the_cut() {
+        let key = "sk-SECRETVALUE123";
+        // Slide the key across the 80-char cut (preceded by a space so it is a
+        // token boundary, as redact_secrets has always required): the preview
+        // may show at most a prefix of the marker itself, never key material.
+        for start in 0..=90 {
+            let text = format!("{} {}{}", "x".repeat(start), key, "y".repeat(200));
+            let line = redact_secrets(&preview_text(&text, 80));
+            assert!(!line.contains("SECRET"), "start={start}: {line}");
+            assert!(!line.contains("VALUE"), "start={start}: {line}");
+        }
+        // A key fully inside the prefix is still masked, exactly like before.
+        let inside = format!("{} sk-SECRETVALUE123{}", "x".repeat(69), "y".repeat(1000));
+        let line = redact_secrets(&preview_text(&inside, 80));
+        assert!(line.contains("sk-***"), "{line}");
+        assert!(!line.contains("SECRET"), "{line}");
+    }
+
+    #[test]
+    fn pending_summary_caps_a_1mib_prompt_and_redacts_it() {
+        let mut action = pending();
+        action.prompt = format!("{} sk-SECRET{}", "a".repeat(69), "b".repeat(1 << 20));
+        let raw = preview_text(&action.prompt, 80);
+        assert_eq!(raw.chars().count(), 81, "80 chars + …");
+        let text = action.summary_text();
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("提示词："))
+            .expect("prompt line");
+        let preview = line.strip_prefix("提示词：").unwrap();
+        assert!(preview.ends_with('…'), "{preview}");
+        assert!(preview.contains("sk-***"), "{preview}");
+        assert!(!text.contains("SECRET"), "key leaked into summary");
+    }
+
+    #[test]
+    fn redact_secrets_fast_path_matches_masking() {
+        for text in [
+            "",
+            "plain text",
+            "sk-abc",
+            "Bearer tok",
+            "x sk-a y Bearer b z",
+            "sk-",
+            "ask-me",
+            "no secrets here",
+        ] {
+            let slow = mask_bearer_tokens(&mask_sk_tokens(text));
+            assert_eq!(redact_secrets(text), slow, "{text:?}");
+        }
     }
 
     #[test]

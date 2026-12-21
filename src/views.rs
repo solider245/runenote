@@ -41,7 +41,7 @@
 
 #![allow(dead_code)] // Wave 1 `arch-views` lane: standalone module, not wired into the shell yet.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::io::Write;
@@ -250,45 +250,76 @@ pub fn apply_view<S: AsRef<str>, B: AsRef<str>>(
     bodies: &[(S, B)],
     limit: usize,
 ) -> Vec<String> {
-    let mut body_by_rel: HashMap<&str, &str> = HashMap::with_capacity(notes.len());
-    for (rel, body) in bodies {
-        body_by_rel.entry(rel.as_ref()).or_insert(body.as_ref());
-    }
+    let borrowed: Vec<(&str, &str)> =
+        bodies.iter().map(|(rel, body)| (rel.as_ref(), body.as_ref())).collect();
+    apply_view_borrowed(spec, notes, &borrowed, limit)
+}
 
-    let mut selected: Vec<(u128, String)> = Vec::with_capacity(notes.len());
+/// Borrowing variant of [`apply_view`]: `bodies` is a slice of `(rel, body)` string
+/// pairs, so a caller that already owns the bodies elsewhere (e.g. `AppState`'s body
+/// cache) can filter without cloning ~90 MB of note text. Results are identical to
+/// [`apply_view`].
+pub fn apply_view_borrowed(
+    spec: &ViewSpec,
+    notes: &[NoteMeta],
+    bodies: &[(&str, &str)],
+    limit: usize,
+) -> Vec<String> {
+    // Query terms and tag filters are derived once per call, not once per note.
+    let (terms, tag_terms) = match spec {
+        ViewSpec::User(view) => (view_terms(&view.query), lower_tags(view.tags.as_deref())),
+        _ => (Vec::new(), Vec::new()),
+    };
+    let needs_body = !terms.is_empty() || !tag_terms.is_empty();
+    let matchers: Vec<LowerMatcher> = terms.iter().map(|term| LowerMatcher::new(term)).collect();
+
+    // rel → body lookup, only when this spec actually reads bodies. The first
+    // duplicate wins, matching the previous `entry(..).or_insert(..)` behaviour.
+    let body_by_rel: HashMap<&str, &str> = if needs_body {
+        let mut map = HashMap::with_capacity(bodies.len());
+        for &(rel, body) in bodies {
+            map.entry(rel).or_insert(body);
+        }
+        map
+    } else {
+        HashMap::new()
+    };
+
+    // Keep borrowed rels while filtering/sorting; only the final rows are cloned.
+    let mut selected: Vec<(u128, &str)> = Vec::with_capacity(notes.len());
     match spec {
         ViewSpec::Builtin(Builtin::All) | ViewSpec::Builtin(Builtin::Recent { .. }) => {
-            for note in notes {
-                selected.push((note.mtime, note.rel.clone()));
-            }
+            selected.extend(notes.iter().map(|note| (note.mtime, note.rel.as_str())));
         }
         ViewSpec::Builtin(Builtin::Unfiled) => {
-            for note in notes {
-                if !note.rel.contains('/') {
-                    selected.push((note.mtime, note.rel.clone()));
-                }
-            }
+            selected.extend(
+                notes
+                    .iter()
+                    .filter(|note| !note.rel.contains('/'))
+                    .map(|note| (note.mtime, note.rel.as_str())),
+            );
         }
         ViewSpec::User(view) => {
-            let terms = view_terms(&view.query);
+            let folder = normalized_folder(view.folder.as_deref());
             for note in notes {
-                let rel = &note.rel;
-                if !folder_matches(rel, view.folder.as_deref()) {
+                let rel = note.rel.as_str();
+                if !folder_matches(rel, folder) {
                     continue;
                 }
-                let body = body_by_rel.get(rel.as_str()).copied().unwrap_or("");
-                if !query_matches(&note.title, rel, body, &terms) {
+                let body =
+                    if needs_body { body_by_rel.get(rel).copied().unwrap_or("") } else { "" };
+                if !query_matches(&note.title, rel, body, &matchers) {
                     continue;
                 }
-                if !tags_match(body, view.tags.as_deref()) {
+                if !tags_match(body, &tag_terms) {
                     continue;
                 }
-                selected.push((note.mtime, rel.clone()));
+                selected.push((note.mtime, rel));
             }
         }
     }
 
-    selected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    selected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
 
     let user_cap = if limit == 0 { usize::MAX } else { limit };
     let cap = match spec {
@@ -296,17 +327,22 @@ pub fn apply_view<S: AsRef<str>, B: AsRef<str>>(
         _ => user_cap,
     };
     selected.truncate(cap);
-    selected.into_iter().map(|(_, rel)| rel).collect()
+    selected.into_iter().map(|(_, rel)| rel.to_string()).collect()
+}
+
+/// Trimmed folder prefix, or `None` when the folder is absent/empty.
+fn normalized_folder(folder: Option<&str>) -> Option<&str> {
+    let folder = folder?.trim().trim_matches('/');
+    if folder.is_empty() { None } else { Some(folder) }
 }
 
 /// `folder` is a vault-relative prefix: notes directly in that folder (or nested under
-/// it) match. `None` / empty matches everything.
+/// it) match. `None` matches everything.
 fn folder_matches(rel: &str, folder: Option<&str>) -> bool {
-    let Some(folder) = folder.map(|f| f.trim().trim_matches('/')) else { return true };
-    if folder.is_empty() {
-        return true;
+    match folder {
+        Some(folder) => rel == folder || rel.starts_with(folder),
+        None => true,
     }
-    rel == folder || rel.starts_with(&folder)
 }
 
 /// Whitespace-separated, lowercased query terms.
@@ -314,31 +350,199 @@ fn view_terms(query: &str) -> Vec<String> {
     query.split_whitespace().map(|t| t.to_lowercase()).collect()
 }
 
-/// Every term must appear in the title, the relative path or the body (AND across
-/// terms, case-insensitive substring match). Empty query matches everything.
-fn query_matches(title: &str, rel: &str, body: &str, terms: &[String]) -> bool {
-    if terms.is_empty() {
-        return true;
-    }
-    let title = title.to_lowercase();
-    let rel = rel.to_lowercase();
-    let body = body.to_lowercase();
-    terms.iter().all(|term| title.contains(term) || rel.contains(term) || body.contains(term))
+/// Lowercased tag filters; empty when the view has none.
+fn lower_tags(tags: Option<&[String]>) -> Vec<String> {
+    tags.map(|tags| tags.iter().map(|tag| tag.to_lowercase()).collect()).unwrap_or_default()
 }
 
-/// When `tags` is non-empty, every listed tag must appear in the note's frontmatter
-/// `tags` (case-insensitive). Empty or absent tags match everything.
-fn tags_match(body: &str, tags: Option<&[String]>) -> bool {
-    let Some(tags) = tags.filter(|t| !t.is_empty()) else { return true };
+/// Every term must appear in the title, relative path or body (AND across terms,
+/// case-insensitive substring match). Empty query matches everything.
+fn query_matches(title: &str, rel: &str, body: &str, terms: &[LowerMatcher]) -> bool {
+    terms.iter().all(|term| term.matches(title) || term.matches(rel) || term.matches(body))
+}
+
+/// Prepared case-insensitive substring matcher, equivalent to
+/// `haystack.to_lowercase().contains(needle)` for an already-lowercase needle, but it
+/// lowercases the haystack on the fly instead of allocating a full lowercase copy
+/// (the old per-note `body.to_lowercase()` allocated ~90 MB per vault query).
+struct LowerMatcher {
+    needle: String,
+    pattern: Vec<char>,
+    /// KMP failure table for `pattern`.
+    fail: Vec<usize>,
+    /// `pattern` as bytes when it is pure ASCII (fast path for ASCII haystacks).
+    ascii: Option<Vec<u8>>,
+    /// All pattern chars are caseless and can never be produced by lowercasing a
+    /// different char, so a plain substring search is exact.
+    literal_safe: bool,
+    /// Whether `pattern` contains σ/ς, the only chars affected by contextual casing.
+    has_sigma: bool,
+}
+
+impl LowerMatcher {
+    fn new(needle: &str) -> Self {
+        let pattern: Vec<char> = needle.chars().collect();
+        let mut fail = vec![0usize; pattern.len()];
+        let mut k = 0usize;
+        for i in 1..pattern.len() {
+            while k > 0 && pattern[i] != pattern[k] {
+                k = fail[k - 1];
+            }
+            if pattern[i] == pattern[k] {
+                k += 1;
+            }
+            fail[i] = k;
+        }
+        Self {
+            needle: needle.to_string(),
+            ascii: needle.is_ascii().then(|| needle.as_bytes().to_vec()),
+            literal_safe: pattern.iter().all(|&c| literal_safe_char(c)),
+            has_sigma: pattern.iter().any(|&c| c == 'σ' || c == 'ς'),
+            pattern,
+            fail,
+        }
+    }
+
+    /// True when the lowercased haystack contains the pattern.
+    fn matches(&self, haystack: &str) -> bool {
+        if self.pattern.is_empty() {
+            return true;
+        }
+        // CJK/digits/punctuation: no char lowercases into these, so the plain
+        // substring search is exactly equivalent (and uses the std two-way search).
+        if self.literal_safe {
+            return haystack.contains(&self.needle);
+        }
+        if haystack.is_ascii() {
+            // Lowercasing ASCII stays ASCII, so a non-ASCII pattern cannot match.
+            let Some(needle) = self.ascii.as_deref() else { return false };
+            return haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+        }
+        if self.ascii.is_some() {
+            return self.matches_ascii_needle(haystack);
+        }
+        // `str::to_lowercase` has exactly one context-sensitive mapping (Greek final
+        // sigma). Only a pattern containing sigma can observe it, so keep the exact
+        // legacy result for that rare input.
+        if self.has_sigma && haystack.contains('\u{03A3}') {
+            return haystack.to_lowercase().contains(&self.needle);
+        }
+        let mut q = 0usize;
+        for c in haystack.chars() {
+            if c.is_ascii() {
+                self.feed(c.to_ascii_lowercase(), &mut q);
+                if q == self.pattern.len() {
+                    return true;
+                }
+            } else if c.is_uppercase() || is_titlecase(c) {
+                // Every char with a lowercase mapping is either uppercase or one
+                // of the 31 titlecase chars (verified across all of Unicode).
+                for lc in c.to_lowercase() {
+                    self.feed(lc, &mut q);
+                    if q == self.pattern.len() {
+                        return true;
+                    }
+                }
+            } else {
+                self.feed(c, &mut q);
+                if q == self.pattern.len() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// ASCII pattern against a non-ASCII haystack. Only `İ` (→ `i` + U+0307) and
+    /// `K` (Kelvin, → `k`) can lowercase into ASCII; every other non-ASCII char
+    /// breaks the match, so no per-char `to_lowercase()` is needed.
+    fn matches_ascii_needle(&self, haystack: &str) -> bool {
+        let mut q = 0usize;
+        for c in haystack.chars() {
+            if c.is_ascii() {
+                self.feed(c.to_ascii_lowercase(), &mut q);
+            } else if c == '\u{212A}' {
+                self.feed('k', &mut q);
+            } else if c == '\u{0130}' {
+                // The combining dot that follows cannot extend an ASCII match.
+                self.feed('i', &mut q);
+                if q == self.pattern.len() {
+                    return true;
+                }
+                q = 0;
+                continue;
+            } else {
+                q = 0;
+                continue;
+            }
+            if q == self.pattern.len() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Advance the KMP state by one lowercased char.
+    fn feed(&self, lc: char, q: &mut usize) {
+        while *q > 0 && self.pattern[*q] != lc {
+            *q = self.fail[*q - 1];
+        }
+        if self.pattern[*q] == lc {
+            *q += 1;
+        }
+    }
+}
+
+/// True for chars that are caseless and never produced by lowercasing another char,
+/// so a literal substring search is exact for needles made only of them.
+fn literal_safe_char(c: char) -> bool {
+    match c as u32 {
+        // ASCII digits, punctuation and space.
+        0x20..=0x40 | 0x5B..=0x60 | 0x7B..=0x7E => true,
+        // CJK Unified Ideographs (+ Extension A and compatibility ideographs).
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF => true,
+        // Hangul syllables.
+        0xAC00..=0xD7A3 => true,
+        _ => false,
+    }
+}
+
+/// Titlecase chars (`Lt`) have a lowercase mapping but are not `is_uppercase()`.
+fn is_titlecase(c: char) -> bool {
+    matches!(
+        c,
+        '\u{01C5}'
+            | '\u{01C8}'
+            | '\u{01CB}'
+            | '\u{01F2}'
+            | '\u{1F88}'..='\u{1F8F}'
+            | '\u{1F98}'..='\u{1F9F}'
+            | '\u{1FA8}'..='\u{1FAF}'
+            | '\u{1FBC}'
+            | '\u{1FCC}'
+            | '\u{1FFC}'
+    )
+}
+
+/// When `tags` is non-empty (already lowercased), every listed tag must appear in the
+/// note's frontmatter `tags` (case-insensitive). Empty tags match everything.
+fn tags_match(body: &str, tags: &[String]) -> bool {
+    if tags.is_empty() {
+        return true;
+    }
     let note_tags = frontmatter_tags(body);
-    tags.iter().all(|tag| note_tags.contains(&tag.to_lowercase()))
+    tags.iter().all(|tag| note_tags.contains(tag))
 }
 
 /// Tolerant frontmatter `tags` extraction: `[a, b]`, `a, b`, `- a\n- b`,
 /// `"a" 'b'` are all accepted; matching is case-insensitive.
 fn frontmatter_tags(body: &str) -> BTreeSet<String> {
     let mut tags = BTreeSet::new();
-    for (key, value) in crate::vault::parse_frontmatter_fields(body) {
+    let prefix = frontmatter_prefix(body);
+    if prefix.is_empty() {
+        return tags;
+    }
+    for (key, value) in crate::vault::parse_frontmatter_fields(prefix) {
         if key.eq_ignore_ascii_case("tags") {
             for token in tag_tokens(&value) {
                 let token = token.to_lowercase();
@@ -349,6 +553,34 @@ fn frontmatter_tags(body: &str) -> BTreeSet<String> {
         }
     }
     tags
+}
+
+/// Borrowed frontmatter prefix (including the closing delimiter line), using the same
+/// boundary rules as [`crate::vault::split_frontmatter`]. Parsing just this prefix
+/// keeps the tags path from copying whole note bodies.
+fn frontmatter_prefix(content: &str) -> &str {
+    let bytes = content.as_bytes();
+    if !(bytes.starts_with(b"---\n") || bytes.starts_with(b"---\r\n")) {
+        return "";
+    }
+    let Some(first_nl) = content.find('\n') else { return "" };
+    let mut pos = first_nl + 1;
+    while pos <= bytes.len() {
+        let line_end = content[pos..].find('\n').map(|i| pos + i).unwrap_or(bytes.len());
+        let mut line = &content[pos..line_end];
+        if line.ends_with('\r') {
+            line = &line[..line.len() - 1];
+        }
+        if line == "---" {
+            let end = if line_end < bytes.len() { line_end + 1 } else { line_end };
+            return &content[..end];
+        }
+        if line_end >= bytes.len() {
+            break;
+        }
+        pos = line_end + 1;
+    }
+    ""
 }
 
 fn tag_tokens(value: &str) -> Vec<String> {
@@ -369,29 +601,24 @@ fn tag_tokens(value: &str) -> Vec<String> {
 /// kept unless it collides, in which case `-2`, `-3`, … is appended; an empty id is
 /// generated deterministically from `name`.
 fn resolve_id(view: &View, existing: &[View]) -> String {
-    if view.id.is_empty() {
-        return default_id(&view.name, existing);
-    }
-    if !existing.iter().any(|v| v.id == view.id) {
-        return view.id.clone();
-    }
-    let mut n = 2u64;
-    let mut id = format!("{}-{}", view.id, n);
-    while existing.iter().any(|v| v.id == id) {
-        n += 1;
-        id = format!("{}-{}", view.id, n);
-    }
-    id
+    resolve_id_with(&view.id, &view.name, |id| existing.iter().any(|v| v.id == id))
 }
 
-/// Deterministic id from `name`: slug, `view-<n>` fallback, collision-suffixed against
-/// `existing` (`-2`, `-3`, …).
-fn default_id(name: &str, existing: &[View]) -> String {
-    let base = slugify(name);
-    let base = if base.is_empty() { "view" } else { base.as_str() };
-    let mut id = base.to_string();
+/// Shared id resolution: keep `requested` when free, otherwise suffix `-2`, `-3`, …
+/// (or derive a slug from `name` when `requested` is empty).
+fn resolve_id_with(requested: &str, name: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !requested.is_empty() && !taken(requested) {
+        return requested.to_string();
+    }
+    let base = if requested.is_empty() {
+        let slug = slugify(name);
+        if slug.is_empty() { "view".to_string() } else { slug }
+    } else {
+        requested.to_string()
+    };
+    let mut id = base.clone();
     let mut n = 2u64;
-    while existing.iter().any(|v| v.id == id) {
+    while taken(&id) {
         id = format!("{base}-{n}");
         n += 1;
     }
@@ -412,7 +639,9 @@ fn slugify(name: &str) -> String {
 /// entries missing one.
 fn normalize_views(views: Vec<View>) -> Vec<View> {
     let mut names = BTreeSet::new();
-    let mut ids = BTreeSet::new();
+    // Hash set keeps id resolution O(1) per view instead of scanning `out` (O(n²)
+    // for the 2000-view file measured in the audit).
+    let mut ids: HashSet<String> = HashSet::new();
     let mut out: Vec<View> = Vec::new();
     for mut view in views {
         let name = view.name.trim().to_string();
@@ -420,8 +649,8 @@ fn normalize_views(views: Vec<View>) -> Vec<View> {
             continue;
         }
         view.name = name;
-        view.id = resolve_id(&view, &out);
-        let _ = ids.insert(view.id.clone());
+        view.id = resolve_id_with(&view.id, &view.name, |id| ids.contains(id));
+        ids.insert(view.id.clone());
         out.push(view);
     }
     out
@@ -867,5 +1096,350 @@ mod tests {
         )]);
         let spec = ViewSpec::User(loaded.views()[0].clone());
         assert_eq!(apply_view(&spec, &notes, &bodies, 0), vec!["项目/笔记/紫水晶.md"]);
+    }
+
+    /// Old (HEAD) `apply_view`, kept only as the reference for the perf probe.
+    fn legacy_apply_view(
+        spec: &ViewSpec,
+        notes: &[NoteMeta],
+        bodies: &[(String, String)],
+        limit: usize,
+    ) -> Vec<String> {
+        let mut body_by_rel: HashMap<&str, &str> = HashMap::with_capacity(notes.len());
+        for (rel, body) in bodies {
+            body_by_rel.entry(rel.as_str()).or_insert(body.as_str());
+        }
+        let mut selected: Vec<(u128, String)> = Vec::with_capacity(notes.len());
+        match spec {
+            ViewSpec::Builtin(Builtin::All) | ViewSpec::Builtin(Builtin::Recent { .. }) => {
+                for note in notes {
+                    selected.push((note.mtime, note.rel.clone()));
+                }
+            }
+            ViewSpec::Builtin(Builtin::Unfiled) => {
+                for note in notes {
+                    if !note.rel.contains('/') {
+                        selected.push((note.mtime, note.rel.clone()));
+                    }
+                }
+            }
+            ViewSpec::User(view) => {
+                let terms = view_terms(&view.query);
+                for note in notes {
+                    let rel = &note.rel;
+                    if !legacy_folder_matches(rel, view.folder.as_deref()) {
+                        continue;
+                    }
+                    let body = body_by_rel.get(rel.as_str()).copied().unwrap_or("");
+                    let title = note.title.to_lowercase();
+                    let rel_lower = rel.to_lowercase();
+                    let body_lower = body.to_lowercase();
+                    if !terms.iter().all(|term| {
+                        title.contains(term) || rel_lower.contains(term) || body_lower.contains(term)
+                    }) {
+                        continue;
+                    }
+                    if !legacy_tags_match(body, view.tags.as_deref()) {
+                        continue;
+                    }
+                    selected.push((note.mtime, rel.clone()));
+                }
+            }
+        }
+        selected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let user_cap = if limit == 0 { usize::MAX } else { limit };
+        let cap = match spec {
+            ViewSpec::Builtin(Builtin::Recent { limit }) => (*limit).min(user_cap),
+            _ => user_cap,
+        };
+        selected.truncate(cap);
+        selected.into_iter().map(|(_, rel)| rel).collect()
+    }
+
+    fn legacy_folder_matches(rel: &str, folder: Option<&str>) -> bool {
+        let Some(folder) = folder.map(|f| f.trim().trim_matches('/')) else { return true };
+        if folder.is_empty() {
+            return true;
+        }
+        rel == folder || rel.starts_with(folder)
+    }
+
+    fn legacy_tags_match(body: &str, tags: Option<&[String]>) -> bool {
+        let Some(tags) = tags.filter(|t| !t.is_empty()) else { return true };
+        let mut note_tags = BTreeSet::new();
+        for (key, value) in crate::vault::parse_frontmatter_fields(body) {
+            if key.eq_ignore_ascii_case("tags") {
+                for token in tag_tokens(&value) {
+                    let token = token.to_lowercase();
+                    if !token.is_empty() {
+                        note_tags.insert(token);
+                    }
+                }
+            }
+        }
+        tags.iter().all(|tag| note_tags.contains(&tag.to_lowercase()))
+    }
+
+    fn mixed_notes() -> Vec<NoteMeta> {
+        vec![
+            note("Inbox/Alpha.md", 5),
+            note("Inbox/Beta.md", 5),
+            note("工作/会议记录.md", 9),
+            note("工作/Zeta.md", 1),
+            note("readme.md", 7),
+            note("阅读/紫水晶.md", 3),
+            note("阅读/Notes.md", 3),
+        ]
+    }
+
+    fn mixed_bodies() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("Inbox/Alpha.md", "Alpha body: 链接 and 笔记\n"),
+            ("Inbox/Beta.md", "BETA body with LINKS\n"),
+            ("工作/会议记录.md", "---\ntags: [工作, 会议]\n---\n今天开会讨论链接\n"),
+            ("工作/Zeta.md", "---\ntags: 工作\n---\n没有关键词\n"),
+            ("readme.md", "紫水晶 README\n"),
+            ("阅读/紫水晶.md", "---\ntags: [阅读]\n---\n关于紫水晶的笔记\n"),
+        ]
+    }
+
+    fn mixed_specs() -> Vec<ViewSpec> {
+        vec![
+            ViewSpec::all(),
+            ViewSpec::recent(3),
+            ViewSpec::unfiled(),
+            ViewSpec::User(View::default()),
+            ViewSpec::User(View { query: "链接".into(), ..Default::default() }),
+            ViewSpec::User(View { query: "ALPHA beta".into(), ..Default::default() }),
+            ViewSpec::User(View { query: "紫水晶".into(), ..Default::default() }),
+            ViewSpec::User(View {
+                query: String::new(),
+                folder: Some("工作/".into()),
+                ..Default::default()
+            }),
+            ViewSpec::User(View {
+                query: String::new(),
+                tags: Some(vec!["工作".into()]),
+                ..Default::default()
+            }),
+            ViewSpec::User(View {
+                query: "笔记".into(),
+                tags: Some(vec!["阅读".into()]),
+                ..Default::default()
+            }),
+            ViewSpec::User(View { query: "zzz-missing".into(), ..Default::default() }),
+        ]
+    }
+
+    #[test]
+    fn borrowed_owned_and_legacy_results_agree() {
+        let notes = mixed_notes();
+        let pairs = mixed_bodies();
+        let owned = bodies(&pairs);
+        for spec in mixed_specs() {
+            for limit in [0usize, 1, 2, 3, 200] {
+                let expected = legacy_apply_view(&spec, &notes, &owned, limit);
+                assert_eq!(
+                    apply_view(&spec, &notes, &owned, limit),
+                    expected,
+                    "owned spec {spec:?} limit {limit}"
+                );
+                assert_eq!(
+                    apply_view_borrowed(&spec, &notes, &pairs, limit),
+                    expected,
+                    "borrowed spec {spec:?} limit {limit}"
+                );
+            }
+        }
+
+        // No bodies at all: title/path matching only.
+        let empty: Vec<(&str, &str)> = Vec::new();
+        for spec in mixed_specs() {
+            assert_eq!(
+                apply_view_borrowed(&spec, &notes, &empty, 0),
+                apply_view(&spec, &notes, &empty_bodies(), 0),
+                "empty bodies spec {spec:?}"
+            );
+        }
+
+        // Duplicate rel entries: the first body wins in both variants.
+        let dup = [("readme.md", "first 紫水晶"), ("readme.md", "second")];
+        let spec = ViewSpec::User(View { query: "second".into(), ..Default::default() });
+        assert_eq!(
+            apply_view_borrowed(&spec, &notes, &dup, 0),
+            apply_view(&spec, &notes, &bodies(&dup), 0),
+        );
+    }
+
+    #[test]
+    fn optimized_matching_agrees_with_lowercase_contains() {
+        let haystacks = [
+            "Alpha BETA gamma",
+            "中文内容：链接 笔记 ABC",
+            "Straße ẞ STRASSE",
+            "İstanbul İ I ı",
+            "ΟΣ ΟΔΟΣ ΣΟΦΙΑ",
+            "Kelvin K K",
+            "ǅungla Ǆ ǆ",
+            "ᾈ ᾀ",
+            "under_score-dash.dot",
+            "no case 12345",
+            "",
+        ];
+        let needles = [
+            "",
+            "alpha",
+            "beta",
+            "gamma",
+            "链接",
+            "笔记",
+            "abc",
+            "straße",
+            "ß",
+            "i\u{307}",
+            "i",
+            "istanbul",
+            "i\u{307}stanbul",
+            "σ",
+            "ς",
+            "ος",
+            "k",
+            "kelvin",
+            "ǆ",
+            "ǆungla",
+            "ᾀ",
+            "δ",
+            "中",
+            "123",
+            "no case",
+            "_",
+            "σo",
+            "oσ",
+        ];
+        for hay in haystacks {
+            for needle in needles {
+                assert_eq!(
+                    LowerMatcher::new(needle).matches(hay),
+                    hay.to_lowercase().contains(needle),
+                    "hay {hay:?} needle {needle:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frontmatter_tags_match_full_body_parse() {
+        let cases = [
+            "",
+            "no frontmatter",
+            "---\ntags: [a, b]\n---\nbody",
+            "---\ntags: a, b\n---\r\nbody\r\n",
+            "---\r\ntags: [crlf]\r\n---\r\nbody",
+            "---\ntags:\n  - one\n  - two\n---\nbody",
+            "---\ntags: >\n  folded\n  value\n---\nbody with --- inside",
+            "---\nuntagged: x\n---\n---\ntags: [late]\n---\n",
+            "---\ntags: [unterminated\nbody",
+            "---\ntitle: x\n",
+        ];
+        for body in cases {
+            let mut expected = BTreeSet::new();
+            for (key, value) in crate::vault::parse_frontmatter_fields(body) {
+                if key.eq_ignore_ascii_case("tags") {
+                    for token in tag_tokens(&value) {
+                        let token = token.to_lowercase();
+                        if !token.is_empty() {
+                            expected.insert(token);
+                        }
+                    }
+                }
+            }
+            assert_eq!(frontmatter_tags(body), expected, "body {body:?}");
+        }
+    }
+
+    #[test]
+    fn normalize_many_views_assigns_unique_stable_ids() {
+        let views: Vec<View> = (0..2000)
+            .map(|i| View {
+                id: if i % 3 == 0 { String::new() } else { "dup".into() },
+                name: format!("v{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let out = normalize_views(views);
+        assert_eq!(out.len(), 2000);
+        let ids: BTreeSet<&str> = out.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids.len(), 2000);
+        assert_eq!(out[0].id, "v0");
+        assert_eq!(out[1].id, "dup");
+        assert_eq!(out[2].id, "dup-2");
+        assert_eq!(out[3].id, "v3");
+        // Re-normalizing is stable: no new ids, no duplicates.
+        assert_eq!(normalize_views(out.clone()), out);
+    }
+
+    /// Perf probe kept as an ignored test so the numbers in the audit are
+    /// reproducible:
+    /// `cargo test --release --bin runenote views::perf_probe_8126_notes -- --ignored --nocapture`
+    #[test]
+    #[ignore = "perf probe: run explicitly with --release --ignored --nocapture"]
+    fn perf_probe_8126_notes() {
+        use std::time::Instant;
+
+        let filler =
+            "在笔记系统里，链接和笔记的关系很重要，不同的笔记有不同的结构。RuneNote keeps Markdown notes in a vault. ";
+        let mut notes = Vec::with_capacity(8126);
+        let mut store: Vec<(String, String)> = Vec::with_capacity(8126);
+        for i in 0..8126usize {
+            let rel = format!("{}/note-{i:05}.md", ["01-AI", "02-工作", "03-生活", "Inbox"][i % 4]);
+            notes.push(note(&rel, (i as u128) * 1_000_000));
+            let mut body = String::with_capacity(11_200);
+            body.push_str("---\ntags: [clippings");
+            if i % 7 == 0 {
+                body.push_str(", 工作");
+            }
+            body.push_str("]\n---\n");
+            while body.len() < 11_100 {
+                body.push_str(filler);
+            }
+            if i % 500 == 0 {
+                body.push_str(" 紫水晶 ");
+            }
+            store.push((rel, body));
+        }
+        let total: usize = store.iter().map(|(_, body)| body.len()).sum();
+        eprintln!("probe: notes={} body_bytes={total}", notes.len());
+        let borrowed: Vec<(&str, &str)> =
+            store.iter().map(|(rel, body)| (rel.as_str(), body.as_str())).collect();
+        let specs = [
+            ("kw-common", ViewSpec::User(View { query: "的".into(), ..Default::default() })),
+            ("kw-rare", ViewSpec::User(View { query: "紫水晶".into(), ..Default::default() })),
+            ("kw-multi", ViewSpec::User(View { query: "链接 笔记".into(), ..Default::default() })),
+            (
+                "kw-none",
+                ViewSpec::User(View { query: "zzzz-not-found".into(), ..Default::default() }),
+            ),
+            (
+                "tags",
+                ViewSpec::User(View {
+                    tags: Some(vec!["clippings".into()]),
+                    ..Default::default()
+                }),
+            ),
+            ("empty", ViewSpec::User(View::default())),
+        ];
+        for (name, spec) in &specs {
+            let t = Instant::now();
+            let legacy = legacy_apply_view(spec, &notes, &store, 200);
+            let legacy_ms = t.elapsed().as_secs_f64() * 1000.0;
+            let t = Instant::now();
+            let optimized = apply_view_borrowed(spec, &notes, &borrowed, 200);
+            let optimized_ms = t.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(legacy, optimized, "{name}");
+            eprintln!(
+                "probe {name}: legacy={legacy_ms:.1}ms borrowed={optimized_ms:.1}ms results={}",
+                optimized.len()
+            );
+        }
     }
 }

@@ -36,3 +36,7 @@
 - 回退点：`rollback/pre-perf-2026-12-21`（基线 `38fec09`）。
 - 文件所有权（互斥）：L1 `src/search.rs`；L2 `src/state.rs`；L3 `src/views.rs` + `src/layout.rs`；L4 `src/view/palette.rs`；L5 `src/ai.rs` + `src/app.rs`；L6 `src/ai_confirm.rs` + `src/ai_vision.rs`；L7 `src/embed.rs` + `src/links.rs`。每个 lane 只改自己的文件/测试，不改其他文件；最后主线集成 + `cargo check --tests` + 全量 `cargo test` + `scripts/run-acceptance.sh` + `guardrails.sh`。
 - 默认**只 commit，不发版/不部署**；等用户确认再发。
+
+
+## 4. Phase 2 执行结果
+见 `docs/PERF-FIX-2026-12-21.md`：7 条免费 lane 修复 + 主线借用视图集成；check 0 warnings，967 passed / 7 ignored，acceptance 247s；未发版/未部署。

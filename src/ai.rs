@@ -640,6 +640,36 @@ pub struct AiTask {
     pub cancel: Arc<AtomicBool>,
 }
 
+impl AiTask {
+    /// Append the answer/reasoning text that `content` / `reasoning` do not show yet.
+    /// The streamed buffers only grow, so only the new suffix is copied: polling a long
+    /// reply costs O(new text) instead of cloning the whole buffer every frame.
+    /// Returns the number of bytes copied into each buffer.
+    pub fn sync_streamed(&self, content: &mut String, reasoning: &mut String) -> (usize, usize) {
+        (append_missing_tail(content, &self.delta), append_missing_tail(reasoning, &self.reasoning))
+    }
+}
+
+/// Append `source`'s tail past `target`'s current length and return how many bytes were
+/// copied. `target` is always a prefix of `source` on the streaming path; if it is not (a
+/// caller mutated the shown text), resynchronize instead of panicking on a char boundary.
+fn append_missing_tail(target: &mut String, source: &str) -> usize {
+    if source.len() <= target.len() {
+        return 0;
+    }
+    match source.get(target.len()..) {
+        Some(tail) => {
+            target.push_str(tail);
+            tail.len()
+        }
+        None => {
+            target.clear();
+            target.push_str(source);
+            source.len()
+        }
+    }
+}
+
 /// Agent carrying the connect / read / write timeouts used for every AI request.
 pub fn agent_with_timeouts(connect: Duration, read: Duration, write: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
@@ -663,6 +693,11 @@ pub fn run_chat_stream(
 ) -> Result<String, String> {
     chat_stream_with_agent(&ai_agent(), base_url, api_key, body, task)
 }
+
+/// Streamed text is published to the shared task in batches of at least this many bytes:
+/// the writer appends to a local buffer and takes the lock once per batch, so the UI never
+/// waits behind a per-chunk copy of the whole reply.
+const STREAM_PUBLISH_BYTES: usize = 8 * 1024;
 
 /// [`run_chat_stream`] with an explicit agent (tests inject short timeouts).
 pub fn chat_stream_with_agent(
@@ -713,6 +748,9 @@ pub fn chat_stream_with_agent(
     let started = Instant::now();
     let mut full = String::new();
     let mut reasoning = String::new();
+    // Not yet published to the shared task; flushed in batches so the lock is taken rarely.
+    let mut pending = String::new();
+    let mut pending_reasoning = String::new();
     let mut finish: Option<String> = None;
     let mut usage: Option<TokenUsage> = None;
     for line in reader.lines() {
@@ -727,6 +765,8 @@ pub fn chat_stream_with_agent(
             SseEvent::Error(text) => {
                 let msg = format!("AI 请求失败: {text}");
                 if let Ok(mut t) = task.lock() {
+                    t.delta.push_str(&pending);
+                    t.reasoning.push_str(&pending_reasoning);
                     t.error = Some(msg.clone());
                     t.done = true;
                 }
@@ -734,14 +774,22 @@ pub fn chat_stream_with_agent(
             }
             SseEvent::Delta(d) => {
                 full.push_str(&d);
-                if let Ok(mut t) = task.lock() {
-                    t.delta = full.clone();
+                pending.push_str(&d);
+                if pending.len() >= STREAM_PUBLISH_BYTES {
+                    if let Ok(mut t) = task.lock() {
+                        t.delta.push_str(&pending);
+                        pending.clear();
+                    }
                 }
             }
             SseEvent::Reasoning(r) => {
                 reasoning.push_str(&r);
-                if let Ok(mut t) = task.lock() {
-                    t.reasoning = reasoning.clone();
+                pending_reasoning.push_str(&r);
+                if pending_reasoning.len() >= STREAM_PUBLISH_BYTES {
+                    if let Ok(mut t) = task.lock() {
+                        t.reasoning.push_str(&pending_reasoning);
+                        pending_reasoning.clear();
+                    }
                 }
             }
             SseEvent::Finish(f) => finish = Some(f),
@@ -753,8 +801,15 @@ pub fn chat_stream_with_agent(
     let max_tokens = body.get("max_tokens").and_then(|m| m.as_u64()).unwrap_or(0) as u32;
     let outcome = stream_outcome(full.chars().count(), finish.as_deref(), max_tokens);
     if let Ok(mut t) = task.lock() {
-        t.delta = full.clone();
-        t.reasoning = reasoning.clone();
+        t.delta.push_str(&pending);
+        t.reasoning.push_str(&pending_reasoning);
+        // The shared buffers only grow; repair one only if a lost lock skipped a flush.
+        if t.delta.len() != full.len() {
+            t.delta = full.clone();
+        }
+        if t.reasoning.len() != reasoning.len() {
+            t.reasoning = reasoning.clone();
+        }
         t.usage = usage;
         t.duration_ms = Some(duration_ms);
         t.done = true;
@@ -1495,5 +1550,191 @@ mod tests {
         assert!(p.contains("紫水晶 项目"), "{p}");
         assert!(p.contains("[[相对路径]]"), "{p}");
         assert!(!p.contains("  "), "the query is trimmed: {p}");
+    }
+
+    // Incremental consumption: only the not-yet-shown tail is copied, and an unchanged
+    // buffer costs nothing (the old poll cloned + compared the whole delta every frame).
+    #[test]
+    fn sync_streamed_copies_only_the_new_tail() {
+        let mut task = AiTask::default();
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        task.delta.push_str("abc");
+        task.reasoning.push_str("想想");
+        assert_eq!(task.sync_streamed(&mut content, &mut reasoning), (3, 6));
+        assert_eq!((content.as_str(), reasoning.as_str()), ("abc", "想想"));
+        assert_eq!(task.sync_streamed(&mut content, &mut reasoning), (0, 0), "unchanged buffers copy nothing");
+        task.delta.push_str("def");
+        assert_eq!(task.sync_streamed(&mut content, &mut reasoning), (3, 0));
+        assert_eq!(content, "abcdef");
+        assert_eq!(reasoning, "想想");
+    }
+
+    /// One-shot SSE server: streams `lines` as chunked HTTP and closes. `delay` is applied
+    /// after every line so a test can cancel mid-stream.
+    fn serve_sse(lines: Vec<String>, delay: Duration) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            // Consume the whole request first: closing with unread bytes would send RST and
+            // throw away response data the client has not read yet.
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&buf[..n]);
+                        let Some(head_end) = req.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                        let head = String::from_utf8_lossy(&req[..head_end]);
+                        let body_len = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if req.len() >= head_end + 4 + body_len {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            for line in lines {
+                let data = format!("{line}\n\n");
+                let chunk = format!("{:x}\r\n{data}\r\n", data.len());
+                if stream.write_all(chunk.as_bytes()).is_err() {
+                    return;
+                }
+                let _ = stream.flush();
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        });
+        (addr, handle)
+    }
+
+    fn sse_delta(text: &str) -> String {
+        format!(r#"data: {{"choices":[{{"delta":{{"content":"{text}"}}}}]}}"#)
+    }
+
+    fn sse_reasoning(text: &str) -> String {
+        format!(r#"data: {{"choices":[{{"delta":{{"reasoning_content":"{text}"}}}}]}}"#)
+    }
+
+    fn stream_body() -> serde_json::Value {
+        serde_json::json!({ "model": "m", "max_tokens": 8192 })
+    }
+
+    // A 4 MiB reply arrives complete and in order, usage/finish are applied, and the shared
+    // task holds the whole text (the writer publishes in batches, not by cloning per chunk).
+    #[test]
+    fn long_stream_stays_complete_and_ordered() {
+        let chunk = "abcdef01".repeat(128); // 1024 bytes
+        let count = 4096; // 4 MiB
+        let mut lines: Vec<String> = (0..count).map(|_| sse_delta(&chunk)).collect();
+        lines.push(r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}"#.into());
+        lines.push(r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#.into());
+        lines.push("data: [DONE]".into());
+        let (addr, server) = serve_sse(lines, Duration::ZERO);
+        let task = Arc::new(Mutex::new(AiTask::default()));
+        let started = Instant::now();
+        let got = chat_stream_with_agent(&ai_agent(), &format!("http://{addr}/v1"), "sk-x", &stream_body(), &task).unwrap();
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+        let expected = chunk.repeat(count);
+        assert_eq!(got.len(), 4 * 1024 * 1024);
+        assert_eq!(got, expected);
+        let t = task.lock().unwrap();
+        assert_eq!(t.delta, expected);
+        assert!(t.done);
+        assert!(t.error.is_none());
+        assert_eq!(t.usage.unwrap().total_tokens, 30);
+        assert!(t.duration_ms.is_some());
+        assert!(elapsed < Duration::from_secs(30), "4 MiB stream took {elapsed:?}");
+    }
+
+    // Reasoning text is accumulated incrementally too and never leaks into the answer.
+    #[test]
+    fn long_reasoning_stream_is_kept_apart() {
+        let chunk = "r".repeat(1024);
+        let count = 64; // 64 KiB, several publish batches
+        let mut lines: Vec<String> = (0..count).map(|_| sse_reasoning(&chunk)).collect();
+        lines.push("data: [DONE]".into());
+        let (addr, server) = serve_sse(lines, Duration::ZERO);
+        let task = Arc::new(Mutex::new(AiTask::default()));
+        let got = chat_stream_with_agent(&ai_agent(), &format!("http://{addr}/v1"), "sk-x", &stream_body(), &task).unwrap();
+        server.join().unwrap();
+        assert_eq!(got, "");
+        let t = task.lock().unwrap();
+        assert_eq!(t.reasoning, chunk.repeat(count));
+        assert!(t.delta.is_empty());
+        assert!(t.done && t.error.is_none());
+    }
+
+    // Cancelling mid-stream stops the writer, keeps the partial reply and is not an error.
+    #[test]
+    fn cancel_mid_stream_keeps_the_partial_reply() {
+        let chunk = "c".repeat(1024);
+        let count = 512; // 512 KiB, written slowly enough to cancel in the middle
+        let mut lines: Vec<String> = (0..count).map(|_| sse_delta(&chunk)).collect();
+        lines.push("data: [DONE]".into());
+        let (addr, server) = serve_sse(lines, Duration::from_millis(2));
+        let task = Arc::new(Mutex::new(AiTask::default()));
+        let task2 = Arc::clone(&task);
+        let handle = std::thread::spawn(move || {
+            chat_stream_with_agent(&ai_agent(), &format!("http://{addr}/v1"), "sk-x", &stream_body(), &task2)
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if task.lock().unwrap().delta.len() >= 2 * STREAM_PUBLISH_BYTES {
+                break;
+            }
+            assert!(Instant::now() < deadline, "stream never published a batch");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        stop_task(&task);
+        let res = handle.join().unwrap();
+        server.join().unwrap();
+        let t = task.lock().unwrap();
+        assert!(t.done);
+        assert!(t.error.is_none(), "{:?}", t.error);
+        assert!(!t.delta.is_empty());
+        assert!(t.delta.len() < count * 1024, "cancel stopped before the end");
+        assert!(chunk.repeat(count).starts_with(&t.delta));
+        assert_eq!(res.unwrap(), t.delta, "the returned text is the published partial");
+    }
+
+    // An in-stream error keeps the bytes received before it, even when they are still in
+    // the writer's unpublished batch, and marks the task.
+    #[test]
+    fn stream_error_keeps_the_bytes_before_it() {
+        let chunk = "e".repeat(1024);
+        let lines = vec![
+            sse_delta(&chunk),
+            sse_delta(&chunk),
+            r#"data: {"error":{"message":"rate limited"}}"#.into(),
+        ];
+        let (addr, server) = serve_sse(lines, Duration::ZERO);
+        let task = Arc::new(Mutex::new(AiTask::default()));
+        let res = chat_stream_with_agent(&ai_agent(), &format!("http://{addr}/v1"), "sk-x", &stream_body(), &task);
+        server.join().unwrap();
+        let msg = res.unwrap_err();
+        assert!(msg.contains("rate limited"), "{msg}");
+        let t = task.lock().unwrap();
+        assert_eq!(t.delta, chunk.repeat(2));
+        assert!(t.done);
+        assert!(t.error.as_deref().unwrap().contains("rate limited"));
     }
 }

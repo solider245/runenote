@@ -1761,6 +1761,9 @@ impl EmbedIndexStatus {
 /// Outcome of one background embedding build, handed to `poll` through an `Arc<Mutex<_>>`.
 pub struct EmbedBuildOutcome {
     pub report: Option<crate::embed::UpdateReport>,
+    /// Note texts the worker prepared (readable notes); the UI total is corrected to
+    /// this once the build is collected.
+    pub prepared: usize,
     pub error: Option<String>,
     pub aborted: bool,
     pub elapsed_ms: u128,
@@ -2098,6 +2101,23 @@ pub struct BodyCacheEntry {
     pub body: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `fs::metadata` calls made by `ensure_body_cache` on this thread. Thread-local so
+    /// parallel tests cannot pollute each other's counts.
+    static BODY_CACHE_STATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_body_cache_stat() {
+    BODY_CACHE_STATS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn body_cache_stat_count() -> usize {
+    BODY_CACHE_STATS.with(|c| c.get())
+}
+
 /// Drop cached bodies whose note no longer exists (#70) so a long session does not keep
 /// deleted notes in memory. Returns how many entries were removed.
 pub fn retain_existing_bodies(
@@ -2344,6 +2364,9 @@ impl ScanSummary {
 pub struct LinkBuildOutcome {
     pub graph: Option<crate::links::LinkGraph>,
     pub sig: u64,
+    /// [`AppState::link_build_generation`] at request time: a result from an older
+    /// generation is dropped (the vault changed while it was building).
+    pub generation: u64,
     pub elapsed_ms: u128,
     pub notes: usize,
     pub bodies: usize,
@@ -2401,6 +2424,10 @@ pub struct AppState {
     /// Background link-graph build for large vaults (never blocks the UI thread).
     pub link_task: Option<Arc<Mutex<Option<LinkBuildOutcome>>>>,
     pub link_building: bool,
+    /// Bumped whenever the cached graph is invalidated or dropped. A background build
+    /// remembers the generation it started in; [`AppState::poll_link_build`] discards a
+    /// result whose generation is no longer current instead of installing stale data.
+    link_build_generation: u64,
     pub link_build_error: Option<String>,
     /// v0.4.0 embedding index (`app_dir/ai-index/<vault-key>/`) for the open vault.
     pub embed_index: EmbedIndexState,
@@ -2725,6 +2752,7 @@ impl AppState {
             link_graph_ms: 0,
             link_task: None,
             link_building: false,
+            link_build_generation: 0,
             link_build_error: None,
             embed_index: EmbedIndexState::default(),
             views_store: None,
@@ -3218,18 +3246,44 @@ impl AppState {
         }
     }
 
+    /// Notes whose last recorded mtime is this recent are re-validated with `stat` on
+    /// every [`Self::ensure_body_cache`] even when the scan snapshot matches the cache:
+    /// a file written seconds ago (sync client, external editor, tests) may change again
+    /// before the next scan. Older notes are trusted until an explicit event (save /
+    /// refresh / vault switch / focus refresh) re-scans or drops them.
+    const BODY_CACHE_RECENT_NS: u128 = 30 * 1_000_000_000;
+
     /// Refresh [`Self::body_cache`] in place for the current vault: re-read notes whose
     /// (mtime, size) changed or that are new, and drop entries for notes that no longer
     /// exist (#70). Returns the rels whose stale body could not be re-read this round;
     /// their old cache entry is kept (existing clean-up rules) but must not be served.
+    ///
+    /// Validation is driven by the mtime the last vault scan already recorded
+    /// ([`vault::NoteMeta::mtime`]) instead of `stat`-ing every note on each search: a
+    /// matching mtime means the file did not change since the scan, and every explicit
+    /// mutation (save, rename, delete, refresh, vault switch) either drops the cache
+    /// entry or re-scans. Notes whose recorded mtime is very recent are still `stat`ed
+    /// (see [`BODY_CACHE_RECENT_NS`]), because a file written seconds ago can change
+    /// again before the next scan.
     fn ensure_body_cache(&mut self) -> std::collections::HashSet<String> {
         let mut unreadable = std::collections::HashSet::new();
-        let Some(v) = &self.vault else { return unreadable };
+        let Some(v) = self.vault.as_mut() else { return unreadable };
         let root = v.root.clone();
-        let seen: std::collections::HashSet<&str> = v.notes.iter().map(|n| n.rel.as_str()).collect();
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let cache = &mut self.body_cache;
-        for note in &v.notes {
+        for note in v.notes.iter_mut() {
             let rel = note.rel.as_str();
+            let cached = cache.get(rel);
+            let scan_matches = cached.is_some_and(|e| e.mtime_ns == note.mtime);
+            let recent = note.mtime > 0 && now_ns.saturating_sub(note.mtime) <= Self::BODY_CACHE_RECENT_NS;
+            if scan_matches && !recent {
+                continue;
+            }
+            #[cfg(test)]
+            count_body_cache_stat();
             let meta = std::fs::metadata(root.join(rel)).ok();
             let mtime_ns = meta
                 .as_ref()
@@ -3238,19 +3292,26 @@ impl AppState {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            if cache.get(rel).is_some_and(|e| e.mtime_ns == mtime_ns && e.len == len) {
+            if cached.is_some_and(|e| e.mtime_ns == mtime_ns && e.len == len) {
+                // The cached copy is newer than the scan snapshot: adopt the file mtime
+                // so the next call can trust it again.
+                note.mtime = mtime_ns;
                 continue;
             }
             match vault::read_note(&root, rel) {
                 Ok(c) => {
-                    let body = vault::split_frontmatter(&c).1.to_string();
+                    // `split_frontmatter` already returns an owned body; taking it avoids
+                    // the second full copy the old `.1.to_string()` made.
+                    let (_, body) = vault::split_frontmatter(&c);
                     cache.insert(rel.to_string(), BodyCacheEntry { mtime_ns, len, body });
+                    note.mtime = mtime_ns;
                 }
                 Err(_) => {
                     unreadable.insert(rel.to_string());
                 }
             }
         }
+        let seen: std::collections::HashSet<&str> = v.notes.iter().map(|n| n.rel.as_str()).collect();
         cache.retain(|rel, _| seen.contains(rel.as_str()));
         unreadable
     }
@@ -3451,10 +3512,12 @@ impl AppState {
     /// [`QUICK_OPEN_RECENT_LEN`]。供 `open_note` 与 `switch_tab` 共用。
     fn register_recent_note(&mut self, rel: &str) {
         let Some(v) = &self.vault else { return };
-        let present: BTreeSet<String> = v.notes.iter().map(|n| n.rel.clone()).collect();
+        // `v.notes` is sorted by rel (the scan installs it that way), so existence checks
+        // are O(log N) instead of cloning all rels into a BTreeSet on every open/switch.
+        let exists = |r: &str| v.notes.binary_search_by(|n| n.rel.as_str().cmp(r)).is_ok();
         // 只保留 vault 中仍存在的条目。
-        self.recent_notes.retain(|r| present.contains(r.as_str()));
-        if !present.contains(rel) {
+        self.recent_notes.retain(|r| exists(r));
+        if !exists(rel) {
             return;
         }
         self.recent_notes.retain(|r| r != rel);
@@ -3471,12 +3534,17 @@ impl AppState {
         if !q.is_empty() {
             return crate::search::filter_notes(&v.notes, q).into_iter().cloned().collect();
         }
-        let present: BTreeSet<String> = v.notes.iter().map(|n| n.rel.clone()).collect();
+        // Same sorted-rel binary search as `register_recent_note`: no BTreeSet clone and
+        // no 5×N linear scan per frame.
         let recents: Vec<NoteMeta> = self
             .recent_notes
             .iter()
-            .filter(|r| present.contains(r.as_str()))
-            .filter_map(|r| v.notes.iter().find(|n| &n.rel == r).map(NoteMeta::clone))
+            .filter_map(|r| {
+                v.notes
+                    .binary_search_by(|n| n.rel.as_str().cmp(r.as_str()))
+                    .ok()
+                    .map(|i| v.notes[i].clone())
+            })
             .collect();
         if !recents.is_empty() {
             return recents;
@@ -6874,10 +6942,15 @@ impl AppState {
 
     /// Mark the cached link graph stale while keeping the old graph visible (the
     /// links panel shows 待更新 instead of blanking); a later request rebuilds it.
+    ///
+    /// A background build that is already running is **not** discarded: it keeps its
+    /// task slot so no second build is started for the same vault (saving a note while
+    /// the graph builds used to run two full builds, ~2× CPU). Its result is tagged with
+    /// the old generation and dropped by [`Self::poll_link_build`] if it finishes after
+    /// this invalidation; the links panel then asks for a fresh build if it is open.
     pub fn invalidate_links(&mut self) {
         self.link_graph_sig = None;
-        self.link_task = None;
-        self.link_building = false;
+        self.link_build_generation = self.link_build_generation.wrapping_add(1);
         self.link_build_error = None;
     }
 
@@ -6889,6 +6962,7 @@ impl AppState {
         self.link_task = None;
         self.link_build_error = None;
         self.link_graph_sig = None;
+        self.link_build_generation = self.link_build_generation.wrapping_add(1);
     }
 
     /// True when the cached link graph no longer matches the open vault.
@@ -6958,6 +7032,7 @@ impl AppState {
         self.link_task = Some(Arc::clone(&slot));
         self.link_building = true;
         self.link_build_error = None;
+        let generation = self.link_build_generation;
         let total = notes.len();
         self.ui_log(&format!("链接图后台构建开始: notes={total}"));
         std::thread::spawn(move || {
@@ -6978,6 +7053,7 @@ impl AppState {
             let outcome = LinkBuildOutcome {
                 graph: Some(graph),
                 sig,
+                generation,
                 elapsed_ms: started.elapsed().as_millis(),
                 notes: notes.len(),
                 bodies: bodies.len(),
@@ -7013,9 +7089,14 @@ impl AppState {
             return false;
         };
         let current_sig = self.vault_sig.unwrap_or_else(|| scan_signature(&root));
-        if current_sig != outcome.sig {
-            // Vault changed while building: drop this result; a new request can build.
+        if outcome.generation != self.link_build_generation || current_sig != outcome.sig {
+            // The vault changed while this build was running: never install stale data.
+            // If the links panel is open, start one fresh build right away instead of
+            // leaving it on 待更新 until the user clicks 刷新.
             self.link_build_error = None;
+            if self.right_tab == RightTab::Backlinks {
+                self.request_links_build();
+            }
             return false;
         }
         self.link_build_error = outcome.error.clone();
@@ -7208,21 +7289,11 @@ impl AppState {
         }
         let dir = embed_index_dir(&self.app_dir, &root);
         let model = role.model().to_string();
-        // Note text = title + body, read through the mtime-validated body cache.
-        let unreadable = self.ensure_body_cache();
+        // Only snapshot the note list here: reading bodies, formatting, truncating and
+        // hashing (the ~100–300 ms part) all happen on the worker thread, so the click
+        // returns immediately. The worker only reads the vault; it never writes it.
         let notes = self.vault.as_ref().map(|v| v.notes.clone()).unwrap_or_default();
-        let mut texts: Vec<crate::embed::NoteText> = Vec::with_capacity(notes.len());
-        for note in &notes {
-            if unreadable.contains(&note.rel) {
-                continue;
-            }
-            let Some(entry) = self.body_cache.get(note.rel.as_str()) else { continue };
-            let text = format!("{}: {}", note.title, entry.body);
-            let text = crate::ai::truncate_chars(&text, EMBED_TEXT_CHAR_LIMIT).to_string();
-            let sha = crate::sync::sha256_hex(text.as_bytes());
-            texts.push(crate::embed::NoteText::new(note.rel.clone(), sha, text));
-        }
-        let total = texts.len();
+        let total = notes.len();
         let processed = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         self.embed_index.processed = Arc::clone(&processed);
@@ -7241,35 +7312,56 @@ impl AppState {
         ));
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
-            // Re-open the directory so an existing index is updated incrementally.
-            let mut index = crate::embed::EmbedIndex::open(&dir);
-            index.ensure_model(&model);
-            let mut failures_in_a_row = 0usize;
+            // Prepare the note texts off the UI thread: read, title prefix, truncate, hash.
+            let mut texts: Vec<crate::embed::NoteText> = Vec::with_capacity(notes.len());
             let mut aborted = false;
-            let report = index.update(&texts, &mut |text| {
-                if aborted || cancel.load(Ordering::Relaxed) {
+            for note in &notes {
+                if cancel.load(Ordering::Relaxed) {
                     aborted = true;
-                    return Err("已取消或连续失败，停止请求".to_string());
+                    break;
                 }
-                processed.fetch_add(1, Ordering::Relaxed);
-                match client.embed(text) {
-                    Ok(vector) => {
-                        failures_in_a_row = 0;
-                        Ok(vector)
+                let Ok(content) = crate::vault::read_note(&root, &note.rel) else { continue };
+                let body = crate::vault::split_frontmatter(&content).1;
+                let text = format!("{}: {}", note.title, body);
+                let text = crate::ai::truncate_chars(&text, EMBED_TEXT_CHAR_LIMIT).to_string();
+                let sha = crate::sync::sha256_hex(text.as_bytes());
+                texts.push(crate::embed::NoteText::new(note.rel.clone(), sha, text));
+            }
+            let prepared = texts.len();
+            let (report, save_error) = if aborted {
+                // Cancelled during preparation: nothing was embedded, nothing to save.
+                (None, None)
+            } else {
+                // Re-open the directory so an existing index is updated incrementally.
+                let mut index = crate::embed::EmbedIndex::open(&dir);
+                index.ensure_model(&model);
+                let mut failures_in_a_row = 0usize;
+                let report = index.update(&texts, &mut |text| {
+                    if aborted || cancel.load(Ordering::Relaxed) {
+                        aborted = true;
+                        return Err("已取消或连续失败，停止请求".to_string());
                     }
-                    Err(e) => {
-                        failures_in_a_row += 1;
-                        if failures_in_a_row >= EMBED_MAX_CONSECUTIVE_FAILURES {
-                            aborted = true;
+                    processed.fetch_add(1, Ordering::Relaxed);
+                    match client.embed(text) {
+                        Ok(vector) => {
+                            failures_in_a_row = 0;
+                            Ok(vector)
                         }
-                        Err(e)
+                        Err(e) => {
+                            failures_in_a_row += 1;
+                            if failures_in_a_row >= EMBED_MAX_CONSECUTIVE_FAILURES {
+                                aborted = true;
+                            }
+                            Err(e)
+                        }
                     }
-                }
-            });
-            let save = index.save();
+                });
+                (Some(report), index.save().err().map(|e| format!("保存 embedding 索引失败：{e}")))
+            };
             let outcome = EmbedBuildOutcome {
-                report: Some(report),
-                error: save.err().map(|e| format!("保存 embedding 索引失败：{e}")),
+                report,
+                prepared,
+                error: save_error,
                 aborted,
                 elapsed_ms: started.elapsed().as_millis(),
             };
@@ -7331,7 +7423,9 @@ impl AppState {
         self.embed_index.task = None;
         self.embed_index.building = false;
         let processed = self.embed_index.processed.load(Ordering::Relaxed);
-        self.embed_index.total = self.embed_index.total.max(processed);
+        // The worker prepares texts in the background, so the click-time total is only
+        // the note count; correct it to what was actually offered (unreadable skipped).
+        self.embed_index.total = outcome.prepared.max(processed);
         let mut summary = match &outcome.report {
             Some(report) => report.summary(),
             None => "embedding 索引构建结束".to_string(),
@@ -7412,15 +7506,34 @@ impl AppState {
     }
 
     /// Apply one saved view to the open vault's notes. Read-only.
+    ///
+    /// v0.4.3 perf: borrow bodies straight out of `body_cache` instead of cloning
+    /// all 90 MB via `cached_bodies()`, and use the allocation-free borrowed
+    /// matcher in `views` (B5: 1.1–1.2s -> 7–20ms for CJK queries, 177ms worst ASCII).
     fn compute_view_results(&mut self, view: &crate::views::View) -> Vec<String> {
         if self.vault.is_none() {
             return Vec::new();
         }
         let needs_body = !view.query.trim().is_empty() || view.tags.as_ref().is_some_and(|t| !t.is_empty());
-        let bodies: Vec<(String, String)> = if needs_body { self.cached_bodies() } else { Vec::new() };
         let spec = crate::views::ViewSpec::User(view.clone());
+        if !needs_body {
+            let Some(v) = self.vault.as_ref() else { return Vec::new() };
+            return crate::views::apply_view_borrowed(&spec, &v.notes, &[], SAVED_VIEW_RESULT_LIMIT);
+        }
+        let unreadable = self.ensure_body_cache();
         let Some(v) = self.vault.as_ref() else { return Vec::new() };
-        crate::views::apply_view(&spec, &v.notes, &bodies, SAVED_VIEW_RESULT_LIMIT)
+        let cache = &self.body_cache;
+        let bodies: Vec<(&str, &str)> = v
+            .notes
+            .iter()
+            .filter(|n| !unreadable.contains(&n.rel))
+            .filter_map(|n| {
+                cache
+                    .get(n.rel.as_str())
+                    .map(|entry| (n.rel.as_str(), entry.body.as_str()))
+            })
+            .collect();
+        crate::views::apply_view_borrowed(&spec, &v.notes, &bodies, SAVED_VIEW_RESULT_LIMIT)
     }
 
     /// Open a saved view: it becomes the active one and its results are computed now.
@@ -8209,6 +8322,79 @@ mod ui_robust_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn link_vault(name: &str) -> (PathBuf, AppState) {
+        let root = tmp(name);
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        for i in 0..80 {
+            fs::write(
+                vault_dir.join(format!("n{i:02}.md")),
+                format!("# n{i:02}\n\nlinks [[n00]]\n"),
+            )
+            .unwrap();
+        }
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        (root, AppState::setup(app_dir, Some(vault_dir)))
+    }
+
+    fn poll_links_until_done(s: &mut AppState) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while s.link_building && std::time::Instant::now() < deadline {
+            let _ = s.poll_link_build();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!s.link_building, "background build finishes");
+    }
+
+    // L2 P1 (B2): invalidating while a build runs keeps the worker (no duplicate
+    // build) and its stale result is dropped instead of installed.
+    #[test]
+    fn invalidate_links_keeps_the_running_build_and_drops_its_stale_result() {
+        let (root, mut s) = link_vault("links-invalidate");
+        s.right_tab = RightTab::Ai; // no automatic rebuild in this test
+        s.clear_links();
+        assert!(s.request_links_build());
+        let task_before = Arc::as_ptr(s.link_task.as_ref().unwrap());
+        s.invalidate_links();
+        assert!(s.link_building, "in-flight build is kept");
+        assert_eq!(
+            Arc::as_ptr(s.link_task.as_ref().unwrap()),
+            task_before,
+            "same task slot, not a dropped one"
+        );
+        assert!(!s.request_links_build(), "no second build while one is running");
+        poll_links_until_done(&mut s);
+        assert!(s.link_graph.is_none(), "stale build must not be installed");
+        assert!(s.link_graph_sig.is_none());
+
+        // A fresh request builds again and installs the up-to-date graph.
+        assert!(s.request_links_build());
+        poll_links_until_done(&mut s);
+        assert!(s.link_graph.is_some());
+        assert_eq!(s.link_graph_sig, s.vault_sig);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L2 P1 (B2): with the links panel visible, a stale result is followed by exactly
+    // one fresh build instead of leaving the panel on 待更新.
+    #[test]
+    fn invalidate_links_rebuilds_for_the_visible_links_panel() {
+        let (root, mut s) = link_vault("links-rebuild");
+        s.right_tab = RightTab::Backlinks;
+        s.clear_links();
+        assert!(s.request_links_build());
+        s.invalidate_links();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while s.link_graph.is_none() && std::time::Instant::now() < deadline {
+            let _ = s.poll_link_build();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(s.link_graph.is_some(), "the panel gets a fresh graph");
+        assert_eq!(s.link_graph_sig, s.vault_sig);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn refresh_vault_prunes_body_cache_for_deleted_notes() {
         let (root, mut s) = state_with_vault("cache-prune");
@@ -8227,6 +8413,73 @@ mod ui_robust_tests {
         s.refresh_vault();
         assert!(!s.body_cache.contains_key("a.md"), "deleted note must leave the cache");
         assert!(s.body_cache.contains_key("b.md"), "existing note stays cached");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L2 P1-1: warm search validates against the scan's NoteMeta.mtime instead of
+    // stat-ing every note in the vault on each query.
+    #[test]
+    fn body_cache_does_not_stat_unchanged_notes_after_the_scan() {
+        let (root, mut s) = state_with_vault("cache-no-stat");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "alpha\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "beta\n").unwrap();
+        s.refresh_vault();
+        s.search.mode = SearchMode::Body;
+        s.search.query = TextEdit::new("alpha");
+        s.refresh_search(); // cold: reads both notes
+        assert_eq!(s.body_cache.len(), 2);
+
+        // Give the files an old, stable mtime and rescan: the cached bodies now match
+        // the scan snapshot and must be trusted without touching the filesystem.
+        for rel in ["a.md", "b.md"] {
+            let file = fs::OpenOptions::new().write(true).open(vault_dir.join(rel)).unwrap();
+            file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1))
+                .unwrap();
+        }
+        s.refresh_vault();
+        let before = body_cache_stat_count();
+        s.refresh_search();
+        s.refresh_search();
+        assert_eq!(body_cache_stat_count() - before, 0, "warm searches must not stat the vault");
+        assert_eq!(s.search.body_hits.len(), 1, "cached body is still searched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // L2 P1-1: a note whose scan mtime changed is still re-read (the cache is not
+    // trusted blindly), so external edits picked up by a rescan are never stale.
+    #[test]
+    fn body_cache_rereads_a_note_whose_scan_mtime_changed() {
+        let (root, mut s) = state_with_vault("cache-mtime");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "alpha\n").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(vault_dir.join("a.md"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        s.refresh_vault();
+        s.search.mode = SearchMode::Body;
+        s.search.query = TextEdit::new("alpha");
+        s.refresh_search();
+        assert_eq!(s.search.body_hits.len(), 1);
+
+        fs::write(vault_dir.join("a.md"), "gamma\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(vault_dir.join("a.md"))
+            .unwrap()
+            .set_modified(old + std::time::Duration::from_secs(5))
+            .unwrap();
+        s.refresh_vault();
+        s.search.query = TextEdit::new("gamma");
+        s.refresh_search();
+        assert_eq!(s.search.body_hits.len(), 1, "changed note must be re-read");
+        s.search.query = TextEdit::new("alpha");
+        s.refresh_search();
+        assert!(s.search.body_hits.is_empty(), "stale body must not be served");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -10237,6 +10490,23 @@ mod ui_robust_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // L2 P1-5: 注册最近笔记时保持原有顺序、剔除已不存在的 rel，quick open 直接按序返回。
+    #[test]
+    fn register_recent_note_prunes_missing_and_keeps_order() {
+        let (root, mut s) = state_with_vault("recent-order");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        for name in ["a.md", "b.md", "c.md"] {
+            fs::write(vault_dir.join(name), "# x\n").unwrap();
+        }
+        s.refresh_vault();
+        s.recent_notes = vec!["b.md".into(), "ghost.md".into(), "a.md".into()];
+        s.register_recent_note("c.md");
+        assert_eq!(s.recent_notes, vec!["c.md", "b.md", "a.md"]);
+        let rels: Vec<String> = s.quick_open_matches().iter().map(|n| n.rel.clone()).collect();
+        assert_eq!(rels, vec!["c.md", "b.md", "a.md"], "quick open follows the recent order");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // #44: quick_open_matches 空查询优先返回最近笔记；非空查询走全库模糊搜索；
     // 无最近笔记时回退全部笔记的前 20 条。
     #[test]
@@ -11404,6 +11674,86 @@ mod v040_state_tests {
         assert!(matches!(s.embed_index.status, EmbedIndexStatus::Damaged(_)), "{:?}", s.embed_index.status);
         assert_eq!(s.embedding_index_len(), 0);
         assert!(s.embedding_status_label().contains("索引损坏"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// One-shot OpenAI-embeddings mock (std only). Returns the base URL and a handle
+    /// yielding the raw request.
+    fn start_embed_mock(vector: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = format!(r#"{{"data":[{{"embedding":{vector}}}]}}"#);
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut expected: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if expected.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        let len = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        expected = Some(pos + 4 + len);
+                    }
+                }
+                if expected.is_some_and(|total| buf.len() >= total) {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8_lossy(&buf).to_string()
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    // L2 P1-8: the embedding build prepares note texts on the worker thread (the UI call
+    // no longer reads/truncates/hashes the vault) and still updates + saves the index.
+    #[test]
+    fn embedding_build_prepares_texts_in_the_background_and_updates_the_index() {
+        let (root, mut s) = state_with_vault("embed-build");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n\n正文\n").unwrap();
+        s.refresh_vault();
+        let (base, mock) = start_embed_mock("[0.25,0.5]");
+        s.config.ai.embedding =
+            AiRoleSettings { base_url: base, api_key: "sk-test".into(), model: "embed-x".into() };
+        assert!(s.body_cache.is_empty());
+        assert!(s.start_embedding_index_build());
+        assert!(s.embed_index.building);
+        assert_eq!(s.embed_index.total, 1);
+        assert!(s.body_cache.is_empty(), "preparation must not run on the UI thread");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while s.embed_index.building && std::time::Instant::now() < deadline {
+            let _ = s.poll_embedding_index();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!s.embed_index.building, "background build finishes");
+        let summary = s.embed_index.last_summary.clone().unwrap_or_default();
+        assert!(summary.contains("新增 1"), "{summary}");
+        assert_eq!(s.embedding_index_len(), 1);
+        assert_eq!(s.embed_index.total, 1);
+        let request = mock.join().unwrap();
+        assert!(request.contains("embed-x"), "{request}");
         let _ = fs::remove_dir_all(&root);
     }
 

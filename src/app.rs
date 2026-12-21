@@ -8,7 +8,7 @@ use crate::ai::AiMessage;
 use crate::mcp::McpStatus;
 use crate::notify::NotifyEvent;
 use crate::state::{
-    AppState, EDITOR_FONT_SIZE_STEP, EditorMode, RightTab, SearchMode, SettingsSection,
+    AiState, AppState, EDITOR_FONT_SIZE_STEP, EditorMode, RightTab, SearchMode, SettingsSection,
     ThemePref, View,
 };
 use crate::view;
@@ -541,52 +541,16 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
 
     // 5. AI streaming task.
     if s.ai.streaming {
-        if let Some(task) = s.ai.task.clone() {
-            let (delta, reasoning, done, error, notice, usage, duration_ms) = {
-                match task.lock() {
-                    Ok(g) => (
-                        g.delta.clone(),
-                        g.reasoning.clone(),
-                        g.done,
-                        g.error.clone(),
-                        g.notice.clone(),
-                        g.usage,
-                        g.duration_ms,
-                    ),
-                    Err(_) => (String::new(), String::new(), true, Some("AI 任务状态异常".into()), None, None, None),
-                }
-            };
-            if let Some(last) = s.ai.messages.last_mut() {
-                if last.role == "assistant" && !last.error {
-                    if last.content != delta {
-                        last.content = delta;
-                        changed = true;
-                    }
-                    if last.reasoning != reasoning {
-                        last.reasoning = reasoning;
-                        changed = true;
-                    }
-                }
+        let outcome = poll_ai_task(&mut s.ai);
+        if outcome.copied > 0 || outcome.done {
+            changed = true;
+        }
+        if outcome.done {
+            if let Some(err) = outcome.error {
+                s.notify_event(NotifyEvent::AiError, err);
             }
-            if done {
-                s.ai.streaming = false;
-                s.ai.task = None;
-                s.ai.usage = usage;
-                s.ai.duration_ms = duration_ms;
-                s.ai.notice = notice;
-                if let Some(err) = error {
-                    // Drop the empty placeholder so the error bubble is the only reply shown.
-                    if s.ai.messages.last().is_some_and(|m| m.role == "assistant" && !m.error && m.content.is_empty()) {
-                        s.ai.messages.pop();
-                    }
-                    s.ai.last_error = Some(err.clone());
-                    s.ai.messages.push(AiMessage::error(err.clone()));
-                    s.notify_event(NotifyEvent::AiError, err);
-                }
-                // Completed (or failed) reply: persist this note's conversation.
-                s.flush_ai_chat();
-                changed = true;
-            }
+            // Completed (or failed) reply: persist this note's conversation.
+            s.flush_ai_chat();
         }
     }
 
@@ -717,6 +681,69 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     }
 
     changed
+}
+
+/// What one poll of the AI streaming task did: bytes appended to the visible reply, the
+/// terminal flag, and the error (if any) the caller must notify.
+#[derive(Default)]
+struct AiPoll {
+    copied: usize,
+    done: bool,
+    error: Option<String>,
+}
+
+/// Copy only the text the writer published since the last frame into the streaming
+/// message, then apply the terminal state. The task lock is taken once per poll and is
+/// only held while appending the new tail, never while cloning the whole reply.
+fn poll_ai_task(ai: &mut AiState) -> AiPoll {
+    let Some(task) = ai.task.clone() else { return AiPoll::default() };
+    let mut out = AiPoll::default();
+    match task.lock() {
+        Ok(g) => {
+            if let Some(last) = ai.messages.last_mut() {
+                if last.role == "assistant" && !last.error {
+                    let (answer, trace) = g.sync_streamed(&mut last.content, &mut last.reasoning);
+                    out.copied = answer + trace;
+                }
+            }
+            if g.done {
+                out.done = true;
+                ai.streaming = false;
+                ai.task = None;
+                ai.usage = g.usage;
+                ai.duration_ms = g.duration_ms;
+                ai.notice = g.notice.clone();
+                if let Some(err) = g.error.clone() {
+                    // Drop the empty placeholder so the error bubble is the only reply shown.
+                    if ai.messages.last().is_some_and(|m| m.role == "assistant" && !m.error && m.content.is_empty()) {
+                        ai.messages.pop();
+                    }
+                    ai.last_error = Some(err.clone());
+                    ai.messages.push(AiMessage::error(err.clone()));
+                    out.error = Some(err);
+                }
+            }
+        }
+        Err(_) => {
+            // Same as before: discard the partial reply and surface one error bubble.
+            if let Some(last) = ai.messages.last_mut() {
+                if last.role == "assistant" && !last.error {
+                    last.content.clear();
+                    last.reasoning.clear();
+                }
+            }
+            out.done = true;
+            ai.streaming = false;
+            ai.task = None;
+            ai.last_error = Some("AI 任务状态异常".into());
+            if ai.messages.last().is_some_and(|m| m.role == "assistant" && !m.error && m.content.is_empty()) {
+                ai.messages.pop();
+            }
+            ai.messages.push(AiMessage::error("AI 任务状态异常"));
+            out.error = Some("AI 任务状态异常".into());
+        }
+    }
+    out
 }
 
 pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -932,4 +959,125 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::{AiTask, TokenUsage};
+    use std::sync::{Arc, Mutex};
+
+    fn streaming_ai() -> AiState {
+        let mut ai = AiState::default();
+        ai.messages.push(AiMessage::assistant(""));
+        ai.streaming = true;
+        ai.task = Some(Arc::new(Mutex::new(AiTask::default())));
+        ai
+    }
+
+    // A long reply is consumed incrementally: every published byte is copied exactly once
+    // (no per-frame clone of the whole delta), and the visible text stays in order.
+    #[test]
+    fn poll_ai_task_copies_each_streamed_byte_once() {
+        let mut ai = streaming_ai();
+        let task = ai.task.clone().unwrap();
+        let mut expected = String::new();
+        let mut copied = 0usize;
+        for i in 0..4096 {
+            let chunk = format!("{i:04}-{}", "z".repeat(1019)); // 1 KiB
+            expected.push_str(&chunk);
+            task.lock().unwrap().delta.push_str(&chunk);
+            copied += poll_ai_task(&mut ai).copied;
+        }
+        assert_eq!(expected.len(), 4 * 1024 * 1024);
+        assert_eq!(ai.messages.last().unwrap().content, expected);
+        assert_eq!(copied, expected.len(), "each byte is copied exactly once");
+        // Nothing new: no copy, no change.
+        let idle = poll_ai_task(&mut ai);
+        assert_eq!((idle.copied, idle.done, idle.error), (0, false, None));
+    }
+
+    // Finishing applies usage / duration / notice and stops streaming exactly once.
+    #[test]
+    fn poll_ai_task_applies_terminal_state_once() {
+        let mut ai = streaming_ai();
+        let task = ai.task.clone().unwrap();
+        {
+            let mut t = task.lock().unwrap();
+            t.delta.push_str("完整回复");
+            t.usage = Some(TokenUsage { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 });
+            t.duration_ms = Some(42);
+            t.notice = Some("被截断".into());
+            t.done = true;
+        }
+        let out = poll_ai_task(&mut ai);
+        assert_eq!(out.copied, "完整回复".len());
+        assert!(out.done);
+        assert!(out.error.is_none());
+        assert!(!ai.streaming);
+        assert!(ai.task.is_none());
+        assert_eq!(ai.messages.last().unwrap().content, "完整回复");
+        assert_eq!(ai.usage.unwrap().total_tokens, 7);
+        assert_eq!(ai.duration_ms, Some(42));
+        assert_eq!(ai.notice.as_deref(), Some("被截断"));
+        let again = poll_ai_task(&mut ai);
+        assert!(!again.done && again.copied == 0, "terminal state is applied once");
+    }
+
+    // Cancel keeps the partial reply and raises no error bubble.
+    #[test]
+    fn poll_ai_task_keeps_partial_reply_on_cancel() {
+        let mut ai = streaming_ai();
+        let task = ai.task.clone().unwrap();
+        {
+            let mut t = task.lock().unwrap();
+            t.delta.push_str("半截回复");
+            t.done = true;
+        }
+        let out = poll_ai_task(&mut ai);
+        assert!(out.done && out.error.is_none());
+        assert_eq!(ai.messages.len(), 1);
+        assert_eq!(ai.messages.last().unwrap().content, "半截回复");
+        assert!(!ai.messages.last().unwrap().error);
+    }
+
+    // An error with no answer drops the empty placeholder and shows only the error bubble.
+    #[test]
+    fn poll_ai_task_surfaces_errors_and_drops_the_empty_placeholder() {
+        let mut ai = streaming_ai();
+        let task = ai.task.clone().unwrap();
+        {
+            let mut t = task.lock().unwrap();
+            t.error = Some("boom".into());
+            t.done = true;
+        }
+        let out = poll_ai_task(&mut ai);
+        assert!(out.done);
+        assert_eq!(out.error.as_deref(), Some("boom"));
+        assert_eq!(ai.messages.len(), 1);
+        assert!(ai.messages[0].error);
+        assert_eq!(ai.messages[0].content, "boom");
+        assert_eq!(ai.last_error.as_deref(), Some("boom"));
+    }
+
+    // An error after some text keeps the partial answer and appends the error bubble.
+    #[test]
+    fn poll_ai_task_keeps_partial_answer_before_an_error() {
+        let mut ai = streaming_ai();
+        let task = ai.task.clone().unwrap();
+        {
+            let mut t = task.lock().unwrap();
+            t.delta.push_str("已收到一半");
+            t.error = Some("断线".into());
+            t.done = true;
+        }
+        let out = poll_ai_task(&mut ai);
+        assert!(out.done);
+        assert_eq!(out.error.as_deref(), Some("断线"));
+        assert_eq!(ai.messages.len(), 2);
+        assert_eq!(ai.messages[0].content, "已收到一半");
+        assert!(!ai.messages[0].error);
+        assert!(ai.messages[1].error);
+        assert_eq!(ai.messages[1].content, "断线");
+    }
 }

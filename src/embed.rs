@@ -48,7 +48,8 @@
 // is wired up.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -182,6 +183,9 @@ pub struct EmbedIndex {
     model: String,
     dim: usize,
     entries: Vec<EmbedEntry>,
+    /// `rel` -> position in `entries`, so [`EmbedIndex::entry`] is O(1) even on
+    /// an 8k-note index. Kept in sync on every mutation of `entries`.
+    by_rel: HashMap<String, usize>,
     /// Per-entry `updated` timestamps preserved across unchanged entries.
     updated: HashMap<String, u64>,
     status: IndexStatus,
@@ -198,6 +202,7 @@ impl EmbedIndex {
             model: String::new(),
             dim: 0,
             entries: Vec::new(),
+            by_rel: HashMap::new(),
             updated: HashMap::new(),
             status: IndexStatus::Missing,
         };
@@ -207,6 +212,7 @@ impl EmbedIndex {
 
     fn load_from_disk(&mut self) {
         self.entries.clear();
+        self.by_rel.clear();
         self.updated.clear();
         self.dim = 0;
         let manifest_path = self.dir.join(MANIFEST_FILE);
@@ -258,6 +264,7 @@ impl EmbedIndex {
         }
         let mut seen: HashSet<String> = HashSet::new();
         let mut entries = Vec::with_capacity(manifest.entries.len());
+        let mut by_rel = HashMap::with_capacity(manifest.entries.len());
         let mut updated = HashMap::with_capacity(manifest.entries.len());
         for (i, item) in manifest.entries.into_iter().enumerate() {
             if !seen.insert(item.rel.clone()) {
@@ -282,10 +289,12 @@ impl EmbedIndex {
                 None => return self.damage(format!("条目 {} 的向量越界", item.rel)),
             };
             updated.insert(item.rel.clone(), item.updated);
+            by_rel.insert(item.rel.clone(), entries.len());
             entries.push(EmbedEntry { rel: item.rel, sha256: item.sha256, dim: vectors.dim, vector });
         }
         self.dim = vectors.dim;
         self.entries = entries;
+        self.by_rel = by_rel;
         self.updated = updated;
         self.status = IndexStatus::Loaded;
     }
@@ -293,6 +302,7 @@ impl EmbedIndex {
     /// Mark the index as damaged: empty it and keep the Chinese explanation.
     fn damage(&mut self, message: impl Into<String>) {
         self.entries.clear();
+        self.by_rel.clear();
         self.updated.clear();
         self.dim = 0;
         self.status =
@@ -331,9 +341,9 @@ impl EmbedIndex {
         &self.entries
     }
 
-    /// The entry for `rel`, if indexed.
+    /// The entry for `rel`, if indexed (O(1) through the `by_rel` index).
     pub fn entry(&self, rel: &str) -> Option<&EmbedEntry> {
-        self.entries.iter().find(|e| e.rel == rel)
+        self.by_rel.get(rel).and_then(|&idx| self.entries.get(idx))
     }
 
     /// Adopt `model`, clearing the index when it changes an already known one:
@@ -349,6 +359,7 @@ impl EmbedIndex {
         self.model = model.to_string();
         if reset {
             self.entries.clear();
+            self.by_rel.clear();
             self.updated.clear();
             self.dim = 0;
         }
@@ -359,6 +370,7 @@ impl EmbedIndex {
     /// change only on the next [`EmbedIndex::save`].
     pub fn reset(&mut self) {
         self.entries.clear();
+        self.by_rel.clear();
         self.updated.clear();
         self.dim = 0;
     }
@@ -485,6 +497,12 @@ impl EmbedIndex {
         }
         report.removed = by_rel.len();
         self.entries = entries;
+        self.by_rel = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| (entry.rel.clone(), idx))
+            .collect();
         self.updated = updated;
         if self.entries.is_empty() {
             self.dim = 0;
@@ -511,47 +529,126 @@ impl EmbedIndex {
     /// Cosine top-k, best first (ties by `rel`). Entries whose dimension does
     /// not match the query, zero vectors and non-finite scores are skipped, so
     /// NaN input yields no hits instead of a panic.
+    ///
+    /// Keeps only the best `top_k` candidates in a bounded heap (O(N log k)),
+    /// borrowing each `rel` while scanning and cloning it only for the hits
+    /// that survive. The returned order is exactly the old full-sort order:
+    /// score descending, then `rel` ascending.
     pub fn search_top_k(&self, query: &[f32], top_k: usize) -> Vec<SearchHit> {
         if top_k == 0 || query.is_empty() {
             return Vec::new();
         }
-        let mut hits: Vec<SearchHit> = Vec::new();
+        // The query norm is the same for every entry: accumulate it once, in
+        // the same order as the old per-entry loop, so scores stay bit-equal.
+        let mut query_norm = 0.0f32;
+        for &y in query {
+            query_norm += y * y;
+        }
+        if !(query_norm > 0.0) {
+            return Vec::new();
+        }
+        // Min-heap of the kept hits (via `Reverse`): its root is the current
+        // worst kept hit, so a better candidate replaces it in O(log k).
+        let mut heap: BinaryHeap<Reverse<Ranked<'_>>> =
+            BinaryHeap::with_capacity(top_k.min(self.entries.len()) + 1);
         for entry in &self.entries {
             if entry.vector.len() != query.len() {
                 continue;
             }
-            let Some(score) = cosine(&entry.vector, query) else { continue };
-            hits.push(SearchHit { rel: entry.rel.clone(), score });
+            let Some(score) = cosine_with_query_norm(&entry.vector, query, query_norm) else {
+                continue;
+            };
+            let candidate = Ranked { score, rel: &entry.rel };
+            if heap.len() < top_k {
+                heap.push(Reverse(candidate));
+            } else if let Some(Reverse(worst)) = heap.peek()
+                && candidate > *worst
+            {
+                heap.pop();
+                heap.push(Reverse(candidate));
+            }
         }
+        let mut hits: Vec<SearchHit> = heap
+            .into_iter()
+            .map(|Reverse(ranked)| SearchHit {
+                rel: ranked.rel.to_string(),
+                score: ranked.score,
+            })
+            .collect();
         hits.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.rel.cmp(&b.rel))
         });
-        hits.truncate(top_k);
         hits
     }
 }
 
-/// Cosine similarity, `None` for zero-length/zero-norm/non-finite input.
-fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
+/// A candidate ordered by rank: greater means better (higher score, then the
+/// smaller `rel`), matching the final sort's tie-break.
+#[derive(Clone, Copy, Debug)]
+struct Ranked<'a> {
+    score: f32,
+    rel: &'a str,
+}
+
+impl PartialEq for Ranked<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Ranked<'_> {}
+
+impl PartialOrd for Ranked<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Ranked<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Scores are finite (cosine filters non-finite), so `partial_cmp` is a
+        // total order here; the fallback mirrors the old sort exactly.
+        self.score
+            .partial_cmp(&other.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| other.rel.cmp(self.rel))
+    }
+}
+
+/// Cosine similarity with the query norm precomputed, `None` for
+/// zero-length/zero-norm/non-finite input. The dot product and `a`'s norm are
+/// accumulated in the same order as [`cosine`], so scores are bit-identical.
+fn cosine_with_query_norm(a: &[f32], b: &[f32], norm_b: f32) -> Option<f32> {
     if a.len() != b.len() || a.is_empty() {
         return None;
     }
     let mut dot = 0.0f32;
     let mut norm_a = 0.0f32;
-    let mut norm_b = 0.0f32;
     for (x, y) in a.iter().zip(b.iter()) {
         dot += x * y;
         norm_a += x * x;
-        norm_b += y * y;
     }
     if !(norm_a > 0.0) || !(norm_b > 0.0) {
         return None;
     }
     let score = dot / (norm_a.sqrt() * norm_b.sqrt());
     score.is_finite().then_some(score)
+}
+
+/// Cosine similarity, `None` for zero-length/zero-norm/non-finite input.
+#[cfg(test)]
+fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
+    if a.len() != b.len() || a.is_empty() {
+        return None;
+    }
+    let mut norm_b = 0.0f32;
+    for &y in b {
+        norm_b += y * y;
+    }
+    cosine_with_query_norm(a, b, norm_b)
 }
 
 // ---------------------------------------------------------------------------
@@ -1423,6 +1520,215 @@ mod tests {
         assert_eq!(index.model(), "model-x");
         assert_eq!(index.entry("a.md").unwrap().vector, vec![0.1, 0.2]);
         handle.join().unwrap();
+        cleanup(&dir);
+    }
+
+    // ──────── by_rel 索引 / top-k 差分 / 性能探针 ────────
+
+    /// Deterministic xorshift so the perf/differential tests need no `rand`.
+    fn next_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn pseudo_vector(state: &mut u64, dim: usize) -> Vec<f32> {
+        (0..dim)
+            .map(|_| ((next_u64(state) >> 40) as f32 / (1u64 << 24) as f32) - 0.5)
+            .collect()
+    }
+
+    /// The pre-optimization implementation: cosine over the whole table, clone
+    /// every rel, full sort, then truncate. Used as the differential oracle.
+    fn reference_top_k(entries: &[EmbedEntry], query: &[f32], top_k: usize) -> Vec<SearchHit> {
+        if top_k == 0 || query.is_empty() {
+            return Vec::new();
+        }
+        let mut hits: Vec<SearchHit> = Vec::new();
+        for entry in entries {
+            if entry.vector.len() != query.len() {
+                continue;
+            }
+            let Some(score) = cosine(&entry.vector, query) else {
+                continue;
+            };
+            hits.push(SearchHit {
+                rel: entry.rel.clone(),
+                score,
+            });
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.rel.cmp(&b.rel))
+        });
+        hits.truncate(top_k);
+        hits
+    }
+
+    #[test]
+    fn entry_index_stays_in_sync_across_mutations() {
+        let dir = tmp_dir("by-rel");
+        let mut index = EmbedIndex::open(&dir);
+        assert!(index.entry("a.md").is_none());
+
+        index.update(
+            &[note("a.md", "h1", "alpha"), note("b.md", "h2", "beta")],
+            &mut |text| Ok(vec![text.len() as f32, 1.0]),
+        );
+        assert_eq!(index.entry("a.md").unwrap().sha256, "h1");
+        assert_eq!(index.entry("b.md").unwrap().sha256, "h2");
+        assert_eq!(index.by_rel.len(), index.entries().len());
+
+        // 失败但保留旧条目：索引必须仍指向旧条目。
+        index.update(
+            &[note("a.md", "h1x", "alpha2")],
+            &mut |_| Err("boom".into()),
+        );
+        assert_eq!(index.entry("a.md").unwrap().sha256, "h1");
+        assert_eq!(index.by_rel.len(), index.entries().len());
+
+        // 删除 b：不能留下陈旧键。
+        index.update(&[note("a.md", "h1", "alpha")], &mut |_| Ok(vec![1.0, 1.0]));
+        assert!(index.entry("b.md").is_none());
+        assert_eq!(index.by_rel.len(), index.entries().len());
+
+        // save -> reopen 走 Loaded 路径。
+        index.ensure_model("m");
+        index.save().unwrap();
+        let mut reopened = EmbedIndex::open(&dir);
+        assert_eq!(reopened.status(), &IndexStatus::Loaded);
+        for entry in reopened.entries() {
+            assert_eq!(reopened.entry(&entry.rel), Some(entry));
+        }
+        assert_eq!(reopened.by_rel.len(), reopened.entries().len());
+
+        // ensure_model 变化：整体清空。
+        assert!(reopened.ensure_model("other"));
+        assert!(reopened.is_empty());
+        assert!(reopened.by_rel.is_empty());
+        assert!(reopened.entry("a.md").is_none());
+
+        // reset：整体清空。
+        reopened.update(&[note("c.md", "h3", "gamma")], &mut |_| Ok(vec![1.0, 0.0]));
+        assert!(reopened.entry("c.md").is_some());
+        reopened.reset();
+        assert!(reopened.entry("c.md").is_none());
+        assert!(reopened.by_rel.is_empty());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn search_top_k_matches_full_sort_exactly() {
+        let dir = tmp_dir("top-k-diff");
+        let mut index = EmbedIndex::open(&dir);
+        // 大量重复向量（分量取自 {-1,0,1}）制造同分，rel 逆序制造 tie-break 压力。
+        let notes: Vec<NoteText> = (0..300)
+            .map(|i| {
+                note(
+                    &format!("note-{:03}.md", 299 - i),
+                    &format!("h{i}"),
+                    &format!("{i}"),
+                )
+            })
+            .collect();
+        index.update(&notes, &mut |text| {
+            let seed: u64 = text.parse().unwrap();
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234;
+            let dim = 6;
+            Ok((0..dim)
+                .map(|_| match next_u64(&mut state) % 3 {
+                    0 => -1.0,
+                    1 => 0.0,
+                    _ => 1.0,
+                })
+                .collect())
+        });
+
+        let mut state = 0xDEAD_BEEF_CAFE_1234u64;
+        let mut queries: Vec<Vec<f32>> = (0..20).map(|_| pseudo_vector(&mut state, 6)).collect();
+        queries.push(vec![0.0; 6]); // 零查询：无命中
+        queries.push(vec![f32::NAN; 6]); // NaN：无命中且不 panic
+        queries.push(vec![1.0; 5]); // 维度不一致：无命中
+        queries.push(Vec::new()); // 空查询
+
+        for query in &queries {
+            for top_k in [0, 1, 2, 5, 12, 13, 299, 300, 1000] {
+                assert_eq!(
+                    index.search_top_k(query, top_k),
+                    reference_top_k(index.entries(), query, top_k),
+                    "query={query:?} top_k={top_k}"
+                );
+            }
+        }
+        cleanup(&dir);
+    }
+
+    /// 8k × 768 模拟索引：对比旧全排序与新有界堆的耗时，以及 entry 线性扫 vs 哈希。
+    /// 运行：`cargo test --release --bin runenote embed::tests::perf_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore = "性能探针，需要 --release --ignored --nocapture"]
+    fn perf_probe_search_8k_768() {
+        const N: usize = 8000;
+        const DIM: usize = 768;
+        let dir = tmp_dir("perf");
+        let mut index = EmbedIndex::open(&dir);
+        let notes: Vec<NoteText> = (0..N)
+            .map(|i| note(&format!("folder/note-{i:05}.md"), "h", &format!("{i}")))
+            .collect();
+        index.update(&notes, &mut |text| {
+            let seed: u64 = text.parse().unwrap();
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xABCD;
+            Ok(pseudo_vector(&mut state, DIM))
+        });
+        let queries: Vec<Vec<f32>> = (0..5)
+            .map(|q| {
+                let mut state = 0x5EED_0000 + q;
+                pseudo_vector(&mut state, DIM)
+            })
+            .collect();
+
+        let _ = index.search_top_k(&queries[0], 13); // warmup
+
+        let mut new_ms: Vec<f64> = Vec::new();
+        let mut old_ms: Vec<f64> = Vec::new();
+        for query in &queries {
+            let start = std::time::Instant::now();
+            let hits = index.search_top_k(query, 13);
+            new_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            let start = std::time::Instant::now();
+            let reference = reference_top_k(index.entries(), query, 13);
+            old_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(hits, reference);
+        }
+
+        // entry：哈希查找 vs 旧的线性扫描，各 10k 次随机查询。
+        let rels: Vec<&str> = index.entries().iter().map(|e| e.rel.as_str()).collect();
+        let mut state = 42u64;
+        let lookups: Vec<&str> = (0..10_000)
+            .map(|_| rels[(next_u64(&mut state) as usize) % N])
+            .collect();
+        let start = std::time::Instant::now();
+        let mut found = 0usize;
+        for rel in &lookups {
+            found += usize::from(index.entry(rel).is_some());
+        }
+        let entry_new = start.elapsed().as_secs_f64() * 1000.0;
+        let start = std::time::Instant::now();
+        for rel in &lookups {
+            found += usize::from(index.entries().iter().any(|e| e.rel == *rel));
+        }
+        let entry_old = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(found, 20_000);
+
+        eprintln!(
+            "B7EMBED perf 8k x 768: search_top_k new={new_ms:?} ms old={old_ms:?} ms; \
+             entry 10k new={entry_new:.3} ms old={entry_old:.3} ms"
+        );
         cleanup(&dir);
     }
 }

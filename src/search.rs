@@ -1,5 +1,7 @@
 //! Filename filtering and full-text body search (pure functions).
 
+use std::borrow::Cow;
+
 use crate::vault::NoteMeta;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10,32 +12,86 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
-/// Subsequence fuzzy match score (higher is better); `None` when not a match.
-pub fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
-    let q: Vec<char> = query.trim().to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+/// Borrow `s` when the per-char lowercase mapping is exact, otherwise lowercase it.
+/// `str::to_lowercase` is context-sensitive only for Greek capital sigma (final `ς`), so
+/// text without `Σ` can be lowered lazily char by char with identical results.
+fn lower_cow(s: &str) -> Cow<'_, str> {
+    if s.contains('Σ') { Cow::Owned(s.to_lowercase()) } else { Cow::Borrowed(s) }
+}
+
+/// The query as the matchers consume it: trimmed, lowercased, whitespace-free. Built once
+/// per call so scoring many candidates does not redo the work.
+fn query_chars(query: &str) -> Vec<char> {
+    let trimmed = query.trim();
+    match lower_cow(trimmed) {
+        Cow::Borrowed(s) => {
+            s.chars().flat_map(char::to_lowercase).filter(|c| !c.is_whitespace()).collect()
+        }
+        Cow::Owned(s) => s.chars().filter(|c| !c.is_whitespace()).collect(),
+    }
+}
+
+/// Subsequence match of `q` (already lowercased, whitespace-free) against `hay`, which must
+/// yield the lowercased characters of the text in order. Returns the score or `None`.
+///
+/// This is the old `Vec<char>` algorithm without materialising either side: `hay` is
+/// consumed lazily and the loop stops as soon as the last query char matches (nothing after
+/// that point can change the score).
+fn fuzzy_match<H: Iterator<Item = char>>(q: &[char], hay: H) -> Option<i64> {
     if q.is_empty() {
         return Some(0);
     }
-    let hay: Vec<char> = text.to_lowercase().chars().collect();
     let mut qi = 0;
     let mut score = 0i64;
     let mut last: Option<usize> = None;
     let mut consecutive = 0i64;
-    for (i, c) in hay.iter().enumerate() {
-        if qi < q.len() && *c == q[qi] {
+    let mut prev: Option<char> = None;
+    for (i, c) in hay.enumerate() {
+        if c == q[qi] {
             let gap = last.map(|l| i.saturating_sub(l + 1)).unwrap_or(0) as i64;
             consecutive = if gap == 0 { consecutive + 1 } else { 0 };
             score += 10 + consecutive * 5 - gap.min(20);
             if last.is_none() || gap > 0 {
-                if i == 0 || !hay[i - 1].is_alphanumeric() {
+                if i == 0 || !prev.is_some_and(|p| p.is_alphanumeric()) {
                     score += 8;
                 }
             }
             last = Some(i);
             qi += 1;
+            if qi == q.len() {
+                return Some(score);
+            }
         }
+        prev = Some(c);
     }
-    if qi == q.len() { Some(score) } else { None }
+    None
+}
+
+/// Score `text` against an already-lowercased query. ASCII text (the common case for
+/// paths and most titles) is matched byte-wise without allocating a lowercased copy;
+/// non-ASCII text reuses `buf` instead of allocating a fresh `Vec<char>` per candidate.
+fn fuzzy_score_chars(q: &[char], text: &str, buf: &mut Vec<char>) -> Option<i64> {
+    if text.is_ascii() {
+        // An ASCII haystack can only ever produce ASCII lowered chars.
+        if q.iter().any(|c| !c.is_ascii()) {
+            return None;
+        }
+        fuzzy_match(q, text.bytes().map(|b| b.to_ascii_lowercase() as char))
+    } else {
+        buf.clear();
+        match lower_cow(text) {
+            Cow::Borrowed(s) => buf.extend(s.chars().flat_map(char::to_lowercase)),
+            Cow::Owned(s) => buf.extend(s.chars()),
+        }
+        fuzzy_match(q, buf.iter().copied())
+    }
+}
+
+/// Subsequence fuzzy match score (higher is better); `None` when not a match.
+pub fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
+    let q = query_chars(query);
+    let mut buf = Vec::new();
+    fuzzy_score_chars(&q, text, &mut buf)
 }
 
 /// Filter notes by title/path fuzzy match, ranked best first. Equal scores break by
@@ -44,11 +100,14 @@ pub fn filter_notes<'a>(notes: &'a [NoteMeta], query: &str) -> Vec<&'a NoteMeta>
     if query.trim().is_empty() {
         return notes.iter().collect();
     }
+    // Build the lowercase query once; the old code rebuilt it for every title and path.
+    let q = query_chars(query);
+    let mut buf = Vec::new();
     let mut scored: Vec<(i64, &NoteMeta)> = notes
         .iter()
         .filter_map(|n| {
-            let s_title = fuzzy_score(query, &n.title);
-            let s_rel = fuzzy_score(query, &n.rel);
+            let s_title = fuzzy_score_chars(&q, &n.title, &mut buf);
+            let s_rel = fuzzy_score_chars(&q, &n.rel, &mut buf);
             match (s_title, s_rel) {
                 (Some(a), Some(b)) => Some((a.max(b) + 5, n)),
                 (Some(a), None) => Some((a + 5, n)),
@@ -85,6 +144,45 @@ fn query_terms(query: &str) -> Vec<String> {
     query.split_whitespace().map(|t| t.to_lowercase()).filter(|t| !t.is_empty()).collect()
 }
 
+/// Boyer-Moore-Horspool shift table for a lowercase ASCII needle.
+fn ascii_ci_skip(needle: &[u8]) -> [usize; 256] {
+    let m = needle.len();
+    let mut skip = [m; 256];
+    for (i, &b) in needle.iter().enumerate().take(m.saturating_sub(1)) {
+        skip[b.to_ascii_lowercase() as usize] = m - 1 - i;
+    }
+    skip
+}
+
+/// Case-insensitive ASCII substring search. `needle` must already be lowercase ASCII and
+/// `skip` its [`ascii_ci_skip`] table. Skips ahead like Boyer-Moore-Horspool, so a rare
+/// term costs far less than one comparison per byte of the line.
+fn contains_ascii_ci(hay: &[u8], needle: &[u8], skip: &[usize; 256]) -> bool {
+    let m = needle.len();
+    if m == 0 {
+        return true;
+    }
+    if m > hay.len() {
+        return false;
+    }
+    let last = m - 1;
+    let mut i = last;
+    while i < hay.len() {
+        let mut j = last;
+        loop {
+            if hay[i - (last - j)].to_ascii_lowercase() != needle[j] {
+                break;
+            }
+            if j == 0 {
+                return true;
+            }
+            j -= 1;
+        }
+        i += skip[hay[i].to_ascii_lowercase() as usize];
+    }
+    false
+}
+
 /// Case-insensitive substring search across note bodies. Multi-word queries require every
 /// term to appear on the same line (AND). Bodies over [`MAX_BODY_SEARCH_BYTES`] are skipped.
 /// Returns note/line/snippet hits, capped at `max_hits` (clamped to `1..=MAX_HITS_LIMIT`).
@@ -113,6 +211,21 @@ where
     for n in notes {
         titles.entry(n.rel.as_str()).or_insert(n.title.as_str());
     }
+    // Longest term first: every term must match anyway, but the longest one rejects a
+    // line fastest, so most lines never get checked against the short terms.
+    let mut match_terms: Vec<&str> = terms.iter().map(String::as_str).collect();
+    match_terms.sort_by_key(|t| std::cmp::Reverse(t.len()));
+    // ASCII terms get a Boyer-Moore-Horspool table; an ASCII line can only match when
+    // every term is ASCII (lowercasing ASCII never produces non-ASCII).
+    let ascii_matchers: Vec<(&str, [usize; 256])> = match_terms
+        .iter()
+        .copied()
+        .filter(|t| t.is_ascii())
+        .map(|t| (t, ascii_ci_skip(t.as_bytes())))
+        .collect();
+    let has_unicode_term = ascii_matchers.len() != match_terms.len();
+    // Reused across lines so non-ASCII lines no longer allocate one String per line.
+    let mut lower = String::new();
     let mut hits = Vec::new();
     'notes: for (rel, body) in bodies {
         let (rel, body) = (rel.as_ref(), body.as_ref());
@@ -120,8 +233,30 @@ where
             continue;
         }
         for (idx, line) in body.lines().enumerate() {
-            let lower = line.to_lowercase();
-            if !terms.iter().all(|t| lower.contains(t.as_str())) {
+            let matched = if line.is_ascii() {
+                // Lowercasing an ASCII line is 1:1, so a case-insensitive byte search is
+                // exactly `line.to_lowercase().contains(term)` without the allocation.
+                !has_unicode_term
+                    && ascii_matchers
+                        .iter()
+                        .all(|(t, skip)| contains_ascii_ci(line.as_bytes(), t.as_bytes(), skip))
+            } else {
+                lower.clear();
+                if line.contains('Σ') {
+                    // Final sigma is context-sensitive in `str::to_lowercase`.
+                    lower.push_str(&line.to_lowercase());
+                } else {
+                    for c in line.chars() {
+                        if c.is_ascii() {
+                            lower.push(c.to_ascii_lowercase());
+                        } else {
+                            lower.extend(c.to_lowercase());
+                        }
+                    }
+                }
+                match_terms.iter().all(|t| lower.contains(*t))
+            };
+            if !matched {
                 continue;
             }
             let title = titles
@@ -339,5 +474,289 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert!(hits[0].snippet.contains("needle"), "{}", hits[0].snippet);
         assert!(hits[0].snippet.chars().count() <= 121);
+    }
+
+    // ---- Differential tests: the optimised matchers must agree exactly with the old
+    // implementations these tests keep verbatim as references. ----
+
+    fn fuzzy_score_naive(query: &str, text: &str) -> Option<i64> {
+        let q: Vec<char> =
+            query.trim().to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+        if q.is_empty() {
+            return Some(0);
+        }
+        let hay: Vec<char> = text.to_lowercase().chars().collect();
+        let mut qi = 0;
+        let mut score = 0i64;
+        let mut last: Option<usize> = None;
+        let mut consecutive = 0i64;
+        for (i, c) in hay.iter().enumerate() {
+            if qi < q.len() && *c == q[qi] {
+                let gap = last.map(|l| i.saturating_sub(l + 1)).unwrap_or(0) as i64;
+                consecutive = if gap == 0 { consecutive + 1 } else { 0 };
+                score += 10 + consecutive * 5 - gap.min(20);
+                if last.is_none() || gap > 0 {
+                    if i == 0 || !hay[i - 1].is_alphanumeric() {
+                        score += 8;
+                    }
+                }
+                last = Some(i);
+                qi += 1;
+            }
+        }
+        if qi == q.len() { Some(score) } else { None }
+    }
+
+    fn filter_notes_naive<'a>(notes: &'a [NoteMeta], query: &str) -> Vec<&'a NoteMeta> {
+        if query.trim().is_empty() {
+            return notes.iter().collect();
+        }
+        let mut scored: Vec<(i64, &NoteMeta)> = notes
+            .iter()
+            .filter_map(|n| {
+                let s_title = fuzzy_score_naive(query, &n.title);
+                let s_rel = fuzzy_score_naive(query, &n.rel);
+                match (s_title, s_rel) {
+                    (Some(a), Some(b)) => Some((a.max(b) + 5, n)),
+                    (Some(a), None) => Some((a + 5, n)),
+                    (None, Some(b)) => Some((b, n)),
+                    (None, None) => None,
+                }
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.mtime.cmp(&a.1.mtime))
+                .then_with(|| a.1.rel.cmp(&b.1.rel))
+        });
+        scored.into_iter().map(|(_, n)| n).collect()
+    }
+
+    fn search_body_naive(
+        notes: &[NoteMeta],
+        bodies: &[(String, String)],
+        query: &str,
+        max_hits: usize,
+    ) -> Vec<SearchHit> {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let max_hits = max_hits.clamp(1, MAX_HITS_LIMIT);
+        let mut titles: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::with_capacity(notes.len());
+        for n in notes {
+            titles.entry(n.rel.as_str()).or_insert(n.title.as_str());
+        }
+        let mut hits = Vec::new();
+        'notes: for (rel, body) in bodies {
+            let (rel, body) = (rel.as_str(), body.as_str());
+            if !body_searchable(body.len()) {
+                continue;
+            }
+            for (idx, line) in body.lines().enumerate() {
+                let lower = line.to_lowercase();
+                if !terms.iter().all(|t| lower.contains(t.as_str())) {
+                    continue;
+                }
+                let title = titles
+                    .get(rel)
+                    .map(|t| (*t).to_string())
+                    .unwrap_or_else(|| NoteMeta::from_rel(rel).title);
+                hits.push(SearchHit {
+                    rel: rel.to_string(),
+                    title,
+                    line: idx + 1,
+                    snippet: make_snippet(line, &terms[0]),
+                });
+                if hits.len() >= max_hits {
+                    break 'notes;
+                }
+            }
+        }
+        hits.sort_by(|a, b| a.rel.cmp(&b.rel).then(a.line.cmp(&b.line)));
+        hits
+    }
+
+    const FUZZY_TEXTS: &[&str] = &[
+        "",
+        "hello world",
+        "Hello World",
+        "runeNote",
+        "README.md",
+        "src/search.rs",
+        "欢迎",
+        "使用说明",
+        "文件夹/嵌套",
+        "数据库 备份",
+        "紫水晶 与 项目",
+        "AI 数据库",
+        "İstanbul",
+        "ΣΟΦΟΣ",
+        "ẞtraße",
+        "STRASSE",
+        "a-b-c",
+        "a_b_c",
+        "日本語のテキスト",
+        "mixed 中文 and English",
+        "😀 emoji",
+        "İİİ",
+        "K",
+    ];
+
+    const FUZZY_QUERIES: &[&str] = &[
+        "",
+        " ",
+        "hy",
+        "HY",
+        "说明",
+        "ai",
+        "AI",
+        "i",
+        "İ",
+        "i̇",
+        "σ",
+        "Σ",
+        "ß",
+        "ss",
+        "a b",
+        "  a   b  ",
+        "nest",
+        "qh",
+        "数据库 备份",
+        "zzz",
+        "long-query-with-中文-and-english",
+    ];
+
+    #[test]
+    fn fuzzy_score_matches_old_implementation_exactly() {
+        for &text in FUZZY_TEXTS {
+            for &query in FUZZY_QUERIES {
+                assert_eq!(
+                    fuzzy_score(query, text),
+                    fuzzy_score_naive(query, text),
+                    "query={query:?} text={text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filter_notes_ranking_matches_old_implementation_exactly() {
+        let notes: Vec<NoteMeta> = [
+            "欢迎.md",
+            "使用说明.md",
+            "文件夹/嵌套.md",
+            "src/search.rs",
+            "README.md",
+            "数据库/备份.md",
+            "AI笔记.md",
+            "İstanbul.md",
+            "ΣΟΦΟΣ.md",
+            "a-b-c.md",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, rel)| NoteMeta::from_rel_mtime(rel, i as u128))
+        .collect();
+        for &q in FUZZY_QUERIES {
+            let got: Vec<&str> = filter_notes(&notes, q).iter().map(|n| n.rel.as_str()).collect();
+            let want: Vec<&str> =
+                filter_notes_naive(&notes, q).iter().map(|n| n.rel.as_str()).collect();
+            assert_eq!(got, want, "query={q:?}");
+        }
+    }
+
+    fn body_corpus() -> (Vec<NoteMeta>, Vec<(String, String)>) {
+        let notes = vec![
+            NoteMeta::from_rel("欢迎.md"),
+            NoteMeta::from_rel("使用说明.md"),
+            NoteMeta::from_rel("文件夹/嵌套.md"),
+        ];
+        let bodies = vec![
+            (
+                "欢迎.md".to_string(),
+                "# 欢迎\n\n这里提到 xyzzy 关键字。\n第二行 NEEDLE MixedCase\n\
+                 İstanbul line\nΣΟΦΟΣ line\n"
+                    .to_string(),
+            ),
+            (
+                "使用说明.md".to_string(),
+                "普通内容\nNEEDLE and 数据库\n备份 数据库\nneedle 数据库 备份 同线\n"
+                    .to_string(),
+            ),
+            (
+                "文件夹/嵌套.md".to_string(),
+                "数据 库\n数据库 备份 同线\nno match here\n".to_string(),
+            ),
+            ("未登记.md".to_string(), "NEEDLE alone\n".to_string()),
+        ];
+        (notes, bodies)
+    }
+
+    #[test]
+    fn body_search_matches_old_implementation_exactly() {
+        let (notes, bodies) = body_corpus();
+        let queries = [
+            "needle", "NEEDLE", "Needle", "紫水晶", "数据库", "数据库 备份", "备份 数据库", "i",
+            "İ", "i̇", "σ", "ΣΟΦΟΣ", "zzzz", "", "   ", "a b", "line", "混合 MixedCase",
+        ];
+        for q in queries {
+            for max in [0usize, 1, 7, 100, 1000, usize::MAX] {
+                assert_eq!(
+                    search_body(&notes, &bodies, q, max),
+                    search_body_naive(&notes, &bodies, q, max),
+                    "query={q:?} max={max}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_ci_search_matches_lowercase_contains() {
+        let needles = ["a", "ab", "aa", "needle", "zz", "abc"];
+        let hays = [
+            "",
+            "a",
+            "A",
+            "aa",
+            "AAAA",
+            "aab",
+            "xAbCx",
+            "needle in a haystack",
+            "NEEDLE",
+            "abababab",
+        ];
+        for n in needles {
+            let skip = ascii_ci_skip(n.as_bytes());
+            for h in hays {
+                assert_eq!(
+                    contains_ascii_ci(h.as_bytes(), n.as_bytes(), &skip),
+                    h.to_lowercase().contains(n),
+                    "needle={n:?} hay={h:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn body_search_case_and_unicode_semantics_are_locked() {
+        let n = vec![NoteMeta::from_rel("a.md")];
+        let body = "İstanbul\nΣΟΦΟΣ\n中文 Needle\n";
+        // ASCII term matches through the ASCII fast path and through lowercase expansion.
+        assert_eq!(search_body(&n, &[("a.md", body)], "NEEDLE", DEFAULT_MAX_HITS).len(), 1);
+        assert_eq!(search_body(&n, &[("a.md", body)], "needle", DEFAULT_MAX_HITS).len(), 1);
+        // 'İ' lowercases to "i\u{307}", so both "i" and "i̇" match that line.
+        assert_eq!(search_body(&n, &[("a.md", body)], "i", DEFAULT_MAX_HITS).len(), 1);
+        assert_eq!(search_body(&n, &[("a.md", body)], "i̇", DEFAULT_MAX_HITS).len(), 1);
+        // Greek capital sigma lowercases to sigma.
+        assert_eq!(search_body(&n, &[("a.md", body)], "σ", DEFAULT_MAX_HITS).len(), 1);
+        // No hit, and a whitespace-only query stays empty.
+        assert!(search_body(&n, &[("a.md", body)], "zzzz", DEFAULT_MAX_HITS).is_empty());
+        assert!(search_body(&n, &[("a.md", body)], "   ", DEFAULT_MAX_HITS).is_empty());
     }
 }

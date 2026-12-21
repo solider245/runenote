@@ -56,6 +56,17 @@
 
 ## Unreleased
 
+### 性能体检与修复（2026-12-21，未发版）
+
+- Phase 1 免费模型 8 lane 体检（B1–B8，`docs/perf/` + `docs/PERF-AUDIT-2026-12-21.md`），Phase 2 7 条免费 lane 并行修复（`docs/PERF-FIX-2026-12-21.md`）：
+  - `search_body`/`filter_notes` 去每行小写分配与 `Vec<char>` 分配（全库搜索分配 89MB→~1MB；标题过滤分配降两个量级）。
+  - `state` 正文缓存信任扫描 mtime（热搜索 stat 8126→0）、quick/recent 去 O(N) 克隆、embedding 文本准备移后台、链接失效不重复建图；`compute_view_results` 改借用 `body_cache` + `views::apply_view_borrowed`（CJK 视图 1.2s→7–20ms，删除 90MB 克隆）。
+  - AI 流式 O(n²) 克隆改增量 append + 尾增量消费（4MB 写线程 4.3s→~4ms；poll 不再整段克隆）。
+  - `ai_confirm::preview_text` 前缀截断不 flatten 全 prompt；vision data URI 一次构建/user_message 移动值。
+  - `EmbedIndex.by_rel` 索引 + 有界堆 top-k（8k×768 2.3×、entry 830×）；`links` 借用 frontmatter 去每篇两次 owned 切分（省 ~66MB 拷贝/次）。
+  - `palette` 三个 overlay 关闭态 early-return、空查询命令表零分配。
+- 验证：check 0 warnings；**967 passed / 7 ignored**；acceptance 247 秒全绿；guardrails OK；只本地 commit，未发版/未部署。
+
 - 2026-12-20：三端 RuneNote 对齐到 NAS Syncthing 的 `notes/Obsidian` 镜像；Hub 自动同步暂停并保留混合数据备份 `runenote-hub-20261220-170521.tar.gz`；记录 `docs/VAULT-ALIGN-2026-12-20.md`。
 - **真实语料 bench 配置修复**：`scripts/bench-real-vault.py` 输出完整 Config schema（原精简 config 反序列化失败会回退默认，AI 显示未配置）；omarchy/P16 bench app 配置已更新。
 - **实测**：omarchy 手工从 Hub 补回 `templates/daily.md`、`空.md`（Hub 默认 `hub_delete=false` 不会自动补回本地缺失文件，这是既有语义，不是 sync bug）后三端 17 文件一致；P16 官方 0.3.7 用独立 bench app 只读打开 `C:\Users\xiebing\notes`（8,315 md）：GUI 窗口 527ms、侧栏扫描 8314 条 445ms、`check-note --all` 11.0s；未改真实笔记。

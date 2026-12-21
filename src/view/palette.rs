@@ -1,9 +1,41 @@
 //! Command palette (⌘K / ⌘P) and quick switcher (⌘O) overlays.
 
+use std::borrow::Cow;
+
 use rune::{El, TextEdit, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, TextInput};
 
 use crate::state::{AppState, filtered_commands};
+
+/// One palette command: `(id, label, shortcut)`.
+type CommandEntry = (&'static str, &'static str, &'static str);
+
+// Test-only call counters: prove the overlays do no work while closed.
+#[cfg(test)]
+thread_local! {
+    static PALETTE_ENTRIES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static QUICK_MATCHES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Palette rows for `query`. An empty query borrows the static command table
+/// instead of allocating a copy (and never lowercases); a typed query filters.
+fn palette_entries(query: &str) -> Cow<'static, [CommandEntry]> {
+    #[cfg(test)]
+    PALETTE_ENTRIES_CALLS.with(|c| c.set(c.get() + 1));
+    let q = query.trim();
+    if q.is_empty() {
+        Cow::Borrowed(crate::state::COMMANDS)
+    } else {
+        Cow::Owned(filtered_commands(q))
+    }
+}
+
+/// ⌘O candidates, kept behind one function so tests can count calls.
+fn quick_matches(s: &AppState) -> Vec<crate::vault::NoteMeta> {
+    #[cfg(test)]
+    QUICK_MATCHES_CALLS.with(|c| c.set(c.get() + 1));
+    s.quick_open_matches()
+}
 
 pub fn build_overlays(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     palette_dialog(s, k, layer);
@@ -130,6 +162,9 @@ fn vault_switcher_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
 /// Shortcut cheat sheet (#83), opened with ⌘/ or the `keys-help` palette entry.
 fn keys_help_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if !s.keys_help_open {
+        return;
+    }
     let c = &k.c;
     let mut list = col().key("keys-help-list").w_full().gap(4.0);
     for (keys, what) in crate::state::KEYS_HELP {
@@ -161,8 +196,11 @@ fn keys_help_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 }
 
 fn palette_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if !s.palette_open {
+        return;
+    }
     let c = &k.c;
-    let filtered = filtered_commands(&s.palette_query.text);
+    let filtered = palette_entries(&s.palette_query.text);
     let count = filtered.len();
     let active = s.palette_index.min(count.saturating_sub(1));
     let mut list = col().key("palette-list").w_full().gap(2.0);
@@ -258,7 +296,7 @@ fn layout_commands(s: &AppState, k: &Kit) -> El {
 }
 
 pub fn run_selected_command(s: &mut AppState) {
-    let filtered = filtered_commands(&s.palette_query.text);
+    let filtered = palette_entries(&s.palette_query.text);
     if filtered.is_empty() {
         return;
     }
@@ -271,8 +309,11 @@ pub fn run_selected_command(s: &mut AppState) {
 }
 
 fn quick_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if !s.quick_open {
+        return;
+    }
     let c = &k.c;
-    let notes = s.quick_open_matches();
+    let notes = quick_matches(s);
     let active = s.quick_index.min(notes.len().saturating_sub(1));
     let mut list = col().key("quick-list").w_full().gap(2.0);
     if notes.is_empty() {
@@ -386,6 +427,70 @@ mod tests {
             .find(|e| e.key.as_deref() == Some(key))
             .and_then(|e| e.text)
             .unwrap_or_default()
+    }
+
+    fn palette_calls() -> usize {
+        super::PALETTE_ENTRIES_CALLS.with(|c| c.get())
+    }
+
+    fn quick_calls() -> usize {
+        super::QUICK_MATCHES_CALLS.with(|c| c.get())
+    }
+
+    /// The three overlays do no content work while closed, and only the open one
+    /// does it (P1-4).
+    #[test]
+    fn closed_overlays_do_not_build_their_content() {
+        let (root, _other, mut rt) = runtime("overlays-closed");
+        super::PALETTE_ENTRIES_CALLS.with(|c| c.set(0));
+        super::QUICK_MATCHES_CALLS.with(|c| c.set(0));
+
+        rt.frame(0.0);
+        assert_eq!(palette_calls(), 0, "closed palette builds no command list");
+        assert_eq!(quick_calls(), 0, "closed quick switcher does not match notes");
+        assert!(rt.find("palette-input").is_none());
+        assert!(rt.find("quick-input").is_none());
+        assert!(rt.find("keys-help-list").is_none());
+
+        rt.update(|s, _| s.palette_open = true);
+        rt.frame(0.0);
+        assert!(palette_calls() > 0, "the open palette builds its list");
+        assert_eq!(quick_calls(), 0, "quick stays closed");
+        assert!(rt.find("palette-input").is_some());
+        let palette_after_open = palette_calls();
+
+        rt.update(|s, _| {
+            s.palette_open = false;
+            s.quick_open = true;
+        });
+        rt.frame(0.0);
+        assert!(quick_calls() > 0, "the open quick switcher matches notes");
+        assert_eq!(palette_calls(), palette_after_open, "the closed palette is not rebuilt");
+        assert!(rt.find("quick-input").is_some());
+
+        rt.update(|s, _| {
+            s.quick_open = false;
+            s.keys_help_open = true;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("keys-help-list").is_some());
+        assert!(rt.find("quick-input").is_none());
+
+        rt.update(|s, _| s.keys_help_open = false);
+        rt.frame(0.0);
+        assert!(rt.find("keys-help-list").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Empty queries borrow the static command table instead of allocating a copy (P1-4).
+    #[test]
+    fn empty_palette_query_borrows_the_command_table() {
+        let empty = super::palette_entries("   ");
+        assert!(matches!(empty, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(empty.len(), crate::state::COMMANDS.len());
+
+        let typed = super::palette_entries("vault");
+        assert!(matches!(typed, std::borrow::Cow::Owned(_)));
     }
 
     #[test]

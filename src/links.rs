@@ -53,7 +53,7 @@ impl Hasher for CharHasher {
 
 type CharMap<V> = HashMap<char, V, BuildHasherDefault<CharHasher>>;
 
-use crate::vault::{NoteMeta, split_frontmatter};
+use crate::vault::NoteMeta;
 
 /// Hard cap for unlinked mentions kept per note (UI safety).
 pub const MAX_MENTIONS: usize = 50;
@@ -260,10 +260,14 @@ impl LinkGraph {
             by_title.entry(note.title.to_lowercase()).or_insert(idx);
         }
 
-        // Frontmatter aliases per note (first body entry wins).
+        // Frontmatter aliases per note (first body entry wins). The prefix is
+        // only borrowed: indexing must not copy each body twice.
         let mut aliases: Vec<Vec<String>> = vec![Vec::new(); metas.len()];
+        let mut frontmatter_lens: Vec<usize> = Vec::with_capacity(ordered.len());
         for &(idx, body) in &ordered {
-            aliases[idx] = parse_aliases(body);
+            let fm_len = frontmatter_len(body);
+            frontmatter_lens.push(fm_len);
+            aliases[idx] = parse_aliases_prefix(&body[..fm_len]);
         }
 
         let mut trie = NameTrie::default();
@@ -298,18 +302,16 @@ impl LinkGraph {
         // Reused across every line to avoid millions of tiny HashMap allocations.
         let mut line_mentions: HashMap<usize, (usize, usize, usize)> = HashMap::new();
 
-        for &(src, body) in &ordered {
+        for (&(src, body), &fm_len) in ordered.iter().zip(&frontmatter_lens) {
             let src_rel = graph.notes[src].rel.clone();
             let src_title = graph.notes[src].title.clone();
             let mut outgoing_seen: HashSet<String> = HashSet::new();
-            let (frontmatter, _) = split_frontmatter(body);
-            let frontmatter_lines = frontmatter.lines().count();
+            let frontmatter_lines = body[..fm_len].lines().count();
             let mut fence: Option<&str> = None;
 
-            for (line_idx, line) in body.lines().enumerate() {
-                if line_idx < frontmatter_lines {
-                    continue;
-                }
+            // Skip the frontmatter by slicing, not by copying it out first.
+            for (line_idx, line) in body[fm_len..].lines().enumerate() {
+                let line_no = frontmatter_lines + line_idx + 1;
                 let trimmed = line.trim_start();
                 if let Some(marker) = fence {
                     if trimmed.starts_with(marker) {
@@ -325,7 +327,6 @@ impl LinkGraph {
                     });
                     continue;
                 }
-                let line_no = line_idx + 1;
                 let mut line_targets: Option<HashSet<usize>> = None;
 
                 // Most lines contain no links at all: skip all parser/vec work.
@@ -628,13 +629,51 @@ pub fn related_candidates(
     out
 }
 
+/// Byte length of a leading `---` frontmatter block (delimiters included),
+/// `0` when there is none or it is unterminated.
+///
+/// Borrowing twin of [`crate::vault::split_frontmatter`]: returns exactly the
+/// length of the prefix that function would return as an owned `String`, so
+/// callers can slice the content instead of copying it.
+fn frontmatter_len(content: &str) -> usize {
+    let bytes = content.as_bytes();
+    if !(bytes.starts_with(b"---\n") || bytes.starts_with(b"---\r\n")) {
+        return 0;
+    }
+    let first_nl = content.find('\n').unwrap();
+    let mut pos = first_nl + 1;
+    while pos <= bytes.len() {
+        let line_end = content[pos..]
+            .find('\n')
+            .map(|i| pos + i)
+            .unwrap_or(bytes.len());
+        let mut line = &content[pos..line_end];
+        if line.ends_with('\r') {
+            line = &line[..line.len() - 1];
+        }
+        if line == "---" {
+            return if line_end < bytes.len() { line_end + 1 } else { line_end };
+        }
+        if line_end >= bytes.len() {
+            break;
+        }
+        pos = line_end + 1;
+    }
+    0
+}
+
 /// Extract `aliases` (or `alias`) from a note's YAML frontmatter.
 ///
 /// Tolerant by design: supports block lists, inline lists (`[A, B]`) and plain
 /// strings, quoted values, comma separators and CRLF. Malformed or missing
 /// frontmatter simply yields an empty list; this function never panics.
 pub fn parse_aliases(content: &str) -> Vec<String> {
-    let (frontmatter, _) = split_frontmatter(content);
+    let len = frontmatter_len(content);
+    parse_aliases_prefix(&content[..len])
+}
+
+/// Alias extraction over an already isolated frontmatter prefix.
+fn parse_aliases_prefix(frontmatter: &str) -> Vec<String> {
     if frontmatter.is_empty() {
         return Vec::new();
     }
@@ -1529,5 +1568,158 @@ mod tests {
         let start = std::time::Instant::now();
         let _ = g.links_for_current("folder/note-4000.md");
         assert!(start.elapsed() < std::time::Duration::from_millis(100));
+    }
+
+    // ──────── 借用式 frontmatter 差分 / 性能探针 ────────
+
+    fn next_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// `frontmatter_len` 必须与 owned 的 `split_frontmatter().0.len()` 逐字节一致。
+    #[test]
+    fn frontmatter_len_matches_split_frontmatter() {
+        use crate::vault::split_frontmatter;
+        let cases = [
+            "",
+            "body",
+            "---\n---\n",
+            "---\na: b\n---\nbody",
+            "---\r\na: b\r\n---\r\nbody",
+            "---\nunterminated\nbody",
+            "---\n---",
+            "---\n---\n---\n",
+            "----\nnot frontmatter\n",
+            "---\n",
+            "---\r\n",
+            "x\n---\na\n---\n",
+            "---\n---\r\nbody",
+            "---\n```\n---\n```\n",
+        ];
+        for case in cases {
+            assert_eq!(
+                frontmatter_len(case),
+                split_frontmatter(case).0.len(),
+                "{case:?}"
+            );
+        }
+
+        // 随机拼接（含 CRLF、未闭合、伪分隔线）也保持一致。
+        let alphabet = [
+            "---",
+            "\n",
+            "\r\n",
+            "a: b",
+            "x",
+            "-",
+            " ",
+            "---\n",
+            "```",
+            "aliases: [A]",
+        ];
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        for _ in 0..3000 {
+            let mut text = String::new();
+            let parts = (next_u64(&mut state) % 9) as usize;
+            for _ in 0..parts {
+                text.push_str(alphabet[(next_u64(&mut state) as usize) % alphabet.len()]);
+            }
+            assert_eq!(
+                frontmatter_len(&text),
+                split_frontmatter(&text).0.len(),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// 借用解析与「先 owned 切分、再解析」的旧组合结果完全一致。
+    #[test]
+    fn parse_aliases_matches_owned_frontmatter_reference() {
+        use crate::vault::split_frontmatter;
+        fn reference(content: &str) -> Vec<String> {
+            let (frontmatter, _) = split_frontmatter(content);
+            parse_aliases_prefix(&frontmatter)
+        }
+        let fragments = [
+            "---\n",
+            "---\r\n",
+            "aliases:\n",
+            "alias: [One, Two]\n",
+            "  - Foo\n",
+            "  - \"Bar Baz\"\n",
+            "aliases: Solo # comment\n",
+            "tags: [x]\n",
+            "body text\n",
+            "```\n",
+            "---",
+            "\n",
+            "\r\n",
+        ];
+        let mut state = 0xFEED_FACE_0000_0001u64;
+        for _ in 0..3000 {
+            let mut text = String::new();
+            let parts = (next_u64(&mut state) % 10) as usize;
+            for _ in 0..parts {
+                text.push_str(fragments[(next_u64(&mut state) as usize) % fragments.len()]);
+            }
+            assert_eq!(parse_aliases(&text), reference(&text), "{text:?}");
+        }
+    }
+
+    /// 8k 篇 × ~4 KB 正文：建图耗时与旧路径两次 owned 切分的额外成本。
+    /// 运行：`cargo test --release --bin runenote links::tests::perf_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore = "性能探针，需要 --release --ignored --nocapture"]
+    fn perf_probe_frontmatter_copy_8k() {
+        use crate::vault::split_frontmatter;
+        let filler = "中文正文 filler line for width and allocation pressure.\n";
+        let mut notes = Vec::with_capacity(8000);
+        let mut bodies = Vec::with_capacity(8000);
+        for i in 0..8000 {
+            let rel = format!("folder/note-{i:04}.md");
+            notes.push(NoteMeta::from_rel(&rel));
+            let mut text = String::with_capacity(4096);
+            text.push_str("---\ntags: [perf]\naliases:\n  - Alias 目标\n---\n");
+            text.push_str(&format!(
+                "# Note {i}\n\nSee [[folder/note-{:04}]] and Target Note.\n",
+                (i + 1) % 8000
+            ));
+            while text.len() < 4096 {
+                text.push_str(filler);
+            }
+            bodies.push((rel, text));
+        }
+        let total: usize = bodies.iter().map(|(_, b)| b.len()).sum();
+
+        let mut builds: Vec<std::time::Duration> = Vec::new();
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let g = LinkGraph::build(&notes, &bodies);
+            builds.push(start.elapsed());
+            assert_eq!(g.len(), 8000);
+        }
+        let build = builds.iter().min().copied().unwrap();
+
+        // 旧路径每篇正文被 owned 切分两次：parse_aliases 内一次 + 主循环一次。
+        let start = std::time::Instant::now();
+        let mut copied = 0usize;
+        for (_, body) in &bodies {
+            let (fm, rest) = split_frontmatter(body);
+            copied += fm.len() + rest.len();
+            std::hint::black_box(fm.lines().count());
+            let (fm, rest) = split_frontmatter(body);
+            copied += fm.len() + rest.len();
+            std::hint::black_box(fm.lines().count());
+        }
+        let old_extra = start.elapsed();
+        eprintln!(
+            "B2LINKS perf: notes=8000 body_bytes={total} build={build:?} \
+             old_two_owned_splits={old_extra:?} copied_bytes={copied}"
+        );
     }
 }

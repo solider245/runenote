@@ -181,13 +181,14 @@ pub fn mime_of(rel: &str) -> Option<&'static str> {
     }
 }
 
-/// 标准 base64 编码（RFC 4648，带 `=` 填充），不依赖外部 crate。
-pub fn to_base64(bytes: &[u8]) -> String {
+/// base64 编码后的字节长度（RFC 4648，含 `=` 填充）。
+fn base64_len(bytes: usize) -> usize {
+    bytes.div_ceil(3) * 4
+}
+
+/// 把 `bytes` 的 base64 直接追加到 `out`，不产生中间字符串。
+fn push_base64(out: &mut String, bytes: &[u8]) {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    if bytes.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = chunk.get(1).map(|&b| b as u32).unwrap_or(0);
@@ -206,6 +207,12 @@ pub fn to_base64(bytes: &[u8]) -> String {
             '='
         });
     }
+}
+
+/// 标准 base64 编码（RFC 4648，带 `=` 填充），不依赖外部 crate。
+pub fn to_base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(base64_len(bytes.len()));
+    push_base64(&mut out, bytes);
     out
 }
 
@@ -320,7 +327,8 @@ fn normalize_vision_rel(rel: &str) -> Result<PathBuf, VisionError> {
 }
 
 /// 校验并定位单张图片：语法 → 存在性 → 普通文件 → 越界（canonicalize 前缀检查）。
-fn resolve_image(root: &Path, rel: &str) -> Result<PathBuf, VisionError> {
+/// 返回规范化路径与文件长度，调用方无需再次 `stat`。
+fn resolve_image(root: &Path, rel: &str) -> Result<(PathBuf, u64), VisionError> {
     let norm = normalize_vision_rel(rel)?;
     let path = root.join(&norm);
     let meta = match fs::metadata(&path) {
@@ -355,7 +363,7 @@ fn resolve_image(root: &Path, rel: &str) -> Result<PathBuf, VisionError> {
             rel: rel.to_string(),
         });
     }
-    Ok(file_canon)
+    Ok((file_canon, meta.len()))
 }
 
 /// 文件头魔术数校验：损坏或伪装的图片（后缀对不上内容）会被拒绝。
@@ -400,10 +408,7 @@ pub fn load_images(root: &Path, rels: &[&str]) -> Result<Vec<PreparedImage>, Vis
                 allowed: VISION_EXTENSIONS,
             }
         })?;
-        let canon = resolve_image(root, rel)?;
-        let len = fs::metadata(&canon)
-            .map(|m| m.len())
-            .unwrap_or_else(|_| 0);
+        let (canon, len) = resolve_image(root, rel)?;
         if len > MAX_IMAGE_BYTES {
             return Err(VisionError::TooLarge {
                 rel: rel.to_string(),
@@ -433,7 +438,16 @@ pub fn load_images(root: &Path, rels: &[&str]) -> Result<Vec<PreparedImage>, Vis
                 mime: mime.to_string(),
             });
         }
-        let data_uri = format!("data:{};base64,{}", mime, to_base64(&bytes));
+        // Build the data URI in one allocation: prefix + base64 written in place.
+        // The old `format!(…, to_base64(&bytes))` held a full base64 copy plus
+        // the formatted copy at the same time.
+        let mut data_uri = String::with_capacity(
+            "data:".len() + mime.len() + ";base64,".len() + base64_len(bytes.len()),
+        );
+        data_uri.push_str("data:");
+        data_uri.push_str(mime);
+        data_uri.push_str(";base64,");
+        push_base64(&mut data_uri, &bytes);
         out.push(PreparedImage {
             rel: rel.to_string(),
             mime: mime.to_string(),
@@ -473,9 +487,41 @@ pub fn content_parts(text: &str, images: &[PreparedImage]) -> Vec<ContentPart> {
     parts
 }
 
+/// 把一个已经拥有的 [`ContentPart`] 搬进 `Value`（字符串只移动，不重新序列化）。
+fn part_into_value(part: ContentPart) -> Value {
+    match part {
+        ContentPart::Text { text } => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".to_string(), Value::String("text".to_string()));
+            obj.insert("text".to_string(), Value::String(text));
+            Value::Object(obj)
+        }
+        ContentPart::ImageUrl { image_url } => {
+            let mut inner = serde_json::Map::new();
+            inner.insert("url".to_string(), Value::String(image_url.url));
+            if let Some(detail) = image_url.detail {
+                inner.insert("detail".to_string(), Value::String(detail));
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".to_string(), Value::String("image_url".to_string()));
+            obj.insert("image_url".to_string(), Value::Object(inner));
+            Value::Object(obj)
+        }
+    }
+}
+
 /// 把文本与图片合并成一个 user 消息：`{ "role": "user", "content": [...] }`。
+/// 每个 data URI 只复制一次（`content_parts` 再 `to_value` 的路径会复制两次：
+/// `json!` 对已是 `Value` 的表达式会重新序列化）。
 pub fn user_message(text: &str, images: &[PreparedImage]) -> Value {
-    serde_json::json!({ "role": "user", "content": content_parts(text, images) })
+    let content: Vec<Value> = content_parts(text, images)
+        .into_iter()
+        .map(part_into_value)
+        .collect();
+    let mut msg = serde_json::Map::new();
+    msg.insert("role".to_string(), Value::String("user".to_string()));
+    msg.insert("content".to_string(), Value::Array(content));
+    Value::Object(msg)
 }
 
 /// OpenAI 兼容 `POST /chat/completions` 请求体骨架（纯构造，不发送）：
@@ -799,6 +845,21 @@ mod tests {
     }
 
     #[test]
+    fn large_image_data_uri_round_trips() {
+        let root = tmp_dir("data-uri-large");
+        let mut payload = png(b"large");
+        payload.resize(256 * 1024, 0xAB);
+        put(&root, "large.png", &payload);
+        let imgs = load_images(&root, &["large.png"]).unwrap();
+        // 原始字节仍完整保留（bytes 字段语义不变）。
+        assert_eq!(imgs[0].bytes, payload);
+        let (mime, decoded) = parse_data_uri(&imgs[0].data_uri).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(decoded, payload, "data URI 必须无损还原原始字节");
+        cleanup(&root);
+    }
+
+    #[test]
     fn base64_codec_vectors() {
         assert_eq!(to_base64(b""), "");
         assert_eq!(to_base64(b"f"), "Zg==");
@@ -883,6 +944,46 @@ mod tests {
             content[1]
         );
         cleanup(&root);
+    }
+
+    #[test]
+    fn user_message_matches_serialized_content_parts() {
+        let images = vec![
+            PreparedImage {
+                rel: "a.png".into(),
+                mime: "image/png".into(),
+                bytes: vec![1],
+                data_uri: "data:image/png;base64,AQ==".into(),
+            },
+            PreparedImage {
+                rel: "b.jpg".into(),
+                mime: "image/jpeg".into(),
+                bytes: vec![2],
+                data_uri: "data:image/jpeg;base64,Ag==".into(),
+            },
+        ];
+        for text in ["hi", "  ", ""] {
+            let expected = serde_json::json!({
+                "role": "user",
+                "content": serde_json::to_value(content_parts(text, &images)).unwrap(),
+            });
+            assert_eq!(user_message(text, &images), expected, "{text:?}");
+        }
+
+        // The `detail` hint survives the move-based conversion when present.
+        let part = ContentPart::ImageUrl {
+            image_url: ImageUrlPart {
+                url: "data:image/png;base64,AQ==".into(),
+                detail: Some("high".into()),
+            },
+        };
+        assert_eq!(
+            part_into_value(part),
+            serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": "data:image/png;base64,AQ==", "detail": "high" }
+            })
+        );
     }
 
     #[test]
