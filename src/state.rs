@@ -3509,8 +3509,9 @@ impl AppState {
         // #63: an external refresh can change any note's mtime/content; drop rendered previews.
         self.preview_cache.borrow_mut().clear();
         if let Some(v) = &mut self.vault {
-            v.notes = notes;
-            v.dirs = dirs;
+            // v0.5.1: also drops the cached sidebar tree index, which holds positions
+            // into the old `notes` list.
+            v.set_contents(notes, dirs);
         }
         self.vault_generation = self.vault_generation.wrapping_add(1);
         self.refresh_search();
@@ -9416,6 +9417,55 @@ mod ui_robust_tests {
         s.refresh_vault();
         assert!(!s.body_cache.contains_key("a.md"), "deleted note must leave the cache");
         assert!(s.body_cache.contains_key("b.md"), "existing note stays cached");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v0.5.1 lane A: `tree_index` is a cache of `notes`/`dirs` holding positions into the
+    // note list. Warming it and then rescanning used to keep the stale positions: added
+    // notes stayed hidden and deleted ones could index past the end of the new list.
+    #[test]
+    fn refresh_vault_invalidates_the_tree_index() {
+        let (root, mut s) = state_with_vault("tree-index-refresh");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "alpha\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "beta\n").unwrap();
+        s.refresh_vault();
+
+        // Read the warmed index exactly like the sidebar does, and check every stored
+        // position still points at a live note.
+        let indexed_rels = |s: &AppState| -> Vec<String> {
+            let v = s.vault.as_ref().unwrap();
+            let index = v.tree_index();
+            let mut rels: Vec<String> = index
+                .notes_by_name
+                .values()
+                .chain(index.notes_by_recent.values())
+                .flatten()
+                .map(|&i| {
+                    assert!(
+                        i < v.notes.len(),
+                        "tree index position {i} is out of bounds for {} notes",
+                        v.notes.len()
+                    );
+                    v.notes[i].rel.clone()
+                })
+                .collect();
+            rels.sort();
+            rels.dedup();
+            rels
+        };
+        assert_eq!(indexed_rels(&s), vec!["a.md", "b.md"]);
+
+        // Add a note: a stale index would still only know a/b.
+        fs::write(vault_dir.join("c.md"), "gamma\n").unwrap();
+        s.refresh_vault();
+        assert_eq!(indexed_rels(&s), vec!["a.md", "b.md", "c.md"], "new note must be indexed");
+
+        // Delete notes: stale positions would now be out of bounds.
+        fs::remove_file(vault_dir.join("a.md")).unwrap();
+        fs::remove_file(vault_dir.join("b.md")).unwrap();
+        s.refresh_vault();
+        assert_eq!(indexed_rels(&s), vec!["c.md"], "deleted notes must leave the index");
         let _ = fs::remove_dir_all(&root);
     }
 
