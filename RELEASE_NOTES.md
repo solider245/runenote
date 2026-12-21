@@ -1,13 +1,10 @@
-# RuneNote v0.4.3
+# RuneNote v0.5.0「日常顺手」
 
-- **Agent 工具 + `runenote mcp-serve`（v1）**：新增 stdio MCP 服务，向 Alma / Codex / Claude Code / OpenCode 暴露 8 个工具（`search_notes`、`read_note`、`list_notes`、`check_notes`、`list_conflicts`、`list_templates`、`preview_note_change`、`write_note`）。默认 `--access observe` 只读；`--access allow-all` 或 `--allow-tool <name>` 才允许写入。`write_note` 用 `base_sha` 乐观锁、原子写 0600；每次调用写脱敏审计 `agent-audit.log`；输出 256 KiB / 写入 8 MiB 限额；支持协议 2025-06-18 / 2025-03-26 / 2024-11-05。用法见 `docs/mcp-serve.md`。
-- **大库性能第二轮收口**：
-  - 侧栏树惰性索引 + Recent 用扫描 mtime：8k 篇 Name 13.2ms→0.084ms、Recent 12.0ms→0.068ms；
-  - 链接页 semantic/links/related 缓存：8k×768 语义相关 147.7ms→0.16ms；
-  - AI 长回复渲染缓存：1.5MiB 回复 7.9s→29ms；
-  - 查找栏 ASCII BMH + 不克隆 draft：1MiB 无命中 473.5ms→18.0ms；
-  - 5MB 大笔记 preview key 只哈希显示切片：11.07ms→0.422ms；
-  - 搜索分配 89MB→~1MB、CJK 视图 1.2s→7–20ms、AI 流式 4MB 写 4.3s→~4ms、链接建图省 ~66MB 拷贝/次、`palette` 关闭态 early-return。
-- **wow 冒烟工具**：`scripts/wow-smoke.sh <exe> [vault]` 可在 Windows 测试机复用跑 CLI / MCP 冒烟（临时目录，不碰真实库）。
-- **验证**：995 passed / 8 ignored；check 0 warnings；acceptance 全绿（247 秒）。
-- **已知限制**：455KB 切编辑首帧约 0.8–3 秒来自 Rune TextArea 全量 shaping/layout，本版未改；正文搜索仍为线性扫描（已去分配与 stat）。
+- **左侧栏降噪**：顶栏收敛为「Vault（超长截断 + tooltip） / `+` / `⋯` 菜单」；文件夹、折叠、排序、刷新收进菜单；最近搜索只在聚焦且空查询时显示；扫描摘要不再常驻；文件树/正文搜索加分区标题与当前笔记高亮。
+- **长标题/多标签不挤按钮**：编辑器标题与路径可伸缩省略，右侧「重命名/删除/编辑|预览」固定；标签单宽限制 + 横向滚动，右侧「命令/设置」始终保留。
+- **设置中心 + 快速直达**：设置弹窗加搜索（模型/主题/同步/插件/引导…一键跳转）；通用页展示 `config.json` 与 vault `.runenote/layouts.json` / `views.json` 位置和打开目录；命令面板新增 7 条 `设置：*` 直达；`⌘,`/顶部/ribbon 统一打开「通用」；AI 换独立图标；状态栏 AI 未配置/云未同步点击直达对应设置。
+- **首次引导 + AI 接管**：首次启动三步引导（Vault → AI 配置，可跳过/测试 → 写笔记 / 剪贴板新建 / 让 AI 接管当前笔记），只写 `config.json` 不写 vault；AI 接管只打开面板、附当前笔记、预填可编辑提示词，**不自动发请求、不写文件**；AI 面板空对话给出总结/检查/改写/接管快捷动作。
+- **打开新笔记首帧优化**：`open_note`/`switch_tab` 阶段计时日志（>16ms 写 `runenote.log`）；`last_note` 改 1 秒防抖落盘（关闭仍立即保存）；`note_mtime` 二分查找；链接图后台读每 128 篇让出 2ms；2k 库连开 20 篇 debug p50 36µs / max 150µs，期间 config 写入 0 次。
+- **同时带入**：Windows 快捷方式 `icon.ico` 图标修复；多笔记 P1（自动附相关笔记、当前文件夹范围、检索预算进 Settings、跨笔记改写 diff 确认）。
+- **验证**：1035 passed / 8 ignored；check 0 warnings；acceptance 全绿（323 秒）；guardrails OK。
+- **已知限制**：455KB 切编辑首帧仍来自 Rune TextArea 全量 shaping/layout；正文搜索仍线性扫描（已去分配与 stat）；多笔记 P1 检索仍关键词 AND，跨笔记改写整篇替换粒度；SMB 大库首次链接图构建仍会扫全库（后台、小批让出）。
