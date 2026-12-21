@@ -1295,6 +1295,13 @@ fn sync_section(s: &AppState, k: &Kit) -> El {
     if let Some(err) = s.sync.last_error() {
         let full = err.to_string();
         let copy = full.clone();
+        let failures = s.sync.consecutive_failures;
+        let last_success = s.sync.last_success_at.map(crate::state::SyncState::stamp);
+        let title = if failures > 1 {
+            format!("上次同步失败（连续 {failures} 次）")
+        } else {
+            "上次同步失败".to_string()
+        };
         col_el = col_el.child(
             col()
                 .w_full()
@@ -1307,8 +1314,25 @@ fn sync_section(s: &AppState, k: &Kit) -> El {
                         .w_full()
                         .gap(8.0)
                         .items_center()
-                        .child(text("上次同步失败").font(k.ty.ui_medium).color(c.text_accent))
+                        .child(
+                            text(title)
+                                .font(k.ty.ui_medium)
+                                .color(c.text_accent)
+                                .key("sync-error-failures"),
+                        )
                         .child(spacer())
+                        .child(
+                            Button::new("重试同步")
+                                .variant(ButtonVariant::Contrast)
+                                .control_size(ControlSize::Mini)
+                                .on_press(|s: &mut AppState| {
+                                    if !s.sync.running {
+                                        s.start_sync();
+                                    }
+                                })
+                                .build(k)
+                                .key("sync-error-retry"),
+                        )
                         .child(
                             Button::new("复制错误")
                                 .variant(ButtonVariant::Outline)
@@ -1325,6 +1349,15 @@ fn sync_section(s: &AppState, k: &Kit) -> El {
                         .wrap()
                         .wrap_anywhere()
                         .key("sync-error"),
+                )
+                .child(
+                    text(match last_success {
+                        Some(ts) => format!("上次成功: {ts}"),
+                        None => "还没有成功过".to_string(),
+                    })
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .key("sync-error-last-success"),
                 ),
         );
     }
@@ -2764,6 +2797,32 @@ mod tests {
         assert!(paths[0].2.is_some());
         assert!(paths[1].2.is_none());
         assert!(paths[2].2.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // v22 sync-status: a failed run shows the streak, the error, the last success and a
+    // retry button in the sync center.
+    #[test]
+    fn sync_section_shows_failure_details_and_retry() {
+        use rune::{Env, Runtime};
+        let (root, state) = state_with_vault("sync-failure-settings");
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            s.settings_open = true;
+            s.settings_section = SettingsSection::Sync;
+            s.sync.record_failure(1_700_000_000, "Hub 连接超时");
+            s.sync.record_failure(1_700_000_100, "Hub 连接超时");
+            s.sync.last_success_at = Some(1_699_999_000);
+            s.sync.last_summary = "同步失败: Hub 连接超时".into();
+            s.sync.status_short = "云: 失败 ×2".into();
+        });
+        rt.frame(0.0);
+        for key in
+            ["sync-error", "sync-error-failures", "sync-error-retry", "sync-error-last-success"]
+        {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

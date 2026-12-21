@@ -332,6 +332,8 @@ fn status_bar(s: &AppState, k: &Kit) -> El {
     };
     let sync = if s.sync.running {
         "同步中…".to_string()
+    } else if let Some(chip) = s.sync.failure_chip() {
+        chip
     } else if !s.sync.last_summary.is_empty() {
         s.sync.status_short.clone()
     } else {
@@ -345,7 +347,7 @@ fn status_bar(s: &AppState, k: &Kit) -> El {
     } else {
         format!("AI: {ai_model}")
     };
-    let sync_color = if s.sync.running { c.text_accent } else { c.text_muted };
+    let sync_color = if s.sync.running || s.sync.failing() { c.text_accent } else { c.text_muted };
     row()
         .key("status-bar")
         .w_full()
@@ -1561,6 +1563,33 @@ mod tests {
         assert!(
             rt.elements().iter().any(|e| e.text.as_deref() == Some("gone")),
             "the missing-image glyph is followed by the alt text"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v22 sync-status: the cloud chip turns into a failure state and its tooltip carries the
+    // error and the failure streak.
+    #[test]
+    fn status_sync_chip_shows_failure_state_and_tooltip() {
+        let (root, mut rt) = runtime("sync-failure-chip");
+        rt.update(|s, _| {
+            s.sync.record_failure(1_700_000_000, "Hub 连接超时");
+            s.sync.record_failure(1_700_000_100, "Hub 连接超时");
+            s.sync.last_summary = "同步失败: Hub 连接超时".into();
+            s.sync.status_short = "云: 失败 ×2".into();
+        });
+        rt.frame(0.0);
+        let chip = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("status-sync"))
+            .expect("sync chip");
+        let help = chip.help.clone().unwrap_or_default();
+        assert!(help.contains("连续 2 次失败"), "tooltip: {help}");
+        assert!(help.contains("Hub 连接超时"), "tooltip: {help}");
+        assert!(
+            rt.elements().iter().any(|e| e.text.as_deref() == Some("云: 失败 ×2")),
+            "failure label is rendered"
         );
         let _ = fs::remove_dir_all(&root);
     }

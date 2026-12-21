@@ -586,16 +586,18 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
                 if report.errors.is_empty() {
                     let text = report.summary();
                     s.notify_event(NotifyEvent::SyncComplete, format!("RuneNote {text}"));
-                } else {
+                } else if s.sync.alert_failure() {
+                    // One alert per failure streak: later failures stay quiet until a clean
+                    // run resets the counter (the batcher also merges bursts).
                     s.notify_event(NotifyEvent::SyncFailed, format!("RuneNote {}", report.summary()));
                 }
                 changed = true;
             }
             Some(Err(e)) => {
-                s.sync.running = false;
-                s.sync.last_summary = format!("同步失败: {e}");
-                s.set_toast(format!("同步失败: {e}"));
-                s.notify_event(NotifyEvent::SyncFailed, format!("RuneNote 同步失败: {e}"));
+                s.finish_sync_error_ui(&e);
+                if s.sync.alert_failure() {
+                    s.notify_event(NotifyEvent::SyncFailed, format!("RuneNote 同步失败: {e}"));
+                }
                 changed = true;
             }
             None => s.sync.slot = Some(slot),

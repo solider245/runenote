@@ -2050,6 +2050,14 @@ pub struct SyncState {
     pub last_downloaded_bytes: u64,
     /// The five most recent runs, newest first.
     pub log: Vec<String>,
+    /// Error text of the last failed run; cleared by a clean one.
+    pub last_error: Option<String>,
+    /// Failed runs in a row (hard error or per-file errors); a clean run resets it to 0.
+    pub consecutive_failures: u32,
+    /// Unix seconds of the last clean run.
+    pub last_success_at: Option<i64>,
+    /// Unix seconds of the last failed run.
+    pub last_failure_at: Option<i64>,
 }
 
 impl Default for SyncState {
@@ -2070,6 +2078,10 @@ impl Default for SyncState {
             last_uploaded_bytes: 0,
             last_downloaded_bytes: 0,
             log: Vec::new(),
+            last_error: None,
+            consecutive_failures: 0,
+            last_success_at: None,
+            last_failure_at: None,
         }
     }
 }
@@ -2084,10 +2096,56 @@ impl SyncState {
         self.log.truncate(SYNC_LOG_LEN);
     }
 
-    /// Message of the last failed run (hard error or per-file errors), read back from
-    /// `last_summary`; `None` once a clean run overwrites it.
+    /// Message of the last failed run (hard error or per-file errors); falls back to
+    /// `last_summary` so a failure recorded before the field existed still shows. `None`
+    /// once a clean run overwrites it.
     pub fn last_error(&self) -> Option<&str> {
-        sync::summary_error(&self.last_summary)
+        self.last_error.as_deref().or_else(|| sync::summary_error(&self.last_summary))
+    }
+
+    /// Record a failed run: bump the consecutive counter and keep the error and its time.
+    pub fn record_failure(&mut self, at: i64, error: impl Into<String>) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.last_failure_at = Some(at);
+        self.last_error = Some(error.into());
+    }
+
+    /// Record a clean run: clear the error and the failure streak.
+    pub fn record_success(&mut self, at: i64) {
+        self.consecutive_failures = 0;
+        self.last_success_at = Some(at);
+        self.last_failure_at = None;
+        self.last_error = None;
+    }
+
+    /// At least one failed run since the last clean one.
+    pub fn failing(&self) -> bool {
+        self.consecutive_failures > 0
+    }
+
+    /// Alert only for the first failure of a streak; later ones stay quiet until a clean
+    /// run resets the counter (the Telegram batcher also merges bursts).
+    pub fn alert_failure(&self) -> bool {
+        self.consecutive_failures == 1
+    }
+
+    /// Short status-bar label for a failed run, e.g. `云: 失败 ×3`; `None` when healthy.
+    pub fn failure_chip(&self) -> Option<String> {
+        if !self.failing() {
+            return None;
+        }
+        Some(if self.consecutive_failures > 1 {
+            format!("云: 失败 ×{}", self.consecutive_failures)
+        } else {
+            "云: 失败".to_string()
+        })
+    }
+
+    /// Local `YYYY-MM-DD HH:MM:SS` for a unix timestamp (raw number if out of range).
+    pub fn stamp(ts: i64) -> String {
+        chrono::DateTime::from_timestamp(ts, 0)
+            .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_else(|| ts.to_string())
     }
 }
 
@@ -5818,6 +5876,17 @@ impl AppState {
         if self.sync.running {
             return "同步中…".to_string();
         }
+        if let Some(chip) = self.sync.failure_chip() {
+            let mut out = format!("{chip} · 连续 {} 次失败", self.sync.consecutive_failures);
+            if let Some(err) = self.sync.last_error() {
+                out.push_str(": ");
+                out.push_str(&crate::sync::truncate_error(err, 160));
+            }
+            if let Some(ts) = self.sync.last_success_at {
+                out.push_str(&format!("；上次成功 {}", SyncState::stamp(ts)));
+            }
+            return out;
+        }
         if !self.sync.last_summary.is_empty()
             || !self.sync.status_short.trim().is_empty()
             || !self.sync.last_sync_display.trim().is_empty()
@@ -6326,10 +6395,18 @@ impl AppState {
 
     pub fn finish_sync_ui(&mut self, report: &SyncReport) {
         self.sync.running = false;
+        let now = sync::now_secs();
+        if report.errors.is_empty() {
+            self.sync.record_success(now);
+        } else {
+            let err = report.errors.first().map(String::as_str).unwrap_or("同步失败");
+            self.sync.record_failure(now, err);
+        }
         self.sync.last_summary = report.summary();
         self.sync.last_sync_display = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        self.sync.status_short = report.status_short();
-        self.sync.last_sync_at = Some(sync::now_secs());
+        self.sync.status_short =
+            self.sync.failure_chip().unwrap_or_else(|| report.status_short());
+        self.sync.last_sync_at = Some(now);
         self.sync.last_duration_ms = report.duration_ms;
         self.sync.last_uploaded_bytes = report.uploaded_bytes;
         self.sync.last_downloaded_bytes = report.downloaded_bytes;
@@ -6341,6 +6418,24 @@ impl AppState {
         ));
         self.set_toast(report.summary());
         self.manifest = sync::load_manifest(&sync_state_path(&self.app_dir));
+    }
+
+    /// Land a hard sync error (spawn/transport) in the same state the report path uses, so
+    /// the status chip, its tooltip and the settings banner agree.
+    pub fn finish_sync_error_ui(&mut self, error: &str) {
+        self.sync.running = false;
+        let now = sync::now_secs();
+        self.sync.last_summary = format!("同步失败: {error}");
+        self.sync.last_sync_display = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        self.sync.record_failure(now, error);
+        self.sync.status_short = self.sync.failure_chip().unwrap_or_else(|| "云: 失败".into());
+        self.sync.last_sync_at = Some(now);
+        self.sync.push_log(format!(
+            "{} · 同步失败: {}",
+            self.sync.last_sync_display,
+            crate::sync::truncate_error(error, 160)
+        ));
+        self.set_toast(format!("同步失败: {error}"));
     }
 
     pub fn send_telegram_text(&mut self, text: String) {
@@ -11883,6 +11978,96 @@ mod ui_robust_tests {
     fn sync_status_full_reports_never_synced() {
         let s = default_setup_empty();
         assert_eq!(s.sync_status_full(), "云: 未同步");
+    }
+
+    // v22 sync-status: consecutive failures are counted, the error is kept and a clean run
+    // clears both (so the next failure alerts again).
+    #[test]
+    fn sync_failure_state_counts_records_and_clears() {
+        let mut st = SyncState::default();
+        assert!(!st.failing());
+        assert!(!st.alert_failure());
+        assert_eq!(st.failure_chip(), None);
+
+        st.record_failure(100, "Hub 连接超时");
+        assert!(st.failing());
+        assert!(st.alert_failure(), "first failure of a streak alerts");
+        assert_eq!(st.consecutive_failures, 1);
+        assert_eq!(st.last_error(), Some("Hub 连接超时"));
+        assert_eq!(st.last_failure_at, Some(100));
+        assert_eq!(st.failure_chip().as_deref(), Some("云: 失败"));
+
+        st.record_failure(200, "Hub 连接超时");
+        assert_eq!(st.consecutive_failures, 2);
+        assert!(!st.alert_failure(), "repeat failures stay quiet");
+        assert_eq!(st.failure_chip().as_deref(), Some("云: 失败 ×2"));
+        assert_eq!(st.last_failure_at, Some(200));
+
+        st.record_success(300);
+        assert!(!st.failing());
+        assert_eq!(st.consecutive_failures, 0);
+        assert_eq!(st.last_error(), None);
+        assert_eq!(st.last_success_at, Some(300));
+        assert_eq!(st.last_failure_at, None);
+        assert_eq!(st.failure_chip(), None);
+    }
+
+    // v22 sync-status: the cloud chip tooltip names the streak, the error and the last good run.
+    #[test]
+    fn sync_status_full_reports_failure_details() {
+        let mut s = default_setup_empty();
+        s.sync.record_failure(1_700_000_000, "Hub 连接超时");
+        s.sync.record_failure(1_700_000_100, "Hub 连接超时");
+        s.sync.last_success_at = Some(1_699_999_000);
+        let full = s.sync_status_full();
+        assert!(full.contains("连续 2 次失败"), "{full}");
+        assert!(full.contains("Hub 连接超时"), "{full}");
+        assert!(full.contains("上次成功"), "{full}");
+    }
+
+    #[test]
+    fn sync_status_full_clears_error_after_success() {
+        let mut s = default_setup_empty();
+        s.sync.record_failure(100, "boom");
+        s.sync.record_success(200);
+        s.sync.status_short = "云: ↑1 ↓0".into();
+        s.sync.last_sync_display = "2026-12-22 01:00:00".into();
+        let full = s.sync_status_full();
+        assert!(!full.contains("boom"), "{full}");
+        assert!(!full.contains("失败"), "{full}");
+    }
+
+    // v22 sync-status: a report with per-file errors feeds the same failure fields as a hard
+    // error, and the next clean report resets them.
+    #[test]
+    fn finish_sync_ui_tracks_failures_then_success() {
+        let mut s = default_setup_empty();
+        let mut report = SyncReport { errors: vec!["GET 失败: 403".into()], ..Default::default() };
+        s.finish_sync_ui(&report);
+        assert_eq!(s.sync.consecutive_failures, 1);
+        assert!(s.sync.status_short.contains("失败"), "{}", s.sync.status_short);
+        assert_eq!(s.sync.last_error(), Some("GET 失败: 403"));
+
+        report.errors.clear();
+        s.finish_sync_ui(&report);
+        assert_eq!(s.sync.consecutive_failures, 0);
+        assert!(s.sync.last_success_at.is_some());
+        assert_eq!(s.sync.last_error(), None);
+        assert!(s.sync.status_short.starts_with("云: ↑"), "{}", s.sync.status_short);
+    }
+
+    // v22 sync-status: a hard error lands in the same fields as a report failure.
+    #[test]
+    fn finish_sync_error_ui_lands_failure_state() {
+        let mut s = default_setup_empty();
+        s.sync.running = true;
+        s.finish_sync_error_ui("Hub 连接被拒绝");
+        assert!(!s.sync.running);
+        assert_eq!(s.sync.consecutive_failures, 1);
+        assert_eq!(s.sync.last_error(), Some("Hub 连接被拒绝"));
+        assert!(s.sync.last_summary.contains("Hub 连接被拒绝"));
+        assert!(s.sync.status_short.contains("失败"));
+        assert!(!s.sync.log.is_empty());
     }
 
     // #73: Git chip hover 显示完整状态。
