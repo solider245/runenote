@@ -7,6 +7,7 @@
 - 引导始终只写 `config.json`（`onboarding_done`），不发任何网络请求；命令面板 `onboarding` / `ai-takeover` 保留。
 - **仓库级 AI 接入（v0.5.1 lane）**：新增根目录 `ONBOARDING.md`（AI 与人都能照做的最短路径），以及两个 headless 子命令：`runenote setup`（复用 `init`，幂等写入 AI / Hub 配置并标记 `onboarding_done`；支持 `--dry-run` / `--json` / `--vault` / `--ai-base-url` / `--ai-model` / `--ai-key-env` / `--hub-url` / `--hub-token-env` / `--force`；写前备份 `config.json`，key/token 只从环境变量读且永不打印）与 `runenote doctor`（只读体检，`--json` + 退出码 0/1/2）。
 - 验收（2026-12-22 02:3x）：`cargo check --bin runenote --tests` 0 warnings；全量 **1046 passed / 8 ignored**（v0.5.0 基线 1035；引导 v2 +3，AI 接入 +8）；`scripts/run-acceptance.sh` 全绿（737 秒，含冷编译与高负载）；`scripts/guardrails.sh` OK；CLI 冒烟 `setup --dry-run` / `setup` 写入 / 幂等 / `doctor --json` / 无 key 泄漏全通过。
+- **embed-index CLI**：新增 `runenote embed-index`（`--status` / `--dry-run` / `--apply` / `--limit N` / `--batch N` / `--json`），默认只读、显式 `--apply` 才请求；按 `(rel, sha256)` 断点续跑、每 `--batch` 条成功落盘、连续失败 3 次自动停；key 只显示是否配置与长度。详见 `docs/PLAN-v22-embed-cli-2026-12-22.md`。
 
 ## v0.5.0 — 2026-12-21「日常顺手」
 

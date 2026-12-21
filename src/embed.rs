@@ -172,6 +172,19 @@ impl UpdateReport {
     }
 }
 
+/// Outcome of [`EmbedIndex::update_capped`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CappedUpdate {
+    /// Added / updated / unchanged / failures and the requests they took.
+    pub report: UpdateReport,
+    /// A checkpoint or final save failed; the loop stopped there.
+    pub save_error: Option<String>,
+    /// The request limit stopped the run while notes were still pending.
+    pub limit_reached: bool,
+    /// Too many failures in a row stopped the run.
+    pub stopped_after_failures: bool,
+}
+
 // ---------------------------------------------------------------------------
 // EmbedIndex: the on-disk index
 // ---------------------------------------------------------------------------
@@ -508,6 +521,120 @@ impl EmbedIndex {
             self.dim = 0;
         }
         report
+    }
+
+    /// Limited, checkpointed variant of [`EmbedIndex::update`] for the
+    /// `embed-index` CLI.
+    ///
+    /// Differences from [`EmbedIndex::update`]:
+    ///
+    /// * at most `limit` requests are attempted (`None` = no cap); failures
+    ///   count against the limit too;
+    /// * entries whose note is absent from `notes` are **kept** (a partial run
+    ///   must not drop the rest of the index);
+    /// * the index is saved after every `checkpoint` successes and once more
+    ///   for the tail, so an interrupted run keeps what it already paid for;
+    /// * `max_consecutive_failures` failures in a row stop the run (`0`
+    ///   disables), so a broken endpoint cannot burn the whole quota.
+    ///
+    /// Unchanged `(rel, sha256)` pairs never call `embed`.
+    pub fn update_capped(
+        &mut self,
+        notes: &[NoteText],
+        limit: Option<usize>,
+        checkpoint: usize,
+        max_consecutive_failures: usize,
+        embed: &mut dyn FnMut(&str) -> Result<Vec<f32>, String>,
+    ) -> CappedUpdate {
+        let checkpoint = checkpoint.max(1);
+        let mut out = CappedUpdate::default();
+        let mut attempted = 0usize;
+        let mut unsaved = 0usize;
+        let mut failures_in_a_row = 0usize;
+        let mut seen: HashSet<&str> = HashSet::with_capacity(notes.len());
+        for note in notes {
+            if !seen.insert(note.rel.as_str()) {
+                continue;
+            }
+            let existing = self.entry(&note.rel);
+            let unchanged = existing.is_some_and(|e| e.sha256 == note.sha256 && !e.vector.is_empty());
+            let had_entry = existing.is_some();
+            if unchanged {
+                out.report.unchanged += 1;
+                continue;
+            }
+            if limit.is_some_and(|limit| attempted >= limit) {
+                out.limit_reached = true;
+                break;
+            }
+            attempted += 1;
+            let result = match embed(&note.text) {
+                Ok(vector) if vector.is_empty() => Err("embedding 返回空向量".to_string()),
+                Ok(vector) if self.dim != 0 && vector.len() != self.dim => Err(format!(
+                    "embedding 维度不一致：索引为 {}，返回 {}",
+                    self.dim,
+                    vector.len()
+                )),
+                Ok(vector) => Ok(vector),
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(vector) => {
+                    failures_in_a_row = 0;
+                    if self.dim == 0 {
+                        self.dim = vector.len();
+                    }
+                    self.upsert(EmbedEntry {
+                        rel: note.rel.clone(),
+                        sha256: note.sha256.clone(),
+                        dim: vector.len(),
+                        vector,
+                    });
+                    self.updated.insert(note.rel.clone(), now_epoch());
+                    out.report.embedded += 1;
+                    if had_entry {
+                        out.report.updated += 1;
+                    } else {
+                        out.report.added += 1;
+                    }
+                    unsaved += 1;
+                    if unsaved >= checkpoint {
+                        if let Err(error) = self.save() {
+                            out.save_error = Some(error);
+                            break;
+                        }
+                        unsaved = 0;
+                    }
+                }
+                Err(error) => {
+                    failures_in_a_row += 1;
+                    out.report.failures.push(EmbedFailure { rel: note.rel.clone(), error });
+                    if max_consecutive_failures > 0
+                        && failures_in_a_row >= max_consecutive_failures
+                    {
+                        out.stopped_after_failures = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if out.save_error.is_none() && unsaved > 0
+            && let Err(error) = self.save()
+        {
+            out.save_error = Some(error);
+        }
+        out
+    }
+
+    /// Replace the entry for `entry.rel` or append it, keeping `by_rel` in sync.
+    fn upsert(&mut self, entry: EmbedEntry) {
+        match self.by_rel.get(&entry.rel) {
+            Some(&position) => self.entries[position] = entry,
+            None => {
+                self.by_rel.insert(entry.rel.clone(), self.entries.len());
+                self.entries.push(entry);
+            }
+        }
     }
 
     /// [`EmbedIndex::update`] driven by the HTTP client. Changing the client's
@@ -1294,6 +1421,91 @@ mod tests {
         assert_eq!(index.dim(), 0);
         assert!(!index.ensure_model("m2"));
         assert!(!index.ensure_model(""));
+        cleanup(&dir);
+    }
+
+    // ──────── 限量 / 检查点（embed-index CLI） ────────
+
+    #[test]
+    fn capped_update_limits_requests_and_keeps_entries_outside_the_batch() {
+        let dir = tmp_dir("capped-limit");
+        let mut index = EmbedIndex::open(&dir);
+        index.update(&[note("keep.md", "h0", "keep")], &mut |_| Ok(vec![1.0, 0.0]));
+        let mut calls = 0;
+        let out = index.update_capped(
+            &[note("a.md", "h1", "a"), note("b.md", "h2", "b"), note("c.md", "h3", "c")],
+            Some(2),
+            100,
+            3,
+            &mut |_| {
+                calls += 1;
+                Ok(vec![1.0, 0.0])
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(out.report.embedded, 2);
+        assert!(out.limit_reached);
+        assert!(out.save_error.is_none());
+        // 部分更新不能删掉本次输入之外的旧条目，且已经落盘。
+        assert!(index.entry("keep.md").is_some());
+        let reopened = EmbedIndex::open(&dir);
+        assert_eq!(reopened.len(), 3);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn capped_update_checkpoints_and_resumes() {
+        let dir = tmp_dir("capped-resume");
+        let mut calls = 0;
+        {
+            let mut index = EmbedIndex::open(&dir);
+            let out = index.update_capped(
+                &[note("a.md", "h1", "a"), note("b.md", "h2", "b")],
+                None,
+                1,
+                3,
+                &mut |_| {
+                    calls += 1;
+                    Ok(vec![1.0])
+                },
+            );
+            assert!(out.save_error.is_none());
+        }
+        assert_eq!(calls, 2);
+        // 检查点已落盘：重开后 2 条都在，再跑只补新的那篇。
+        let mut reopened = EmbedIndex::open(&dir);
+        assert_eq!(reopened.len(), 2);
+        let out = reopened.update_capped(
+            &[note("a.md", "h1", "a"), note("b.md", "h2", "b"), note("c.md", "h3", "c")],
+            None,
+            100,
+            3,
+            &mut |_| {
+                calls += 1;
+                Ok(vec![1.0])
+            },
+        );
+        assert_eq!(calls, 3);
+        assert_eq!(out.report.unchanged, 2);
+        assert_eq!(out.report.added, 1);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn capped_update_stops_after_consecutive_failures() {
+        let dir = tmp_dir("capped-fail");
+        let mut index = EmbedIndex::open(&dir);
+        let notes: Vec<NoteText> =
+            (0..5).map(|i| note(&format!("n{i}.md"), &format!("h{i}"), "x")).collect();
+        let mut calls = 0;
+        let out = index.update_capped(&notes, None, 100, 3, &mut |_| {
+            calls += 1;
+            Err("boom".into())
+        });
+        assert_eq!(calls, 3);
+        assert_eq!(out.report.failures.len(), 3);
+        assert!(out.stopped_after_failures);
+        assert!(index.is_empty());
         cleanup(&dir);
     }
 
