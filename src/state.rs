@@ -1794,6 +1794,20 @@ pub struct AiState {
     pub last_related: Option<crate::ai::RelatedNotes>,
     /// P1: the cross-note rewrite answer being awaited / shown, if any.
     pub cross_target: Option<CrossTarget>,
+    /// P1 leftover: the last auto-attach lookup, reused while its signature and the vault
+    /// generation are unchanged (see [`AUTO_ATTACH_CACHE_TTL`]).
+    pub auto_cache: Option<AutoAttachCache>,
+}
+
+/// One memoized [`auto_related_for`](AppState::auto_related_for) result. `sig` folds in the
+/// question and every retrieval setting, `vault_generation` changes on any vault install /
+/// rescan / switch, and `at` bounds how long a stale entry may be served.
+pub struct AutoAttachCache {
+    sig: String,
+    vault_generation: u64,
+    at: std::time::Instant,
+    hits: usize,
+    related: Option<crate::ai::RelatedNotes>,
 }
 
 impl Default for AiState {
@@ -1819,6 +1833,7 @@ impl Default for AiState {
             sources_query: None,
             last_related: None,
             cross_target: None,
+            auto_cache: None,
         }
     }
 }
@@ -6444,9 +6459,18 @@ impl AppState {
         self.send_ai_inner(prompt, false, related);
     }
 
-    /// Related notes for an ordinary question when `ai_search.auto_attach` is on. Logs only
-    /// metadata (query, hit/note counts, rels, snippet chars, truncation, elapsed ms) and
-    /// returns `None` on zero hits so the request proceeds unchanged.
+    /// How long an auto-attach lookup is reused for an unchanged question, retrieval
+    /// settings and vault generation. Short enough that an edit is picked up quickly (a
+    /// save also drops its body-cache entry), long enough that re-asking or retrying the
+    /// same question does not re-validate the whole vault.
+    const AUTO_ATTACH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// Related notes for an ordinary question when `ai_search.auto_attach` is on. The
+    /// lookup is memoized: an identical signature within [`Self::AUTO_ATTACH_CACHE_TTL`]
+    /// on the same vault generation is served from [`AiState::auto_cache`] without
+    /// touching the vault, while a different question/setting or any rescan/switch misses.
+    /// Logs only metadata (query, hit/note counts, rels, snippet chars, truncation, elapsed
+    /// ms, cached) and returns `None` on zero hits so the request proceeds unchanged.
     fn auto_related_for(&mut self, prompt: &str) -> Option<crate::ai::RelatedNotes> {
         if !self.config.ai_search.auto_attach {
             return None;
@@ -6455,27 +6479,77 @@ impl AppState {
         if query.is_empty() || self.vault.is_none() {
             return None;
         }
+        let sig = self.auto_attach_signature(query);
+        if let Some(c) = &self.ai.auto_cache {
+            if c.sig == sig
+                && c.vault_generation == self.vault_generation
+                && c.at.elapsed() < Self::AUTO_ATTACH_CACHE_TTL
+            {
+                let (hits, cached) = (c.hits, c.related.clone());
+                self.log_auto_attach(query, &cached, hits, 0, true);
+                return cached;
+            }
+        }
         let started = std::time::Instant::now();
         let (bundle, hits) = self.related_notes_for(query);
         let search_ms = started.elapsed().as_millis();
-        let snippet_chars: usize = bundle.notes.iter().map(|n| n.snippet.chars().count()).sum();
-        let rels: Vec<&str> =
-            bundle.notes.iter().take(20).map(|n| n.rel.as_str()).collect();
+        let related = (!bundle.notes.is_empty()).then_some(bundle);
+        self.ai.auto_cache = Some(AutoAttachCache {
+            sig,
+            vault_generation: self.vault_generation,
+            at: std::time::Instant::now(),
+            hits,
+            related: related.clone(),
+        });
+        self.log_auto_attach(query, &related, hits, search_ms, false);
+        related
+    }
+
+    /// Identity of one auto-attach lookup: the question plus every input that can change
+    /// its result (scope, budgets, hit cap, current-note inclusion and which note is open).
+    /// The vault generation is compared separately.
+    fn auto_attach_signature(&self, query: &str) -> String {
+        let cfg = &self.config.ai_search;
+        format!(
+            "{query:?}|{:?}|{}|{}|{}|{}|{}|{}",
+            cfg.scope,
+            cfg.effective_top_k(),
+            cfg.effective_snippet_chars(),
+            cfg.effective_total_chars(),
+            self.config.search.effective_max_hits(),
+            self.ai.search_include_current,
+            self.active_note_rel().unwrap_or_default(),
+        )
+    }
+
+    /// Metadata-only log for an auto-attach lookup (never note text or keys).
+    fn log_auto_attach(
+        &self,
+        query: &str,
+        related: &Option<crate::ai::RelatedNotes>,
+        hits: usize,
+        search_ms: u128,
+        cached: bool,
+    ) {
+        let notes = related.as_ref().map(|b| b.notes.as_slice()).unwrap_or(&[]);
+        let snippet_chars: usize = notes.iter().map(|n| n.snippet.chars().count()).sum();
+        let rels: Vec<&str> = notes.iter().take(20).map(|n| n.rel.as_str()).collect();
+        let truncated = related.as_ref().is_some_and(|b| b.truncated);
         crate::log::log_line(
             &self.app_dir,
             &format!(
-                "自动附相关笔记: query={:?} scope={} hits={} notes={} rels=[{}] snippet_chars={} truncated={} search_ms={}",
+                "自动附相关笔记: query={:?} scope={} hits={} notes={} rels=[{}] snippet_chars={} truncated={} search_ms={} cached={}",
                 crate::ai::truncate_chars(query, 80),
                 self.config.ai_search.scope.label(),
                 hits,
-                bundle.notes.len(),
+                notes.len(),
                 rels.join(", "),
                 snippet_chars,
-                bundle.truncated,
-                search_ms
+                truncated,
+                search_ms,
+                cached
             ),
         );
-        (!bundle.notes.is_empty()).then_some(bundle)
     }
 
     /// Like [`Self::send_ai`], but always attaches the active note and goes through the
@@ -13231,6 +13305,85 @@ mod multi_note_p1_tests {
         assert!(s.ai.messages.len() > before);
         assert_eq!(s.ai.messages[before].role, "user");
         assert!(s.ai.messages[before].content.contains("完全不存在的关键词组合"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 自动附带做了签名缓存：同一提问 + 同一设置 + 同一 vault 代次在 TTL 内不重复校验全库；
+    // 换提问、rescan（代次变化）或超过 TTL 都会失效重算。
+    #[test]
+    fn auto_attach_caches_by_signature_and_invalidates_on_vault_change_and_ttl() {
+        let (root, mut s) = state_with_vault("auto-cache");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("n1.md"), "# N1\n\n紫水晶 项目记录\n").unwrap();
+        fs::write(vault_dir.join("n2.md"), "# N2\n\n别的内容\n").unwrap();
+        s.refresh_vault();
+        s.config.ai_search.auto_attach = true;
+
+        let base = body_cache_stat_count();
+        let first = s.auto_related_for("紫水晶");
+        let after_first = body_cache_stat_count();
+        assert!(after_first > base, "第一个查询要校验全库");
+        assert_eq!(first.as_ref().map(|b| b.notes.len()), Some(1));
+
+        let second = s.auto_related_for("紫水晶");
+        assert_eq!(
+            body_cache_stat_count(),
+            after_first,
+            "同一签名在 TTL 内不得再次全库校验"
+        );
+        assert_eq!(second, first, "缓存命中返回同一结果");
+
+        // 换一个提问 = 换签名：重新校验。
+        s.auto_related_for("别的内容");
+        assert!(body_cache_stat_count() > after_first, "不同提问应重算");
+
+        // vault 变更（rescan 提升代次）后旧缓存失效。
+        let before_change = body_cache_stat_count();
+        s.refresh_vault();
+        s.auto_related_for("紫水晶");
+        assert!(
+            body_cache_stat_count() > before_change,
+            "vault 变更后必须重算"
+        );
+
+        // TTL 过期后同样失效。
+        let before_expiry = body_cache_stat_count();
+        if let Some(c) = s.ai.auto_cache.as_mut() {
+            c.at = std::time::Instant::now()
+                - AppState::AUTO_ATTACH_CACHE_TTL
+                - std::time::Duration::from_secs(1);
+        }
+        s.auto_related_for("紫水晶");
+        assert!(body_cache_stat_count() > before_expiry, "过期条目必须重算");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 关键词 AND 无命中时回退 OR：分居两篇的命中都能捞到；一旦有整行 AND 命中，保持原语义。
+    #[test]
+    fn retrieval_falls_back_to_or_only_when_and_has_no_hits() {
+        let (root, mut s) = state_with_vault("or-fallback");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n\n紫水晶\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "# B\n\n项目\n").unwrap();
+        s.refresh_vault();
+
+        s.ai.input = TextEdit::new("紫水晶 项目");
+        s.send_ai_search_notes();
+        let mut rels: Vec<&str> = s.ai.sources.iter().map(|n| n.rel.as_str()).collect();
+        rels.sort();
+        assert_eq!(
+            rels,
+            vec!["a.md", "b.md"],
+            "AND 无命中后 OR 应返回两篇: {rels:?}"
+        );
+
+        // 现在有一篇同时含两个词：AND 有命中，只返回它，不再放宽。
+        fs::write(vault_dir.join("c.md"), "# C\n\n紫水晶 项目 一起\n").unwrap();
+        s.refresh_vault();
+        s.ai.input = TextEdit::new("紫水晶 项目");
+        s.send_ai_search_notes();
+        let rels: Vec<&str> = s.ai.sources.iter().map(|n| n.rel.as_str()).collect();
+        assert_eq!(rels, vec!["c.md"], "AND 有命中时保持原语义: {rels:?}");
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -7,6 +7,7 @@
 - 引导始终只写 `config.json`（`onboarding_done`），不发任何网络请求；命令面板 `onboarding` / `ai-takeover` 保留。
 - **仓库级 AI 接入（v0.5.1 lane）**：新增根目录 `ONBOARDING.md`（AI 与人都能照做的最短路径），以及两个 headless 子命令：`runenote setup`（复用 `init`，幂等写入 AI / Hub 配置并标记 `onboarding_done`；支持 `--dry-run` / `--json` / `--vault` / `--ai-base-url` / `--ai-model` / `--ai-key-env` / `--hub-url` / `--hub-token-env` / `--force`；写前备份 `config.json`，key/token 只从环境变量读且永不打印）与 `runenote doctor`（只读体检，`--json` + 退出码 0/1/2）。
 - 验收（2026-12-22 02:3x）：`cargo check --bin runenote --tests` 0 warnings；全量 **1046 passed / 8 ignored**（v0.5.0 基线 1035；引导 v2 +3，AI 接入 +8）；`scripts/run-acceptance.sh` 全绿（737 秒，含冷编译与高负载）；`scripts/guardrails.sh` OK；CLI 冒烟 `setup --dry-run` / `setup` 写入 / 幂等 / `doctor --json` / 无 key 泄漏全通过。
+- **多笔记 P1 遗留收口**：自动附相关笔记按「提问 + 检索设置 + vault 代次」签名缓存 30 秒（同签名不重复全库校验，换提问/rescan/过期即失效）；正文检索在关键词 AND 零命中时回退 OR，按命中词种数、出现次数与标题命中加权排序（AND 有命中保持原语义）。
 
 ## v0.5.0 — 2026-12-21「日常顺手」
 
