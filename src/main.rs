@@ -15,6 +15,7 @@ mod layout;
 mod links;
 mod views;
 mod app;
+mod bootstrap;
 #[cfg(test)]
 mod acceptance_tests;
 #[cfg(test)]
@@ -49,7 +50,7 @@ fn help_text() -> String {
         "RuneNote {ver} — local-first Markdown notes with AI, MCP and skills\n\n\
 USAGE:\n  runenote [--vault <path>]\n  runenote sync [--vault <path>] [--json]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n  runenote capture [--vault <dir>] [--file <rel>] [--json] [--clipboard] [text...]\n  runenote check-note [--vault <dir>] [--json] [--all | <rel>...]\n  runenote conflicts [--vault <dir>] [--json]\n  runenote ai-config [--json] [--check]\n  runenote layout [--list] [--use <name>] [--json]\n  runenote mcp-serve [--vault <dir>] [--data-dir <dir>] [--access observe|allow-all] [--allow-tool <name>]...\n\n\
 OPTIONS:\n  --vault <path>   open a vault directory (created only if it is the default vault)\n  -V, --version    print version and exit\n  -h, --help       print this help and exit\n\n\
-SUBCOMMANDS:\n  sync             run one sync now (Hub/S3, no window); see `runenote sync --help`\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  capture          quick-capture text (or --clipboard) into a vault note (no window); see `runenote capture --help`\n  check-note       按 kind 检查笔记的 AI-first 协议提示（只提示不阻止，no window）\n  conflicts        只读列出本地同步冲突副本（不删除，no window）；see `runenote conflicts --help`\n  ai-config        查看 / 校验 AI 三槽位（chat / embedding / vision）配置，永不输出 key\n  layout           列出 / 切换布局（app_dir/layouts.json），不打开窗口\n  mcp-serve        以 stdio MCP 服务暴露 8 个 agent 工具（默认只读 observe），不打开窗口\n  init             prepare the vault + app dir (idempotent, no secrets); see `runenote init --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / add / remove / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
+SUBCOMMANDS:\n  sync             run one sync now (Hub/S3, no window); see `runenote sync --help`\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  capture          quick-capture text (or --clipboard) into a vault note (no window); see `runenote capture --help`\n  check-note       按 kind 检查笔记的 AI-first 协议提示（只提示不阻止，no window）\n  conflicts        只读列出本地同步冲突副本（不删除，no window）；see `runenote conflicts --help`\n  ai-config        查看 / 校验 AI 三槽位（chat / embedding / vision）配置，永不输出 key\n  layout           列出 / 切换布局（app_dir/layouts.json），不打开窗口\n  mcp-serve        以 stdio MCP 服务暴露 8 个 agent 工具（默认只读 observe），不打开窗口\n  init             prepare the vault + app dir (idempotent, no secrets); see `runenote init --help`\n  setup            one-shot AI-first setup: init + AI/Hub config, idempotent; see `runenote setup --help`\n  doctor           read-only health check with `--json` and exit codes; see `runenote doctor --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / add / remove / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
 ENVIRONMENT:\n  RUNENOTE_APP_DIR  app data directory (config.json / mcp.json / skills / bin)\n  RUNENOTE_VAULT    default vault path when --vault is not given\n  RUNENOTE_HUB_TOKEN / RUNENOTE_HUB_DATA  defaults for `runenote serve` and Hub sync\n\n\
 DEV:\n  --scene <name> --snap <png>   render a headless scene (debug builds)\n",
         ver = state::APP_VERSION
@@ -83,6 +84,16 @@ fn template_cli_requested(args: &[String]) -> bool {
 /// True when the first argument is `init` (after [`normalize_global_vault`]).
 fn init_cli_requested(args: &[String]) -> bool {
     args.first().map(String::as_str) == Some("init")
+}
+
+/// True when the first argument is `setup` (after [`normalize_global_vault`]).
+fn setup_cli_requested(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("setup")
+}
+
+/// True when the first argument is `doctor` (after [`normalize_global_vault`]).
+fn doctor_cli_requested(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("doctor")
 }
 
 /// True when the first argument is `capture` (after [`normalize_global_vault`]).
@@ -449,6 +460,13 @@ fn main() {
     // prints init's help instead of the global one.
     if init_cli_requested(&args) {
         std::process::exit(init::cli(&args[1..], &state::app_dir()));
+    }
+    // `setup …` / `doctor …` are headless too: no window, no single-instance lock.
+    if setup_cli_requested(&args) {
+        std::process::exit(bootstrap::setup_cli(&args[1..], &state::app_dir()));
+    }
+    if doctor_cli_requested(&args) {
+        std::process::exit(bootstrap::doctor_cli(&args[1..], &state::app_dir()));
     }
     // `sync …` is a headless one-shot sync: no window, no single-instance lock, no icon.
     if sync_cli_requested(&args) {

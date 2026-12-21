@@ -132,6 +132,8 @@ Claude Code / Codex / opencode 会自动读取 `AGENTS.md`；也可以直接粘�
 
 ## 5. 下载与运行
 
+> **让 AI 接管 / 一键接入**：先读 [`ONBOARDING.md`](ONBOARDING.md)（环境、安装、`runenote setup`、`runenote doctor --json`、回滚与红线）。
+
 从 [Releases](https://github.com/solider245/runenote/releases) 下载最新版本（`v0.2.0` 起）：
 
 | 平台 | 文件 | 怎么跑 |

@@ -5,6 +5,7 @@ This file is for any coding agent taking over the repo.
 
 ## First 5 minutes
 
+- Read `ONBOARDING.md` first if you are setting the app up on a machine (`runenote setup` / `runenote doctor`).
 - Read `README.md` (Chinese; `README.en.md` for English) and `CHANGELOG.md`.
   `BRIEF.md` and `REPORT.md` are v0.1 historical snapshots — `CHANGELOG.md` is current.
 - Run `RUSTUP_TOOLCHAIN=1.99.1 cargo test --bin runenote` (expect **1035 passed**, 8 ignored).

@@ -6,6 +6,7 @@
 - **未配置 AI 时同页填写**：Base URL / API Key / Model + 「保存并让 AI 接管」（Base URL 或模型为空显示内联错误，不关引导）+「跳过」。保存写入 `config.json` 后直接接管，不再要求先配 AI 再点下一步。
 - 引导始终只写 `config.json`（`onboarding_done`），不发任何网络请求；命令面板 `onboarding` / `ai-takeover` 保留。
 - 验证：`cargo check --bin runenote --tests` 0 warnings；全量 **1038 passed / 8 ignored**（基线 1035，新增 3）。
+- **仓库级 AI 接入（v0.5.1 lane）**：新增根目录 `ONBOARDING.md`（AI 与人都能照做的最短路径），以及两个 headless 子命令：`runenote setup`（复用 `init`，幂等写入 AI / Hub 配置并标记 `onboarding_done`；支持 `--dry-run` / `--json` / `--vault` / `--ai-base-url` / `--ai-model` / `--ai-key-env` / `--hub-url` / `--hub-token-env` / `--force`；写前备份 `config.json`，key/token 只从环境变量读且永不打印）与 `runenote doctor`（只读体检，`--json` + 退出码 0/1/2）。
 
 ## v0.5.0 — 2026-12-21「日常顺手」
 
