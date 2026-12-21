@@ -54,9 +54,17 @@
 - 新增 `large_vault_link_build_runs_in_background_and_polls_in` 测试；全量 **930 passed / 4 ignored**；check 0 warnings；acceptance 全绿（352 秒）。
 - 发布与落机：tag `v0.4.2`（`ea2c1ea`）；Release run `50656154644` success；assets sha Linux `f479b884…` / mac `5117aee1…` / Windows `1fad7eb0…`；R2 latest sha `cfe59229…`。Hub 0.4.2（旧二进制 `bin/runenote.bak-20261221-013748`，health notes8033/seq8044/version0.4.2，数据未动）；三端 0.4.2（previous 0.3.10；配置保留三槽位）；P16 0.4.2 pid 24484，扫描 8128 篇 445ms。
 
-## Unreleased
+## v0.4.3 — 2026-12-21
 
-### 性能体检与修复（2026-12-21，未发版）
+### Agent 工具 + `runenote mcp-serve` v1
+
+- 新增 stdio MCP 服务 `runenote mcp-serve [--vault <dir>] [--data-dir <dir>] [--access observe|allow-all] [--allow-tool <name>]...`，不打开窗口、不抢 GUI 单实例锁；支持 MCP 协议 `2025-06-18` / `2025-03-26` / `2024-11-05`，实现 `initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call`；未知方法 `-32601`、未知工具/非法参数 `-32602`。
+- 8 个工具（同一份 `Spec` + 严格解码 + handler，内置面板 v2 可复用）：`search_notes` / `read_note` / `list_notes` / `check_notes` / `list_conflicts` / `list_templates` / `preview_note_change` / `write_note`；`docs/mcp-serve.md` 与 `docs/AGENT-TOOLS-MCP-V1-2026-12-21.md`。
+- 单一审批门：默认 `--access observe` 只允许 Read 工具；`--access allow-all` 才放开全部 Write，`--allow-tool <name>` 可逐个放行。`write_note` 强制 `base_sha` 乐观锁（写前复检）、`create:true` 只允许新建、原子写 0600；`.md` 白名单 + 拒绝绝对路径/`..`/隐藏组件/反斜杠。
+- 限额与审计：单次成功输出 256 KiB、写入 8 MiB；每次已知调用写 `app_dir/agent-audit.log`（tool/kind/rel/ok/error/ms，0600，best-effort，不记 arguments/正文/key，整行 `log::redact`）。
+- 真机验证：临时接入 Alma MCP 客户端列出 8 个工具，`read_note`/`search_notes`/`check_notes` 正常，`write_note` 在 observe 下被拒且不落盘（配置已恢复原样，未碰真实库）。
+
+### 性能体检与修复
 
 - Phase 1 免费模型 8 lane 体检（B1–B8，`docs/perf/` + `docs/PERF-AUDIT-2026-12-21.md`），Phase 2 7 条免费 lane 并行修复（`docs/PERF-FIX-2026-12-21.md`）：
   - `search_body`/`filter_notes` 去每行小写分配与 `Vec<char>` 分配（全库搜索分配 89MB→~1MB；标题过滤分配降两个量级）。
@@ -65,12 +73,15 @@
   - `ai_confirm::preview_text` 前缀截断不 flatten 全 prompt；vision data URI 一次构建/user_message 移动值。
   - `EmbedIndex.by_rel` 索引 + 有界堆 top-k（8k×768 2.3×、entry 830×）；`links` 借用 frontmatter 去每篇两次 owned 切分（省 ~66MB 拷贝/次）。
   - `palette` 三个 overlay 关闭态 early-return、空查询命令表零分配。
-- 验证：check 0 warnings；**967 passed / 7 ignored**；acceptance 247 秒全绿；guardrails OK；只本地 commit，未发版/未部署。
-
-- 2026-12-20：三端 RuneNote 对齐到 NAS Syncthing 的 `notes/Obsidian` 镜像；Hub 自动同步暂停并保留混合数据备份 `runenote-hub-20261220-170521.tar.gz`；记录 `docs/VAULT-ALIGN-2026-12-20.md`。
-- **真实语料 bench 配置修复**：`scripts/bench-real-vault.py` 输出完整 Config schema（原精简 config 反序列化失败会回退默认，AI 显示未配置）；omarchy/P16 bench app 配置已更新。
-- **实测**：omarchy 手工从 Hub 补回 `templates/daily.md`、`空.md`（Hub 默认 `hub_delete=false` 不会自动补回本地缺失文件，这是既有语义，不是 sync bug）后三端 17 文件一致；P16 官方 0.3.7 用独立 bench app 只读打开 `C:\Users\xiebing\notes`（8,315 md）：GUI 窗口 527ms、侧栏扫描 8314 条 445ms、`check-note --all` 11.0s；未改真实笔记。
-- 测试：682 passed / 4 ignored（本补充仅脚本/文档，无新增 Rust 改动）。
+- 遗留清理（`docs/PERF-FIX-LEFTOVER-2026-12-21.md`）：
+  - 侧栏树 `Vault` 惰性 `TreeIndex` 预排序 + Recent 用 `NoteMeta.mtime`：8k 篇 Name 13.2ms→0.084ms / Recent 12.0ms→0.068ms，空闲帧无全库 stat。
+  - 链接页 `RightPanelCache` 缓存 semantic/links/related（含索引/图版本失效）；8k×768 语义相关 147.7ms→0.16ms。
+  - AI 消息渲染 `El` 缓存（内容+主题签名；流式末尾不缓存）；1.5MiB 回复 7.9s→29ms。
+  - 查找栏 ASCII BMH + 非 ASCII 首字符候选、不克隆 draft + 内容哈希；1MiB 无命中 473.5ms→18.0ms。
+  - 大笔记 preview key 只哈希实际渲染切片 + 总长度；5MB 未展开 11.07ms→0.422ms；`app.rs` poll 去无用 toast clone / `clone_from`；`flush_ai_chat` 未变化提前返回。
+  - 新增 `scripts/wow-smoke.sh`（临时 vault 跑 `--version` / `check-note` / `layout` / MCP observe+allow-all，自动探测 `mcp-serve`）与 `docs/WOW-SMOKE-2026-12-21.md`；wow 基线冒烟 `SUMMARY|fail=0`。
+- 已知限制：455KB 切编辑首帧 ~0.8–3s 的瓶颈在 rune 依赖内 TextArea 全量 shaping/layout，不在本层硬改；正文无索引/`pending` 摘要缓存/`scan_signature` 重复遍历留下轮。
+- 验证：check 0 warnings；**995 passed / 8 ignored**；acceptance 247 秒全绿；guardrails OK。只本地 commit，未推送/未发版。
 
 ## v0.3.7 — 2026-12-20
 

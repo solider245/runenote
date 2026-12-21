@@ -271,7 +271,7 @@ runenote publish edgeever-publish <vault 内笔记路径> --dry-run
 
 ```bash
 cargo check --bin runenote
-cargo test --bin runenote       # 995 passed（+3 个 #[ignore] 真网烟测）；已装 just 可用 `just test`
+cargo test --bin runenote       # 995 passed（+8 个 #[ignore] 真网/性能烟测）；已装 just 可用 `just test`
 cargo clippy --bin runenote     # 只记录 warning 数（0.2.x 基线 47），CI 不卡
 ./scripts/run-acceptance.sh     # mock 服务器 + 测试 + 15 个场景截图 + 密钥扫描
 ./scripts/gen_third_party_licenses.sh   # 由 cargo metadata 重生成 THIRD_PARTY_LICENSES.md
