@@ -8,10 +8,10 @@ This file is for any coding agent taking over the repo.
 - Read `ONBOARDING.md` first if you are setting the app up on a machine (`runenote setup` / `runenote doctor`).
 - Read `README.md` (Chinese; `README.en.md` for English) and `CHANGELOG.md`.
   `BRIEF.md` and `REPORT.md` are v0.1 historical snapshots — `CHANGELOG.md` is current.
-- Run `RUSTUP_TOOLCHAIN=1.99.1 cargo test --bin runenote` (expect **1046 passed**, 8 ignored).
+- Run `RUSTUP_TOOLCHAIN=1.99.1 cargo test --bin runenote` (expect **1070 passed**, 8 ignored).
 - `cargo check --bin runenote` must stay at **0 warnings**.
 - `cargo clippy --bin runenote` is recorded, not enforced (0.2.x baseline: 47 warnings); don't add new ones.
-- Version is `0.5.0` (see `CHANGELOG.md`); `THIRD_PARTY_LICENSES.md` must match `Cargo.lock`
+- Version is `0.5.1` (see `CHANGELOG.md`); `THIRD_PARTY_LICENSES.md` must match `Cargo.lock`
   (`./scripts/gen_third_party_licenses.sh --check`).
 
 ## Ground rules

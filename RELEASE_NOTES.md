@@ -1,10 +1,12 @@
-# RuneNote v0.5.0「日常顺手」
+# RuneNote v0.5.1
 
-- **左侧栏降噪**：顶栏收敛为「Vault（超长截断 + tooltip） / `+` / `⋯` 菜单」；文件夹、折叠、排序、刷新收进菜单；最近搜索只在聚焦且空查询时显示；扫描摘要不再常驻；文件树/正文搜索加分区标题与当前笔记高亮。
-- **长标题/多标签不挤按钮**：编辑器标题与路径可伸缩省略，右侧「重命名/删除/编辑|预览」固定；标签单宽限制 + 横向滚动，右侧「命令/设置」始终保留。
-- **设置中心 + 快速直达**：设置弹窗加搜索（模型/主题/同步/插件/引导…一键跳转）；通用页展示 `config.json` 与 vault `.runenote/layouts.json` / `views.json` 位置和打开目录；命令面板新增 7 条 `设置：*` 直达；`⌘,`/顶部/ribbon 统一打开「通用」；AI 换独立图标；状态栏 AI 未配置/云未同步点击直达对应设置。
-- **首次引导 + AI 接管**：首次启动三步引导（Vault → AI 配置，可跳过/测试 → 写笔记 / 剪贴板新建 / 让 AI 接管当前笔记），只写 `config.json` 不写 vault；AI 接管只打开面板、附当前笔记、预填可编辑提示词，**不自动发请求、不写文件**；AI 面板空对话给出总结/检查/改写/接管快捷动作。
-- **打开新笔记首帧优化**：`open_note`/`switch_tab` 阶段计时日志（>16ms 写 `runenote.log`）；`last_note` 改 1 秒防抖落盘（关闭仍立即保存）；`note_mtime` 二分查找；链接图后台读每 128 篇让出 2ms；2k 库连开 20 篇 debug p50 36µs / max 150µs，期间 config 写入 0 次。
-- **同时带入**：Windows 快捷方式 `icon.ico` 图标修复；多笔记 P1（自动附相关笔记、当前文件夹范围、检索预算进 Settings、跨笔记改写 diff 确认）。
-- **验证**：1035 passed / 8 ignored；check 0 warnings；acceptance 全绿（364 秒，含冷编译；热态 323 秒）；guardrails OK。
-- **已知限制**：455KB 切编辑首帧仍来自 Rune TextArea 全量 shaping/layout；正文搜索仍线性扫描（已去分配与 stat）；多笔记 P1 检索仍关键词 AND，跨笔记改写整篇替换粒度；SMB 大库首次链接图构建仍会扫全库（后台、小批让出）。
+- **首启单页引导**：砍掉三步向导。已配置 AI → 主按钮「让 AI 接管当前笔记」（关闭引导、打开右侧 AI、附当前笔记、预填提示词并聚焦；不自动发送、不写 vault；无打开笔记时先开欢迎/最近一篇）。未配置 AI → 同页填 Base URL / API Key / Model +「保存并让 AI 接管」+「跳过」。
+- **AI 优先接入**：新增根目录 `ONBOARDING.md` 与 `runenote setup` / `runenote doctor`。`setup` 一次准备 vault/app 目录并写 AI/Hub 配置（幂等、`--dry-run`、`--json`、写前备份、保留已有非空值、key/token 只从环境变量读且永不打印）；`doctor --json` 只读体检（0/1/2 退出码）。
+- **侧栏文件树缓存修复**：`refresh_vault` 原地替换 notes/dirs 时丢弃 `tree_index` 缓存，外部新增/删除笔记后侧栏不再漏项/越界。
+- **同步失败可见性 + 告警**：失败/连续失败/最后成功时间进入 SyncState；状态栏失败态（`云: 失败 ×N`）与 tooltip；设置同步中心显示最后错误并支持「重试同步」；Telegram 失败告警每串失败只发一次，成功清零。
+- **多笔记检索遗留**：自动附相关笔记加 30 秒签名缓存（换提问/rescan/过期即失效）；正文检索关键词 AND 零命中时回退 OR 加权（命中词种数/次数/标题加分），AND 有命中保持原语义。
+- **`runenote embed-index` CLI**：`--status/--dry-run/--apply/--limit N/--batch N/--json`，按 `(rel, sha256)` 断点续跑、检查点落盘、连续失败自停；默认只读不发请求，key 不打印。
+- **虚拟视图表单**：侧栏「视图」支持新建/编辑/删除（名称/查询/文件夹/标签），写入 `.runenote/views.json`（0600 原子写），空名/重名内联报错，键盘可操作。
+- **运维/工具**：新增 `scripts/deploy/hub-rebuild.py`（dry-run/apply/rollback、集成测试）与 `hub-backup.sh` 状态文件/可选失败告警；生产 Hub 已从 8033 混合数据重建为 8128 篇干净镜像（绑定 `0.0.0.0:8787`，token 保护，LAN 可达）。
+- **验证**：1070 passed / 8 ignored；check 0 warnings；acceptance 全绿；guardrails OK；wow 冒烟 5/5 PASS（Windows 新 exe）。
+- **已知限制**：整库 embedding 索引仍未实际全量建立（CLI 已支持限额/断点，避免烧免费额度）；Hub 外网入口未开放（LAN 可用；公网需另行确认隧道/Access 方案）；跨笔记改写仍整篇替换粒度。
