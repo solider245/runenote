@@ -225,16 +225,16 @@ fn section_head(label: &str, key: &str, k: &Kit) -> El {
 }
 
 /// Saved virtual views + the active view's results. Returns `None` when the layout
-/// disables saved views and there is nothing to show.
+/// disables saved views or no vault is open (there is nothing to list or edit).
 fn views_section(s: &AppState, k: &Kit) -> Option<El> {
     if !s.effective_layout().left.saved_views {
         return None;
     }
+    // Views live inside the vault's `.runenote/views.json`; without a vault there is
+    // nothing to show and nowhere to save a new one.
+    s.views_store.as_ref()?;
     let views = s.saved_views();
     let active = s.active_view_id.clone();
-    if views.is_empty() && active.is_none() {
-        return None;
-    }
     let c = &k.c;
     let mut section = col().key("sidebar-views").w_full().gap(1.0).pb(4.0);
     let mut head = row()
@@ -244,9 +244,22 @@ fn views_section(s: &AppState, k: &Kit) -> Option<El> {
         .items_center()
         .gap(4.0)
         .px(6.0)
-        .child(text("视图").font(k.ty.small).color(c.text_faint));
+        .child(text("视图").font(k.ty.small).color(c.text_faint))
+        .child(spacer())
+        .child(
+            row()
+                .key("view-new")
+                .role("button")
+                .h(20.0)
+                .px(4.0)
+                .radius(4.0)
+                .hover(c.hover)
+                .help("新建视图")
+                .on_press(|s: &mut AppState| s.views_form_open_new())
+                .child(text("＋").font(k.ty.small).color(c.text_muted)),
+        );
     if active.is_some() {
-        head = head.child(spacer()).child(
+        head = head.child(
             row()
                 .key("view-clear")
                 .role("button")
@@ -259,6 +272,9 @@ fn views_section(s: &AppState, k: &Kit) -> Option<El> {
         );
     }
     section = section.child(head);
+    if s.views_form.open {
+        section = section.child(views_form(s, k));
+    }
 
     let all_active = active.is_none();
     section = section.child(
@@ -284,26 +300,49 @@ fn views_section(s: &AppState, k: &Kit) -> Option<El> {
     for view in views {
         let is_active = active.as_deref() == Some(view.id.as_str());
         let id = view.id.clone();
+        let edit_id = view.id.clone();
         section = section.child(
             row()
-                .key(format!("view-{}", view.id))
-                .role("button")
+                .key(format!("view-row-{}", view.id))
                 .w_full()
                 .h(24.0)
-                .px(6.0)
-                .gap(4.0)
-                .center_y()
-                .radius(5.0)
-                .fill(if is_active { c.layer_03 } else { c.bg_deep })
-                .hover(c.hover)
-                .on_press(move |s: &mut AppState| {
-                    s.open_saved_view(&id);
-                })
-                .child(text("·").font(k.ty.small).color(c.text_faint))
+                .gap(2.0)
+                .items_center()
                 .child(
-                    text(view.name.clone())
-                        .font(if is_active { k.ty.ui_medium } else { k.ty.ui })
-                        .color(if is_active { c.text_base } else { c.text_muted }),
+                    row()
+                        .key(format!("view-{}", view.id))
+                        .role("button")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(24.0)
+                        .px(6.0)
+                        .gap(4.0)
+                        .center_y()
+                        .radius(5.0)
+                        .fill(if is_active { c.layer_03 } else { c.bg_deep })
+                        .hover(c.hover)
+                        .on_press(move |s: &mut AppState| {
+                            s.open_saved_view(&id);
+                        })
+                        .child(text("·").font(k.ty.small).color(c.text_faint))
+                        .child(
+                            text(view.name.clone())
+                                .font(if is_active { k.ty.ui_medium } else { k.ty.ui })
+                                .color(if is_active { c.text_base } else { c.text_muted })
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    row()
+                        .key(format!("view-edit-{}", view.id))
+                        .role("button")
+                        .h(24.0)
+                        .px(5.0)
+                        .radius(5.0)
+                        .hover(c.hover)
+                        .help("编辑视图")
+                        .on_press(move |s: &mut AppState| s.views_form_open_edit(&edit_id))
+                        .child(text("✎").font(k.ty.small).color(c.text_faint)),
                 ),
         );
     }
@@ -349,6 +388,127 @@ fn views_section(s: &AppState, k: &Kit) -> Option<El> {
         }
     }
     Some(section)
+}
+
+/// Inline create/edit form for saved views: name, query, folder and tags plus
+/// save / cancel / (when editing) delete. Every field submits on Enter and closes on
+/// Escape, so the whole form is usable from the keyboard; element keys are stable.
+fn views_form(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let form = &s.views_form;
+    let editing = form.editing.is_some();
+    let mut body = col()
+        .key("views-form")
+        .w_full()
+        .gap(4.0)
+        .px(6.0)
+        .py(6.0)
+        .radius(6.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(
+            text(if editing { "编辑视图" } else { "新建视图" })
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+    body = body
+        .child(views_field(
+            k,
+            &form.name,
+            "名称（必填）",
+            "views-form-name",
+            |s| &mut s.views_form.name,
+        ))
+        .child(views_field(
+            k,
+            &form.query,
+            "关键词/标题",
+            "views-form-query",
+            |s| &mut s.views_form.query,
+        ))
+        .child(views_field(
+            k,
+            &form.folder,
+            "文件夹（可选）",
+            "views-form-folder",
+            |s| &mut s.views_form.folder,
+        ))
+        .child(views_field(
+            k,
+            &form.tags,
+            "tags（逗号分隔）",
+            "views-form-tags",
+            |s| &mut s.views_form.tags,
+        ));
+    let mut actions = row()
+        .w_full()
+        .gap(4.0)
+        .items_center()
+        .child(
+            Button::new("保存")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.views_form_submit())
+                .build(k)
+                .key("views-form-save"),
+        )
+        .child(
+            Button::new("取消")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.views_form_close())
+                .build(k)
+                .key("views-form-cancel"),
+        );
+    if editing {
+        actions = actions.child(spacer()).child(
+            Button::new(if form.delete_armed { "确认删除" } else { "删除" })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    s.views_form_delete();
+                })
+                .build(k)
+                .key("views-form-delete"),
+        );
+    }
+    body = body.child(actions);
+    if let Some(err) = &form.error {
+        body = body.child(
+            text(err.clone())
+                .font(k.ty.small)
+                .color(c.danger.fg)
+                .wrap()
+                .key("views-form-error"),
+        );
+    }
+    body
+}
+
+/// One form field: fills the sidebar, submits the whole form on Enter and closes it on
+/// Escape. `lens` points at the field's `TextEdit` in the app state.
+fn views_field(
+    k: &Kit,
+    edit: &rune::TextEdit,
+    placeholder: &str,
+    key: &str,
+    lens: fn(&mut AppState) -> &mut rune::TextEdit,
+) -> El {
+    TextInput::new(edit)
+        .width(None)
+        .placeholder(placeholder)
+        .on_edit(lens)
+        .on_submit(|s: &mut AppState, _| s.views_form_submit())
+        .on_key_preview(|s: &mut AppState, ev: &rune::KeyEvent, _| {
+            if ev.key == rune::Key::Escape {
+                s.views_form_close();
+                true
+            } else {
+                false
+            }
+        })
+        .build(k)
+        .key(key)
 }
 
 fn tree(s: &AppState, k: &Kit, query: &str) -> El {
@@ -869,7 +1029,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use rune::{Env, Runtime};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
     use crate::state::{AppState, Config};
 
@@ -1132,6 +1292,82 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.state.active_view_id.is_none());
         assert!(rt.find("view-empty").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn key_text(t: &str) -> KeyEvent {
+        KeyEvent { key: Key::Text(t.to_string()), mods: Mods::NONE }
+    }
+
+    fn key_enter() -> KeyEvent {
+        KeyEvent { key: Key::Enter, mods: Mods::NONE }
+    }
+
+    // v0.5.2 views-ui lane: the sidebar form creates, validates, edits and deletes
+    // saved views, works from the keyboard, and keeps views.json in sync.
+    #[test]
+    fn views_form_creates_edits_and_deletes_from_the_sidebar() {
+        let (root, mut rt) = runtime("views-form", false, None);
+        let vault_dir = rt.state.vault.as_ref().unwrap().root.clone();
+        assert!(rt.find("sidebar-views").is_some(), "the section shows on an empty view set");
+        assert!(rt.find("view-new").is_some());
+
+        rt.click("view-new");
+        rt.frame(0.0);
+        assert!(rt.find("views-form").is_some());
+        assert!(rt.find("views-form-name").is_some());
+        assert!(rt.find("views-form-query").is_some());
+        assert!(rt.find("views-form-folder").is_some());
+        assert!(rt.find("views-form-tags").is_some());
+
+        // Keyboard path: focus the name field, type, Enter submits the whole form.
+        rt.click("views-form-name");
+        rt.frame(0.0);
+        rt.key(key_text("键盘视图"));
+        rt.key(key_enter());
+        rt.frame(0.0);
+        assert!(!rt.state.views_form.open, "Enter submits the focused field's form");
+        assert_eq!(rt.state.saved_views().len(), 1);
+        let id = rt.state.saved_views()[0].id.clone();
+        let id_key = format!("view-{id}");
+        assert!(rt.find(&id_key).is_some());
+        assert!(crate::views::ViewsStore::load(&vault_dir).unwrap().views().len() == 1);
+
+        // Duplicate name: the form stays open and shows the error inline.
+        rt.click("view-new");
+        rt.frame(0.0);
+        rt.click("views-form-name");
+        rt.key(key_text("键盘视图"));
+        rt.key(key_enter());
+        rt.frame(0.0);
+        assert!(rt.state.views_form.open);
+        assert_eq!(element_text(&rt, "views-form-error"), "已有同名视图");
+        assert_eq!(rt.state.saved_views().len(), 1);
+
+        // Edit the existing view and save.
+        rt.click(&format!("view-edit-{id}"));
+        rt.frame(0.0);
+        assert_eq!(rt.state.views_form.editing.as_deref(), Some(id.as_str()));
+        rt.click("views-form-query");
+        rt.key(key_text("a"));
+        rt.click("views-form-save");
+        rt.frame(0.0);
+        assert!(!rt.state.views_form.open);
+        let stored = crate::views::ViewsStore::load(&vault_dir).unwrap();
+        assert_eq!(stored.views()[0].id, id, "editing keeps the id");
+        assert_eq!(stored.views()[0].query, "a");
+
+        // Delete is two-step and removes it from disk.
+        rt.click(&format!("view-edit-{id}"));
+        rt.frame(0.0);
+        rt.click("views-form-delete");
+        rt.frame(0.0);
+        assert_eq!(rt.state.saved_views().len(), 1, "first press only arms");
+        rt.click("views-form-delete");
+        rt.frame(0.0);
+        assert!(rt.state.saved_views().is_empty());
+        assert!(rt.find("views-form").is_none());
+        assert!(crate::views::ViewsStore::load(&vault_dir).unwrap().views().is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }
