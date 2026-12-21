@@ -54,10 +54,19 @@ impl Clone for Vault {
 
 impl Vault {
     /// The sidebar tree index for this vault, built once on first use and then reused.
-    /// `notes`/`dirs` are only replaced together with the whole vault (scan/refresh/switch),
-    /// so a rebuilt `Vault` starts with a fresh (empty) cache.
+    /// It is a pure cache of `notes`/`dirs`, so every in-place replacement of those goes
+    /// through [`Self::set_contents`] and drops it.
     pub(crate) fn tree_index(&self) -> &TreeIndex {
         self.tree_index.get_or_init(|| TreeIndex::build(&self.notes, &self.dirs))
+    }
+
+    /// Replace the scanned contents (refresh) and invalidate the derived sidebar index.
+    /// The index stores positions into `notes`, so keeping it after a rescan would point
+    /// past the end when notes were deleted, or hide notes that were just added.
+    pub(crate) fn set_contents(&mut self, notes: Vec<NoteMeta>, dirs: Vec<String>) {
+        self.notes = notes;
+        self.dirs = dirs;
+        self.tree_index = std::sync::OnceLock::new();
     }
 }
 
