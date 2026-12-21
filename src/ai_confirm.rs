@@ -40,6 +40,8 @@ pub enum PendingKind {
     CheckNote,
     ViewImage,
     Ask,
+    /// P1: rewrite a whole note chosen from the retrieved 来源 list.
+    CrossRewrite,
     /// A future action the model does not know yet; the string is shown as-is.
     Other(String),
 }
@@ -54,6 +56,7 @@ impl PendingKind {
             Self::CheckNote => "检查笔记",
             Self::ViewImage => "看图",
             Self::Ask => "提问",
+            Self::CrossRewrite => "跨笔记改写",
             Self::Other(label) => label,
         }
     }
@@ -198,6 +201,9 @@ impl PendingAction {
     fn scope_label(&self) -> String {
         match self.scope {
             PendingScope::CurrentNote => "当前笔记".to_string(),
+            PendingScope::None if self.kind == PendingKind::CrossRewrite => {
+                "目标笔记全文".to_string()
+            }
             PendingScope::None => "无（仅对话）".to_string(),
             PendingScope::Selection { start, end } => match self.selection_len {
                 Some(len) => format!("选中文本 {start}..{end}（{len} 字符）"),

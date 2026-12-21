@@ -570,6 +570,95 @@ impl SearchConfig {
     }
 }
 
+// --- P1 多笔记：相关笔记检索设置 ----------------------------------------------
+
+/// Where related-note retrieval looks: the whole vault or the active note's folder tree.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AiSearchScope {
+    /// Every note in the vault (default).
+    #[default]
+    Vault,
+    /// The directory of the active note and everything under it; falls back to the vault
+    /// when no note is open.
+    CurrentFolder,
+}
+
+impl AiSearchScope {
+    /// Short Chinese label for the AI panel / Settings.
+    pub fn label(self) -> &'static str {
+        match self {
+            AiSearchScope::Vault => "全库",
+            AiSearchScope::CurrentFolder => "当前文件夹",
+        }
+    }
+}
+
+/// How many related notes one request attaches at most.
+pub const AI_SEARCH_TOP_K_MIN: usize = 1;
+pub const AI_SEARCH_TOP_K_MAX: usize = 20;
+/// Characters kept from one related note.
+pub const AI_SEARCH_SNIPPET_MIN: usize = 100;
+pub const AI_SEARCH_SNIPPET_MAX: usize = 4_000;
+/// Characters kept for the whole `# Related Notes` section.
+pub const AI_SEARCH_TOTAL_MIN: usize = 200;
+pub const AI_SEARCH_TOTAL_MAX: usize = 20_000;
+
+/// P1 settings for the local related-note retrieval (`config.json` → `ai_search`).
+/// Old config files simply omit it and get [`Default`]; every value is clamped at load and
+/// at use, so a hand-edited file can never request an absurd retrieval.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AiSearchConfig {
+    /// Attach related notes to an ordinary custom question automatically (default on).
+    pub auto_attach: bool,
+    /// Retrieval scope for both auto-attach and the 「查笔记」 button.
+    pub scope: AiSearchScope,
+    /// Maximum notes attached per request.
+    pub top_k: usize,
+    /// Maximum characters per note snippet.
+    pub snippet_chars: usize,
+    /// Maximum characters for the whole related-notes section.
+    pub total_chars: usize,
+}
+
+impl Default for AiSearchConfig {
+    fn default() -> Self {
+        Self {
+            auto_attach: true,
+            scope: AiSearchScope::Vault,
+            top_k: crate::ai::RELATED_TOP_K,
+            snippet_chars: crate::ai::RELATED_SNIPPET_CHARS,
+            total_chars: crate::ai::RELATED_TOTAL_CHARS,
+        }
+    }
+}
+
+impl AiSearchConfig {
+    pub fn effective_top_k(&self) -> usize {
+        self.top_k.clamp(AI_SEARCH_TOP_K_MIN, AI_SEARCH_TOP_K_MAX)
+    }
+
+    pub fn effective_snippet_chars(&self) -> usize {
+        self.snippet_chars.clamp(AI_SEARCH_SNIPPET_MIN, AI_SEARCH_SNIPPET_MAX)
+    }
+
+    pub fn effective_total_chars(&self) -> usize {
+        self.total_chars.clamp(AI_SEARCH_TOTAL_MIN, AI_SEARCH_TOTAL_MAX)
+    }
+
+    /// Clamped copy written back after loading `config.json`.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            auto_attach: self.auto_attach,
+            scope: self.scope,
+            top_k: self.effective_top_k(),
+            snippet_chars: self.effective_snippet_chars(),
+            total_chars: self.effective_total_chars(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -582,6 +671,8 @@ pub struct Config {
     pub git: GitConfig,
     pub update: UpdateConfig,
     pub search: SearchConfig,
+    /// P1: related-note retrieval settings (auto attach, scope, budgets).
+    pub ai_search: AiSearchConfig,
     pub left_width: f32,
     pub right_width: f32,
     pub autosave: bool,
@@ -627,6 +718,7 @@ impl Default for Config {
             git: GitConfig::default(),
             update: UpdateConfig::default(),
             search: SearchConfig::default(),
+            ai_search: AiSearchConfig::default(),
             left_width: 260.0,
             right_width: 320.0,
             autosave: true,
@@ -741,7 +833,11 @@ pub fn load_config(dir: &Path) -> Config {
     tighten_private_permissions(&mcp_path(dir), dir);
     let Ok(text) = fs::read_to_string(config_path(dir)) else { return Config::default() };
     match serde_json::from_str::<Config>(&text) {
-        Ok(cfg) => cfg,
+        // P1: a hand-edited ai_search block is clamped on load, never trusted as-is.
+        Ok(mut cfg) => {
+            cfg.ai_search = cfg.ai_search.sanitized();
+            cfg
+        }
         Err(e) => {
             // The `ai` section parses field-by-field, so a failure here means another
             // section has a bad type: keep the safe defaults but say so in the log.
@@ -1539,6 +1635,12 @@ pub struct SettingsEdits {
     pub git_debounce: TextEdit,
     /// `search.max_hits` (body-search hit cap), clamped on apply.
     pub search_max_hits: TextEdit,
+    /// P1 `ai_search`: auto attach switch, current-folder scope and the three budgets.
+    pub ai_search_auto_attach: bool,
+    pub ai_search_current_folder: bool,
+    pub ai_search_top_k: TextEdit,
+    pub ai_search_snippet_chars: TextEdit,
+    pub ai_search_total_chars: TextEdit,
     /// v0.4.0: 虚拟视图新建表单（仅 UI 暂存，不写入 Config）。
     pub view_new_name: TextEdit,
     pub view_new_query: TextEdit,
@@ -1577,6 +1679,11 @@ impl SettingsEdits {
             git_template: TextEdit::new(&cfg.git.commit_template),
             git_debounce: TextEdit::new(&cfg.git.debounce_secs.to_string()),
             search_max_hits: TextEdit::new(&cfg.search.max_hits.to_string()),
+            ai_search_auto_attach: cfg.ai_search.auto_attach,
+            ai_search_current_folder: cfg.ai_search.scope == AiSearchScope::CurrentFolder,
+            ai_search_top_k: TextEdit::new(&cfg.ai_search.top_k.to_string()),
+            ai_search_snippet_chars: TextEdit::new(&cfg.ai_search.snippet_chars.to_string()),
+            ai_search_total_chars: TextEdit::new(&cfg.ai_search.total_chars.to_string()),
             view_new_name: TextEdit::new(""),
             view_new_query: TextEdit::new(""),
             view_new_folder: TextEdit::new(""),
@@ -1617,6 +1724,8 @@ pub struct AiState {
     pub sources_query: Option<String>,
     /// Related-notes payload of the last request, replayed verbatim by 重试.
     pub last_related: Option<crate::ai::RelatedNotes>,
+    /// P1: the cross-note rewrite answer being awaited / shown, if any.
+    pub cross_target: Option<CrossTarget>,
 }
 
 impl Default for AiState {
@@ -1641,6 +1750,7 @@ impl Default for AiState {
             sources_truncated: false,
             sources_query: None,
             last_related: None,
+            cross_target: None,
         }
     }
 }
@@ -1665,6 +1775,7 @@ impl AiState {
         self.sources_truncated = false;
         self.sources_query = None;
         self.last_related = None;
+        self.cross_target = None;
     }
 }
 
@@ -1680,6 +1791,26 @@ pub struct PendingAiMeta {
     /// Vault-relative image paths for a vision request. The bytes are only read when
     /// the user confirms, so staging never touches the network or the disk.
     pub images: Vec<String>,
+    /// P1: the note a cross-note rewrite targets, with the disk sha captured when the
+    /// request was staged (the diff preview re-checks it before any write).
+    pub cross: Option<CrossSeed>,
+}
+
+/// Optimistic-lock baseline for a cross-note rewrite request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossSeed {
+    pub rel: String,
+    pub base_sha: String,
+}
+
+/// The answer bubble a cross-note rewrite is waiting for / produced, remembered so its
+/// 「预览改写」 button can find the target note and the sha it was generated from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossTarget {
+    pub rel: String,
+    pub base_sha: String,
+    /// Index into [`AiState::messages`] of the assistant bubble.
+    pub message_index: usize,
 }
 
 /// A staged AI request waiting for the pre-send confirmation.
@@ -1720,6 +1851,20 @@ pub struct ApplyPreviewState {
     pub rel: String,
     /// Assistant message index it came from (for 「仅复制」).
     pub message_index: Option<usize>,
+}
+
+/// P1: a cross-note rewrite diff waiting for the user's confirmation. Unlike
+/// [`ApplyPreviewState`] the target is an explicit vault path, not necessarily the active
+/// tab, so the write path checks the disk sha (and any open tab's unsaved draft) again.
+#[derive(Clone, Debug)]
+pub struct CrossApplyState {
+    pub preview: crate::ai_confirm::ApplyPreview,
+    /// Vault-relative path of the target note.
+    pub rel: String,
+    /// sha256 of the target's disk content when the rewrite was requested.
+    pub base_sha: String,
+    /// Assistant message index the candidate came from.
+    pub message_index: usize,
 }
 
 /// Root directory (under the app data dir) holding every vault's embedding index.
@@ -2477,6 +2622,8 @@ pub struct AppState {
     pub ai_pending: Option<PendingAi>,
     /// v0.4.0 应用前 diff 确认：等待用户点「应用并保存」的写回（`None` = 没有待确认的写回）。
     pub apply_preview: Option<ApplyPreviewState>,
+    /// P1: the cross-note rewrite diff awaiting confirmation (independent of the active tab).
+    pub cross_apply: Option<CrossApplyState>,
     /// v0.4.0: cached link graph of the open vault + the vault fingerprint it was built from.
     /// Built lazily by [`AppState::ensure_links`], dropped on scan/save/vault switch.
     pub link_graph: Option<crate::links::LinkGraph>,
@@ -2815,6 +2962,7 @@ impl AppState {
             ai_test_ms: Arc::new(AtomicU64::new(crate::ai::AI_TEST_MS_NONE)),
             ai_pending: None,
             apply_preview: None,
+            cross_apply: None,
             link_graph: None,
             link_graph_sig: None,
             link_graph_ms: 0,
@@ -3236,7 +3384,7 @@ impl AppState {
         }
         let unreadable = self.ensure_body_cache();
         let max_hits = self.config.search.effective_max_hits();
-        self.search.body_hits = self.search_bodies(&q, max_hits, &unreadable, None);
+        self.search.body_hits = self.search_bodies(&q, max_hits, &unreadable, None, None);
     }
 
     /// Body-search the cached vault bodies, borrowing them straight out of [`Self::body_cache`]
@@ -3250,44 +3398,62 @@ impl AppState {
         max_hits: usize,
         unreadable: &std::collections::HashSet<String>,
         exclude: Option<&str>,
+        folder: Option<&str>,
     ) -> Vec<SearchHit> {
         let Some(v) = &self.vault else { return Vec::new() };
-        let bodies: Vec<(&str, &str)> = v
-            .notes
+        // Only build a filtered copy when a scope is set: the common whole-vault path
+        // borrows the scanned list as-is.
+        let scoped: Option<Vec<crate::vault::NoteMeta>> = folder.map(|prefix| {
+            v.notes.iter().filter(|n| n.rel.starts_with(prefix)).cloned().collect()
+        });
+        let notes: &[crate::vault::NoteMeta] = scoped.as_deref().unwrap_or(&v.notes);
+        let bodies: Vec<(&str, &str)> = notes
             .iter()
             .filter(|n| !unreadable.contains(&n.rel))
             .filter(|n| Some(n.rel.as_str()) != exclude)
             .filter_map(|n| self.body_cache.get(n.rel.as_str()).map(|e| (n.rel.as_str(), e.body.as_str())))
             .collect();
-        search::search_body(&v.notes, &bodies, query, max_hits)
+        search::search_body(&notes, &bodies, query, max_hits)
     }
 
-    /// Local retrieval behind 「查笔记」: the top [`crate::ai::RELATED_TOP_K`] notes matching
-    /// `query`, one [`crate::ai::RELATED_SNIPPET_CHARS`] snippet each, deduped by rel, the
-    /// active note excluded unless [`AiState::search_include_current`] is on, and cut to
-    /// [`crate::ai::RELATED_TOTAL_CHARS`]. Returns the bundle plus the raw hit count (for the
-    /// log line). Never writes anything.
+    /// Local retrieval behind 「查笔记」 and P1 auto attach: the top `top_k` notes matching
+    /// `query`, one `snippet_chars` snippet each, deduped by rel, restricted to the
+    /// configured scope, the active note excluded unless [`AiState::search_include_current`]
+    /// is on, and cut to `total_chars` (all three budgets live in [`AiSearchConfig`]).
+    /// Returns the bundle plus the raw hit count (for the log line). Never writes anything.
     fn related_notes_for(&mut self, query: &str) -> (crate::ai::RelatedNotes, usize) {
         let query = query.trim().to_string();
         let mut bundle = crate::ai::RelatedNotes { query: query.clone(), ..Default::default() };
         if query.is_empty() || self.vault.is_none() {
             return (bundle, 0);
         }
+        // P1 budgets come from config, clamped so a bad config can never retrieve absurdly.
+        let top_k = self.config.ai_search.effective_top_k();
+        let snippet_chars = self.config.ai_search.effective_snippet_chars();
+        let total_chars = self.config.ai_search.effective_total_chars();
+        let folder = self.related_scope_folder();
         let unreadable = self.ensure_body_cache();
         let exclude = if self.ai.search_include_current { None } else { self.active_note_rel() };
         let max_hits = self.config.search.effective_max_hits();
-        let mut hits = self.search_bodies(&query, max_hits, &unreadable, exclude.as_deref());
+        let mut hits =
+            self.search_bodies(&query, max_hits, &unreadable, exclude.as_deref(), folder.as_deref());
         // One very repetitive note can swallow the whole hit cap: widen the scan once when
         // the first pass could not fill top-k with distinct notes.
         let distinct = hits.iter().map(|h| h.rel.as_str()).collect::<std::collections::HashSet<_>>().len();
-        if hits.len() >= max_hits && distinct < crate::ai::RELATED_TOP_K {
-            hits = self.search_bodies(&query, search::MAX_HITS_LIMIT, &unreadable, exclude.as_deref());
+        if hits.len() >= max_hits && distinct < top_k {
+            hits = self.search_bodies(
+                &query,
+                search::MAX_HITS_LIMIT,
+                &unreadable,
+                exclude.as_deref(),
+                folder.as_deref(),
+            );
         }
         let hit_count = hits.len();
         let mut picked: Vec<crate::ai::RelatedNote> = Vec::new();
         let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for hit in &hits {
-            if picked.len() >= crate::ai::RELATED_TOP_K {
+            if picked.len() >= top_k {
                 break;
             }
             // Same rel only once: the first (earliest) matching line wins.
@@ -3295,7 +3461,7 @@ impl AppState {
                 continue;
             }
             let snippet = match self.body_cache.get(hit.rel.as_str()) {
-                Some(entry) => crate::ai::related_snippet(&entry.body, hit.line, crate::ai::RELATED_SNIPPET_CHARS),
+                Some(entry) => crate::ai::related_snippet(&entry.body, hit.line, snippet_chars),
                 // Body over the search limit or unreadable: keep the short search snippet.
                 None => hit.snippet.clone(),
             };
@@ -3306,10 +3472,29 @@ impl AppState {
                 snippet,
             });
         }
-        let (kept, truncated) = crate::ai::fit_related_budget(&picked, crate::ai::RELATED_TOTAL_CHARS);
+        let (kept, truncated) = crate::ai::fit_related_budget(&picked, total_chars);
         bundle.notes = kept;
         bundle.truncated = truncated;
         (bundle, hit_count)
+    }
+
+    /// Folder prefix for [`AiSearchScope::CurrentFolder`]: the active note's directory with
+    /// a trailing `/` (empty = vault root, which keeps every note). `None` for the whole-vault
+    /// scope, or when no note is open (the caller's log explains the fallback).
+    fn related_scope_folder(&self) -> Option<String> {
+        if self.config.ai_search.scope != AiSearchScope::CurrentFolder {
+            return None;
+        }
+        match self.active_note_rel() {
+            Some(rel) => Some(match rel.rsplit_once('/') {
+                Some((dir, _)) => format!("{dir}/"),
+                None => String::new(),
+            }),
+            None => {
+                self.ui_log("AI 检索范围=当前文件夹，但没有打开的笔记：已回退全库");
+                None
+            }
+        }
     }
 
     /// Schedule a body search refresh after a 150ms typing debounce (poll handles the timer).
@@ -4026,7 +4211,13 @@ impl AppState {
         note: Option<&str>,
         related: Option<&crate::ai::RelatedNotes>,
     ) -> String {
-        crate::ai::build_system_prompt_with_related(&self.skills, note, &self.active_kind(), related)
+        crate::ai::build_system_prompt_with_related(
+            &self.skills,
+            note,
+            &self.active_kind(),
+            related,
+            self.config.ai_search.effective_total_chars(),
+        )
     }
 
     /// Modification time of a note as recorded by the last vault scan (0 when unknown).
@@ -4752,7 +4943,16 @@ impl AppState {
         // A failed 「查笔记」 question must be retried with the very same related notes,
         // otherwise the retry would answer without the snippets it was asked about.
         let related = self.ai.last_related.clone();
+        // A failed cross-note rewrite keeps its target/sha so the retried answer can still
+        // be previewed (send_ai_inner clears it, so it is restored with the new index).
+        let cross = self.ai.cross_target.clone();
         self.send_ai_inner(prompt, false, related);
+        if let Some(mut target) = cross {
+            if self.ai.messages.last().is_some_and(|m| m.role == "assistant" && !m.error) {
+                target.message_index = self.ai.messages.len() - 1;
+                self.ai.cross_target = Some(target);
+            }
+        }
     }
 
     pub fn start_ai_test(&mut self) {
@@ -5282,6 +5482,16 @@ impl AppState {
             }
             SettingsSection::Ai => {
                 self.config.ai = def.ai;
+                self.config.ai_search = def.ai_search;
+                self.edits.ai_search_auto_attach = self.config.ai_search.auto_attach;
+                self.edits.ai_search_current_folder =
+                    self.config.ai_search.scope == AiSearchScope::CurrentFolder;
+                self.edits.ai_search_top_k =
+                    TextEdit::new(&self.config.ai_search.top_k.to_string());
+                self.edits.ai_search_snippet_chars =
+                    TextEdit::new(&self.config.ai_search.snippet_chars.to_string());
+                self.edits.ai_search_total_chars =
+                    TextEdit::new(&self.config.ai_search.total_chars.to_string());
                 self.edits.ai_base_url = TextEdit::new(&self.config.ai.base_url);
                 self.edits.ai_api_key = TextEdit::new(&self.config.ai.api_key);
                 self.edits.ai_model = TextEdit::new(&self.config.ai.model);
@@ -5993,7 +6203,44 @@ impl AppState {
     }
 
     pub fn send_ai(&mut self, prompt: String) {
-        self.send_ai_inner(prompt, false, None);
+        // P1: an ordinary custom question also carries the locally retrieved notes, unless
+        // the user turned that off. No hits (or no vault) keeps the old behaviour exactly.
+        let related = self.auto_related_for(&prompt);
+        self.send_ai_inner(prompt, false, related);
+    }
+
+    /// Related notes for an ordinary question when `ai_search.auto_attach` is on. Logs only
+    /// metadata (query, hit/note counts, rels, snippet chars, truncation, elapsed ms) and
+    /// returns `None` on zero hits so the request proceeds unchanged.
+    fn auto_related_for(&mut self, prompt: &str) -> Option<crate::ai::RelatedNotes> {
+        if !self.config.ai_search.auto_attach {
+            return None;
+        }
+        let query = prompt.trim();
+        if query.is_empty() || self.vault.is_none() {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        let (bundle, hits) = self.related_notes_for(query);
+        let search_ms = started.elapsed().as_millis();
+        let snippet_chars: usize = bundle.notes.iter().map(|n| n.snippet.chars().count()).sum();
+        let rels: Vec<&str> =
+            bundle.notes.iter().take(20).map(|n| n.rel.as_str()).collect();
+        crate::log::log_line(
+            &self.app_dir,
+            &format!(
+                "自动附相关笔记: query={:?} scope={} hits={} notes={} rels=[{}] snippet_chars={} truncated={} search_ms={}",
+                crate::ai::truncate_chars(query, 80),
+                self.config.ai_search.scope.label(),
+                hits,
+                bundle.notes.len(),
+                rels.join(", "),
+                snippet_chars,
+                bundle.truncated,
+                search_ms
+            ),
+        );
+        (!bundle.notes.is_empty()).then_some(bundle)
     }
 
     /// Like [`Self::send_ai`], but always attaches the active note and goes through the
@@ -6045,8 +6292,12 @@ impl AppState {
         crate::log::log_line(
             &self.app_dir,
             &format!(
-                "查笔记: query={:?} hits={} notes={} snippet_chars={} truncated={} search_ms={}",
+                "查笔记: query={:?} scope={} top_k={} snippet_limit={} total_limit={} hits={} notes={} snippet_chars={} truncated={} search_ms={}",
                 crate::ai::truncate_chars(&query, 80),
+                self.config.ai_search.scope.label(),
+                self.config.ai_search.effective_top_k(),
+                self.config.ai_search.effective_snippet_chars(),
+                self.config.ai_search.effective_total_chars(),
                 hits,
                 bundle.notes.len(),
                 snippet_chars,
@@ -6071,7 +6322,10 @@ impl AppState {
         force_note: bool,
         related: Option<crate::ai::RelatedNotes>,
     ) {
-        self.send_ai_request(prompt, PendingAiMeta { related, force_note, images: Vec::new() });
+        self.send_ai_request(
+            prompt,
+            PendingAiMeta { related, force_note, images: Vec::new(), ..Default::default() },
+        );
     }
 
     /// AI panel 「检查当前笔记」: run the `check-note` rules on the active note and send
@@ -6316,6 +6570,7 @@ impl AppState {
             related: req.meta.related,
             force_note: req.meta.force_note,
             images: req.meta.images,
+            cross: req.meta.cross,
         };
         if !self.config.ai.confirm_before_send {
             return self.send_ai_request(prompt, meta);
@@ -6458,6 +6713,14 @@ impl AppState {
             return false;
         }
         self.ai.messages.push(AiMessage::assistant(""));
+        if let Some(seed) = meta.cross.as_ref() {
+            // The answer bubble just pushed is the one the 「预览改写」 button will read.
+            self.ai.cross_target = Some(CrossTarget {
+                rel: seed.rel.clone(),
+                base_sha: seed.base_sha.clone(),
+                message_index: self.ai.messages.len() - 1,
+            });
+        }
         self.ai.streaming = true;
         self.ai.task = Some(task);
         self.ai.last_error = None;
@@ -6644,6 +6907,265 @@ impl AppState {
         self.set_toast("已复制预览文本（未写入笔记）");
         true
     }
+
+    // --- P1 cross-note rewrite ------------------------------------------------
+
+    /// Stage (or send) a whole-note rewrite of `rel`, a note picked from the 来源 list.
+    /// The request carries the note body in its prompt (so the model sees the *target*, not
+    /// the active note) and remembers the disk sha for the later optimistic-lock check.
+    pub fn stage_cross_note_rewrite(&mut self, rel: &str) -> bool {
+        if self.ai.streaming {
+            self.set_toast("AI 正在回复中…");
+            return false;
+        }
+        let rel = rel.trim().to_string();
+        if rel.is_empty() {
+            self.set_toast("请选择要改写的笔记");
+            return false;
+        }
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            self.set_toast("没有打开的笔记库");
+            return false;
+        };
+        let content = match vault::read_note(&root, &rel) {
+            Ok(text) => text,
+            Err(e) => {
+                self.set_toast(format!("无法读取 {rel}：{e}"));
+                return false;
+            }
+        };
+        if content.trim().is_empty() {
+            self.set_toast(format!("{rel} 是空笔记，没有可改写的内容"));
+            return false;
+        }
+        let base_sha = crate::sync::sha256_hex(content.as_bytes());
+        let prompt = crate::ai::cross_rewrite_prompt(&rel, &content);
+        let chars = prompt.chars().count();
+        let title = rel
+            .trim_end_matches(".md")
+            .rsplit('/')
+            .next()
+            .unwrap_or(&rel)
+            .to_string();
+        self.request_ai(AiRequest {
+            kind: crate::ai_confirm::PendingKind::CrossRewrite,
+            prompt,
+            target_rel: rel.clone(),
+            target_title: title,
+            scope: crate::ai_confirm::PendingScope::None,
+            char_count: chars,
+            selection_len: None,
+            selection_preview: None,
+            related_query: None,
+            include_note: false,
+            meta: PendingAiMeta {
+                cross: Some(CrossSeed { rel, base_sha }),
+                ..Default::default()
+            },
+        })
+    }
+
+    /// Build the diff preview for a cross-note rewrite answer `index`.
+    ///
+    /// Read-only: it parses the candidate, re-reads the target from disk and refuses when
+    /// the sha no longer matches the one captured when the rewrite was requested. Nothing is
+    /// written until [`Self::confirm_cross_apply`].
+    pub fn preview_cross_note_rewrite(&mut self, index: usize) -> bool {
+        let Some(target) = self.ai.cross_target.clone() else {
+            self.set_toast("没有跨笔记改写的上下文，请先从来源列表发起改写");
+            return false;
+        };
+        if target.message_index != index {
+            self.set_toast("这条回答不是跨笔记改写的候选");
+            return false;
+        }
+        let Some(message) = self.ai.messages.get(index).cloned() else {
+            self.set_toast("找不到这条 AI 回答");
+            return false;
+        };
+        if message.role != "assistant" || message.error {
+            self.set_toast("只能应用成功的 AI 回答");
+            return false;
+        }
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            self.set_toast("没有打开的笔记库");
+            return false;
+        };
+        let original = match vault::read_note(&root, &target.rel) {
+            Ok(text) => text,
+            Err(e) => {
+                self.set_toast(format!("无法读取 {}：{e}", target.rel));
+                return false;
+            }
+        };
+        let disk_sha = crate::sync::sha256_hex(original.as_bytes());
+        if disk_sha != target.base_sha {
+            self.set_toast(format!(
+                "{} 在生成改写期间已变化（sha 不一致），请重新发起改写",
+                target.rel
+            ));
+            return false;
+        }
+        let candidate = match crate::ai::parse_cross_rewrite_candidate(&message.content) {
+            Ok(text) => text,
+            Err(e) => {
+                self.set_toast(e);
+                return false;
+            }
+        };
+        if candidate.trim() == original.trim() {
+            self.set_toast("AI 回答与原笔记相同，没有可应用的改写");
+            return false;
+        }
+        let preview = match crate::ai_confirm::ApplyPreview::new(
+            &original,
+            target.rel.clone(),
+            crate::ai_confirm::ApplyKind::ReplaceSelection { start: 0, end: original.len() },
+            &candidate,
+        ) {
+            Ok(preview) => preview,
+            Err(e) => {
+                self.set_toast(e);
+                return false;
+            }
+        };
+        self.set_toast(format!("已生成跨笔记 diff 预览：{}", preview.summary_line()));
+        self.cross_apply = Some(CrossApplyState {
+            preview,
+            rel: target.rel,
+            base_sha: target.base_sha,
+            message_index: index,
+        });
+        true
+    }
+
+    /// 「应用并保存」 for a cross-note rewrite: re-check the disk sha (and any open tab's
+    /// unsaved draft), then write atomically. A conflict drops the preview and writes
+    /// nothing; cancel is [`Self::cancel_cross_apply`].
+    pub fn confirm_cross_apply(&mut self) -> bool {
+        let Some(state) = self.cross_apply.take() else {
+            self.set_toast("没有待应用的跨笔记改写");
+            return false;
+        };
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            self.set_toast("没有打开的笔记库，已取消应用");
+            return false;
+        };
+        let disk = match vault::read_note(&root, &state.rel) {
+            Ok(text) => text,
+            Err(e) => {
+                self.set_toast(format!("无法读取 {}：{e}，已取消应用", state.rel));
+                return false;
+            }
+        };
+        if crate::sync::sha256_hex(disk.as_bytes()) != state.base_sha {
+            self.set_toast(format!(
+                "{} 已被外部修改（sha 不一致），已取消应用；请重新生成预览",
+                state.rel
+            ));
+            return false;
+        }
+        if let Some(idx) = self.tabs.iter().position(|t| t.note_path == state.rel) {
+            if Some(self.tabs[idx].id) == self.editor_tab && self.tabs[idx].mode == EditorMode::Edit {
+                self.flush_editor_to_tab();
+            }
+            if self.tabs[idx].dirty {
+                self.set_toast(format!(
+                    "{} 有未保存的修改，已取消应用；先保存或放弃修改再重试",
+                    state.rel
+                ));
+                return false;
+            }
+            if self.tabs[idx].draft != disk {
+                self.set_toast(format!(
+                    "{} 的打开内容与磁盘不一致（有未保存修改），已取消应用",
+                    state.rel
+                ));
+                return false;
+            }
+            let applied = match state.preview.apply_to(&self.tabs[idx].draft) {
+                Ok(applied) => applied,
+                Err(e) => {
+                    self.set_toast(e);
+                    return false;
+                }
+            };
+            self.tabs[idx].draft = applied.text.clone();
+            self.tabs[idx].dirty = true;
+            if Some(self.tabs[idx].id) == self.editor_tab {
+                // Keep the live buffer in step first: save_tab_if_dirty flushes it back.
+                self.editor.text = applied.text.clone();
+                let len = self.editor.text.len();
+                self.editor.anchor = self.editor.anchor.min(len);
+                self.editor.focus = self.editor.focus.min(len);
+            }
+            let title = self.tabs[idx].title.clone();
+            if self.save_tab_if_dirty(idx) {
+                self.clear_cross_target(state.message_index);
+                self.set_toast(format!(
+                    "已跨笔记改写 {title}（{}）并保存（+{} / -{} 行）",
+                    state.rel, applied.added_lines, applied.removed_lines
+                ));
+                return true;
+            }
+            return false;
+        }
+        // Not open in a tab: write the whole file through the same atomic path.
+        let applied = match state.preview.apply_to(&disk) {
+            Ok(applied) => applied,
+            Err(e) => {
+                self.set_toast(e);
+                return false;
+            }
+        };
+        match vault::write_note(&root, &state.rel, &applied.text) {
+            Ok(_) => {
+                self.body_cache.remove(&state.rel);
+                self.preview_cache.borrow_mut().invalidate_rel(&state.rel);
+                self.invalidate_links();
+                self.refresh_vault();
+                self.clear_cross_target(state.message_index);
+                self.set_toast(format!(
+                    "已跨笔记改写 {} 并保存（+{} / -{} 行）",
+                    state.rel, applied.added_lines, applied.removed_lines
+                ));
+                true
+            }
+            Err(e) => {
+                self.set_toast(format!("写入 {} 失败：{e}", state.rel));
+                false
+            }
+        }
+    }
+
+    /// Drop the pending cross-note target once its answer has been written.
+    fn clear_cross_target(&mut self, message_index: usize) {
+        if self.ai.cross_target.as_ref().is_some_and(|t| t.message_index == message_index) {
+            self.ai.cross_target = None;
+        }
+    }
+
+    /// 「取消」: drop the cross-note preview. Zero writes.
+    pub fn cancel_cross_apply(&mut self) {
+        if self.cross_apply.take().is_some() {
+            self.set_toast("已取消跨笔记改写，笔记未修改");
+        }
+    }
+
+    /// 「仅复制」: queue the proposed rewrite without writing the target note.
+    pub fn copy_cross_apply_text(&mut self) -> bool {
+        let Some(state) = self.cross_apply.as_ref() else {
+            return false;
+        };
+        self.clipboard_copy = Some(state.preview.proposed().to_string());
+        self.set_toast("已复制改写文本（未写入笔记）");
+        true
+    }
+}
+
+/// First 8 hex characters of a sha256, for compact UI labels.
+pub fn short_sha(sha: &str) -> &str {
+    &sha[..sha.len().min(8)]
 }
 
 impl AppState {
@@ -6951,6 +7473,24 @@ impl AppState {
             ),
             vision: role(&e.ai_vision_base_url.text, &e.ai_vision_api_key.text, &e.ai_vision_model.text),
         };
+        // P1 retrieval settings: parsed, then clamped so a typo can never ask for a
+        // 10 000-note / 1 MB context.
+        let parse_budget = |edit: &TextEdit, default: usize| {
+            edit.text.trim().parse::<usize>().ok().unwrap_or(default)
+        };
+        let defaults = AiSearchConfig::default();
+        self.config.ai_search = AiSearchConfig {
+            auto_attach: e.ai_search_auto_attach,
+            scope: if e.ai_search_current_folder {
+                AiSearchScope::CurrentFolder
+            } else {
+                AiSearchScope::Vault
+            },
+            top_k: parse_budget(&e.ai_search_top_k, defaults.top_k),
+            snippet_chars: parse_budget(&e.ai_search_snippet_chars, defaults.snippet_chars),
+            total_chars: parse_budget(&e.ai_search_total_chars, defaults.total_chars),
+        }
+        .sanitized();
         self.persist_config();
         // A changed embedding slot invalidates the loaded index state (status/model).
         if before != self.config.ai.embedding {
@@ -12014,6 +12554,319 @@ mod v040_state_tests {
         assert_eq!(s.left_width, 300.0, "旧 left_width 迁移进 workbench");
         assert_eq!(s.right_width, 400.0, "旧 right_width 迁移进 workbench");
         assert_eq!(s.active_layout_name(), "workbench");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// P1 multi-note: retrieval settings, scope, configurable budgets and the cross-note
+/// rewrite diff confirmation. Kept in its own module so the P0 search tests stay as-is.
+#[cfg(test)]
+mod multi_note_p1_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("runenote-p1-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn state_with_vault(name: &str) -> (PathBuf, AppState) {
+        let root = tmp(name);
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let s = AppState::setup(app_dir, Some(vault_dir));
+        (root, s)
+    }
+
+    fn candidate_message(text: &str) -> AiMessage {
+        AiMessage::assistant(text)
+    }
+
+    // 旧 config.json 没有 ai_search：全部走默认；自定义值能 roundtrip；手改的离谱值在加载时被 clamp。
+    #[test]
+    fn ai_search_config_defaults_roundtrips_and_clamps() {
+        let dir = tmp("config");
+        fs::write(config_path(&dir), r#"{"theme":"dark"}"#).unwrap();
+        let cfg = load_config(&dir);
+        assert_eq!(cfg.ai_search, AiSearchConfig::default());
+        assert!(cfg.ai_search.auto_attach, "auto attach defaults on");
+        assert_eq!(cfg.ai_search.scope, AiSearchScope::Vault);
+        assert_eq!(
+            (
+                cfg.ai_search.effective_top_k(),
+                cfg.ai_search.effective_snippet_chars(),
+                cfg.ai_search.effective_total_chars()
+            ),
+            (6, 600, 4_000)
+        );
+
+        let mut custom = Config::default();
+        custom.ai_search = AiSearchConfig {
+            auto_attach: false,
+            scope: AiSearchScope::CurrentFolder,
+            top_k: 3,
+            snippet_chars: 250,
+            total_chars: 900,
+        };
+        save_config(&dir, &custom).unwrap();
+        assert_eq!(load_config(&dir).ai_search, custom.ai_search);
+
+        fs::write(
+            config_path(&dir),
+            r#"{"ai_search":{"auto_attach":true,"scope":"current_folder","top_k":0,"snippet_chars":999999,"total_chars":1}}"#,
+        )
+        .unwrap();
+        let back = load_config(&dir);
+        assert_eq!(back.ai_search.top_k, AI_SEARCH_TOP_K_MIN);
+        assert_eq!(back.ai_search.snippet_chars, AI_SEARCH_SNIPPET_MAX);
+        assert_eq!(back.ai_search.total_chars, AI_SEARCH_TOTAL_MIN);
+        assert_eq!(back.ai_search.scope, AiSearchScope::CurrentFolder);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 自定义提问：开关关着不检索；打开自动附带；无命中按原行为继续（仍发出提问）。
+    #[test]
+    fn auto_attach_switch_and_zero_hits_keep_the_original_behaviour() {
+        let (root, mut s) = state_with_vault("auto");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("n1.md"), "# N1\n\n紫水晶 项目记录\n").unwrap();
+        s.refresh_vault();
+
+        s.config.ai_search.auto_attach = false;
+        s.send_ai("紫水晶".into());
+        assert!(s.ai.sources.is_empty(), "{:?}", s.ai.sources);
+        assert!(s.ai.last_related.is_none());
+
+        s.config.ai_search.auto_attach = true;
+        s.send_ai("紫水晶".into());
+        assert_eq!(s.ai.sources.len(), 1, "{:?}", s.ai.sources);
+        assert_eq!(s.ai.sources[0].rel, "n1.md");
+        assert_eq!(s.ai.sources_query.as_deref(), Some("紫水晶"));
+        let sys = s.ai_system_prompt_with_related(None, s.ai.last_related.as_ref());
+        assert!(sys.contains("# Related Notes"), "{sys}");
+        assert!(sys.contains("[[n1.md]]"), "{sys}");
+
+        // No hit: no related payload, but the question still goes out unchanged.
+        let before = s.ai.messages.len();
+        s.send_ai("完全不存在的关键词组合".into());
+        assert!(s.ai.sources.is_empty());
+        assert!(s.ai.last_related.is_none());
+        assert!(s.ai.messages.len() > before);
+        assert_eq!(s.ai.messages[before].role, "user");
+        assert!(s.ai.messages[before].content.contains("完全不存在的关键词组合"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 当前文件夹范围：只搜当前笔记目录子树；切回全库恢复；没有打开的笔记时回退全库。
+    #[test]
+    fn current_folder_scope_filters_retrieval_and_falls_back_without_a_note() {
+        let (root, mut s) = state_with_vault("scope");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::create_dir_all(vault_dir.join("项目")).unwrap();
+        fs::create_dir_all(vault_dir.join("其他")).unwrap();
+        fs::write(vault_dir.join("项目/当前.md"), "# 当前\n\n无关键词\n").unwrap();
+        fs::write(vault_dir.join("项目/周报.md"), "# 周报\n\n紫水晶 项目\n").unwrap();
+        fs::write(vault_dir.join("其他/笔记.md"), "# 笔记\n\n紫水晶 其他\n").unwrap();
+        s.refresh_vault();
+        s.open_note("项目/当前.md");
+
+        s.config.ai_search.scope = AiSearchScope::CurrentFolder;
+        s.ai.input = TextEdit::new("紫水晶");
+        s.send_ai_search_notes();
+        let rels: Vec<&str> = s.ai.sources.iter().map(|n| n.rel.as_str()).collect();
+        assert_eq!(rels, vec!["项目/周报.md"], "{rels:?}");
+
+        s.config.ai_search.scope = AiSearchScope::Vault;
+        s.ai.input = TextEdit::new("紫水晶");
+        s.send_ai_search_notes();
+        let rels: Vec<&str> = s.ai.sources.iter().map(|n| n.rel.as_str()).collect();
+        assert_eq!(rels, vec!["其他/笔记.md", "项目/周报.md"], "{rels:?}");
+
+        // No active note: the folder scope falls back to the whole vault instead of empty.
+        s.tabs.clear();
+        s.active_tab = None;
+        s.config.ai_search.scope = AiSearchScope::CurrentFolder;
+        s.ai.input = TextEdit::new("紫水晶");
+        s.send_ai_search_notes();
+        assert_eq!(s.ai.sources.len(), 2, "{:?}", s.ai.sources);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // top-k / 每篇片段 / 总预算来自配置，并且都参与截断。
+    #[test]
+    fn retrieval_budgets_come_from_config_and_truncate() {
+        let (root, mut s) = state_with_vault("budget");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        for i in 0..5 {
+            // Short lines so each snippet really fills its 120-char budget.
+            let body = format!("# N{i}\n\n紫水晶\n{}\n", "填充行\n".repeat(100));
+            fs::write(vault_dir.join(format!("n{i}.md")), body).unwrap();
+        }
+        s.refresh_vault();
+        s.config.ai_search.top_k = 2;
+        s.config.ai_search.snippet_chars = 120;
+        s.config.ai_search.total_chars = 200;
+        s.ai.input = TextEdit::new("紫水晶");
+        s.send_ai_search_notes();
+        assert!(s.ai.sources.len() <= 2, "{:?}", s.ai.sources);
+        assert!(s.ai.sources_truncated, "200 chars cannot hold 2 x 120");
+        for n in &s.ai.sources {
+            assert!(n.snippet.chars().count() <= 120, "{}: {}", n.rel, n.snippet.chars().count());
+        }
+        let total: usize = s.ai.sources.iter().map(|n| n.snippet.chars().count()).sum();
+        assert!(total <= 200, "{total}");
+        let sys = s.ai_system_prompt_with_related(None, s.ai.last_related.as_ref());
+        assert!(sys.contains("200"), "the truncation note uses the configured budget: {sys}");
+
+        // Out-of-range values clamp at use.
+        let bad = AiSearchConfig { top_k: 0, snippet_chars: 0, total_chars: 0, ..Default::default() };
+        assert_eq!(bad.effective_top_k(), AI_SEARCH_TOP_K_MIN);
+        assert_eq!(bad.effective_snippet_chars(), AI_SEARCH_SNIPPET_MIN);
+        assert_eq!(bad.effective_total_chars(), AI_SEARCH_TOTAL_MIN);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 跨笔记改写走发送前确认；取消零副作用；发送后记录目标与 base sha，候选答案才有预览入口。
+    #[test]
+    fn cross_note_rewrite_stages_with_confirmation_and_records_the_target() {
+        let (root, mut s) = state_with_vault("cross-stage");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "# B\n\n原文\n").unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        s.config.ai.confirm_before_send = true;
+
+        assert!(s.stage_cross_note_rewrite("b.md"));
+        let pending = s.pending_ai().expect("staged").clone();
+        assert_eq!(pending.action.kind, crate::ai_confirm::PendingKind::CrossRewrite);
+        assert_eq!(pending.action.target_rel, "b.md");
+        assert!(!pending.action.include_note, "the target is in the prompt, not the active note");
+        assert!(pending.action.prompt.contains("原文"), "{}", pending.action.prompt);
+        assert!(pending.action.summary_text().contains("目标笔记全文"), "{}", pending.action.summary_text());
+        let seed = pending.meta.cross.clone().expect("sha baseline");
+        assert_eq!(seed.rel, "b.md");
+        assert_eq!(seed.base_sha, crate::sync::sha256_hex("# B\n\n原文\n".as_bytes()));
+        s.cancel_pending_ai();
+        assert!(s.ai.messages.is_empty(), "cancel sends nothing");
+        assert!(s.ai.cross_target.is_none());
+
+        // Sending (here against a listener that never answers) records the answer bubble.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        s.config.ai.base_url = format!("http://{addr}/v1");
+        s.config.ai.api_key = "sk-test-not-real".into();
+        s.config.ai.model = "mock".into();
+        s.config.ai.confirm_before_send = false;
+        assert!(s.stage_cross_note_rewrite("b.md"));
+        let target = s.ai.cross_target.clone().expect("target recorded");
+        assert_eq!(target.rel, "b.md");
+        assert_eq!(target.message_index, s.ai.messages.len() - 1);
+        assert_eq!(s.ai.messages.last().unwrap().role, "assistant");
+        s.stop_ai();
+        drop(listener);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 预览不写盘、取消不写；外部改动与未保存草稿都拒绝；确认后原子写入。
+    #[test]
+    fn cross_note_preview_cancel_conflict_and_confirm() {
+        let (root, mut s) = state_with_vault("cross-apply");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        let original = "# B\n\n原文\n";
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        fs::write(vault_dir.join("b.md"), original).unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        let base_sha = crate::sync::sha256_hex(original.as_bytes());
+        s.ai.messages = vec![candidate_message("```markdown\n# B\n\n改后\n```\n")];
+        s.ai.cross_target = Some(CrossTarget {
+            rel: "b.md".into(),
+            base_sha: base_sha.clone(),
+            message_index: 0,
+        });
+
+        // Preview then cancel: the file is byte-identical and the preview is gone.
+        assert!(s.preview_cross_note_rewrite(0));
+        assert!(s.cross_apply.is_some());
+        s.cancel_cross_apply();
+        assert!(s.cross_apply.is_none());
+        assert_eq!(fs::read_to_string(vault_dir.join("b.md")).unwrap(), original);
+
+        // External change after the preview: refused, external content kept.
+        assert!(s.preview_cross_note_rewrite(0));
+        fs::write(vault_dir.join("b.md"), "# B\n\n外部改的\n").unwrap();
+        assert!(!s.confirm_cross_apply());
+        assert_eq!(fs::read_to_string(vault_dir.join("b.md")).unwrap(), "# B\n\n外部改的\n");
+        assert!(s.cross_apply.is_none(), "a conflicted preview is dropped");
+        assert!(s.toast.as_deref().unwrap_or("").contains("sha"), "{:?}", s.toast);
+
+        // Restore and stage an unsaved draft in an open tab: refused, disk untouched.
+        fs::write(vault_dir.join("b.md"), original).unwrap();
+        s.refresh_vault();
+        s.open_note("b.md");
+        // Keep b.md open in a tab but return the AI conversation to a.md (switching notes
+        // binds that note's chat, so the cross target is set afterwards).
+        s.open_note("a.md");
+        let idx = s.tabs.iter().position(|t| t.note_path == "b.md").expect("b.md tab");
+        s.ai.messages = vec![candidate_message("```markdown\n# B\n\n改后\n```\n")];
+        s.ai.cross_target =
+            Some(CrossTarget { rel: "b.md".into(), base_sha: base_sha.clone(), message_index: 0 });
+        s.tabs[idx].draft = "# B\n\n未保存草稿\n".into();
+        s.tabs[idx].dirty = true;
+        assert!(s.preview_cross_note_rewrite(0));
+        assert!(!s.confirm_cross_apply());
+        assert_eq!(fs::read_to_string(vault_dir.join("b.md")).unwrap(), original);
+        assert!(s.toast.as_deref().unwrap_or("").contains("未保存"), "{:?}", s.toast);
+
+        // Clean open tab: confirm updates the tab, saves it and clears the pending target.
+        s.tabs[idx].draft = original.into();
+        s.tabs[idx].dirty = false;
+        assert!(s.preview_cross_note_rewrite(0));
+        let proposed = s.cross_apply.as_ref().unwrap().preview.proposed().to_string();
+        assert!(s.confirm_cross_apply());
+        assert_eq!(fs::read_to_string(vault_dir.join("b.md")).unwrap(), proposed);
+        assert_eq!(s.tabs[idx].draft, proposed);
+        assert!(!s.tabs[idx].dirty);
+        assert!(s.ai.cross_target.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 目标没在 tab 里打开时直接原子写盘；解析失败/没有上下文给出可操作错误。
+    #[test]
+    fn cross_note_confirm_without_a_tab_writes_and_bad_candidates_are_rejected() {
+        let (root, mut s) = state_with_vault("cross-disk");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        let original = "# B\n\n原文\n";
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        fs::write(vault_dir.join("b.md"), original).unwrap();
+        s.refresh_vault();
+        s.open_note("a.md");
+        let base_sha = crate::sync::sha256_hex(original.as_bytes());
+
+        // No cross target: nothing to preview.
+        s.ai.messages = vec![candidate_message("# B\n\n改后\n")];
+        assert!(!s.preview_cross_note_rewrite(0));
+        assert!(s.toast.as_deref().unwrap_or("").contains("上下文"), "{:?}", s.toast);
+
+        s.ai.cross_target =
+            Some(CrossTarget { rel: "b.md".into(), base_sha, message_index: 0 });
+        // Empty answer: actionable error, no preview, no write.
+        s.ai.messages[0] = candidate_message("   ");
+        assert!(!s.preview_cross_note_rewrite(0));
+        assert!(s.cross_apply.is_none());
+        assert!(s.toast.as_deref().unwrap_or("").contains("改写候选"), "{:?}", s.toast);
+        assert_eq!(fs::read_to_string(vault_dir.join("b.md")).unwrap(), original);
+
+        // A real candidate: b.md is not open, so confirm writes it atomically.
+        s.ai.messages[0] = candidate_message("# B\n\n改后\n");
+        assert!(s.preview_cross_note_rewrite(0));
+        assert!(s.confirm_cross_apply());
+        assert_eq!(fs::read_to_string(vault_dir.join("b.md")).unwrap(), "# B\n\n改后\n");
+        assert_eq!(s.clipboard_copy, None);
         let _ = fs::remove_dir_all(&root);
     }
 }

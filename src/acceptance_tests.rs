@@ -546,6 +546,15 @@ fn ai_search_notes_attaches_related_notes_and_sources_open_the_note() {
     assert!(rt.find("ai-sources").is_some(), "the 来源 list is rendered");
     assert!(rt.find("ai-source-0").is_some());
     assert!(rt.find("ai-source-1").is_some());
+    // P1: the scope switch is visible in the panel and persists when toggled.
+    assert!(rt.find("ai-search-scope").is_some(), "the scope switch is rendered");
+    assert!(rt.find("ai-source-rewrite-0").is_some(), "each source offers a rewrite entry");
+    rt.click("ai-search-scope");
+    rt.frame(0.0);
+    assert_eq!(rt.state.config.ai_search.scope, crate::state::AiSearchScope::CurrentFolder);
+    rt.click("ai-search-scope");
+    rt.frame(0.0);
+    assert_eq!(rt.state.config.ai_search.scope, crate::state::AiSearchScope::Vault);
 
     // Clicking a source opens the real note.
     rt.click("ai-source-1");
