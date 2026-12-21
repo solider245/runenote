@@ -3,7 +3,9 @@
 use rune::{El, TextEdit, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, SegmentedControl, Switch, TextInput};
 
-use crate::state::{AppState, SettingsSection, SyncMode, ThemePref, APP_VERSION, RUNE_PINNED_REV};
+use crate::state::{
+    AiSearchScope, AppState, SettingsSection, SyncMode, ThemePref, APP_VERSION, RUNE_PINNED_REV,
+};
 
 pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     if !s.settings_open {
@@ -818,6 +820,55 @@ fn ai_section(s: &AppState, k: &Kit) -> El {
             .on_change(|s: &mut AppState, _| apply_settings(s))
             .build(k).key("settings-ai-temperature"), Some("采样温度 0–2：越小越稳定、越大越发散；留空或越界回落到 0.7")))
         .child(temperature_chips(k))
+        .child(text("相关笔记检索（多笔记 P1）").font(k.ty.ui_medium).color(k.c.text_base))
+        .child(hint(k, "普通自定义提问会自动附上本地检索到的相关笔记；「查笔记」按钮共用同一套范围与预算。没有任何命中时按原样提问，不阻塞。"))
+        .child(field_wrap(k, "自动附相关笔记", Switch::new(s.edits.ai_search_auto_attach)
+            .label("提问时自动附带检索到的相关笔记")
+            .control_size(ControlSize::Small)
+            .on_toggle(|s: &mut AppState| {
+                s.edits.ai_search_auto_attach = !s.edits.ai_search_auto_attach;
+                apply_settings(s);
+                s.set_toast(if s.edits.ai_search_auto_attach {
+                    "自动附相关笔记：开启"
+                } else {
+                    "自动附相关笔记：关闭（「查笔记」按钮仍可用）"
+                });
+            })
+            .build(k).key("settings-ai-search-auto"), Some("关闭后只有显式点「查笔记」才检索；来源列表与日志只记元数据，不记正文。")))
+        .child(field_wrap(k, "只检索当前文件夹", Switch::new(s.edits.ai_search_current_folder)
+            .label("范围 = 当前笔记所在目录及子树（关闭 = 全库）")
+            .control_size(ControlSize::Small)
+            .on_toggle(|s: &mut AppState| {
+                s.edits.ai_search_current_folder = !s.edits.ai_search_current_folder;
+                apply_settings(s);
+                s.set_toast(format!(
+                    "相关笔记检索范围：{}",
+                    if s.edits.ai_search_current_folder {
+                        AiSearchScope::CurrentFolder.label()
+                    } else {
+                        AiSearchScope::Vault.label()
+                    }
+                ));
+            })
+            .build(k).key("settings-ai-search-folder"), Some("没有打开的笔记时自动回退全库，并在来源列表/AI 面板标明。")))
+        .child(field_wrap(k, "附带笔记数（top-k）", TextInput::new(&s.edits.ai_search_top_k)
+            .width(None)
+            .placeholder("6")
+            .on_edit(|s: &mut AppState| &mut s.edits.ai_search_top_k)
+            .on_change(|s: &mut AppState, _| apply_settings(s))
+            .build(k).key("settings-ai-search-top-k"), Some("一次请求最多附几篇，范围 1–20；填 0/非数字会夹到下限。")))
+        .child(field_wrap(k, "每篇片段字符", TextInput::new(&s.edits.ai_search_snippet_chars)
+            .width(None)
+            .placeholder("600")
+            .on_edit(|s: &mut AppState| &mut s.edits.ai_search_snippet_chars)
+            .on_change(|s: &mut AppState, _| apply_settings(s))
+            .build(k).key("settings-ai-search-snippet"), Some("每篇相关笔记保留的字符数，范围 100–4000。")))
+        .child(field_wrap(k, "总字符预算", TextInput::new(&s.edits.ai_search_total_chars)
+            .width(None)
+            .placeholder("4000")
+            .on_edit(|s: &mut AppState| &mut s.edits.ai_search_total_chars)
+            .on_change(|s: &mut AppState, _| apply_settings(s))
+            .build(k).key("settings-ai-search-total"), Some("整个「相关笔记」段的字符上限，范围 200–20000；超出会截断并在提示里说明。")))
         .child(field_wrap(k, "发送前确认（推荐开启）", Switch::new(s.edits.ai_confirm_before_send)
             .label("AI 动作先出草稿，点「发送」才请求网关")
             .control_size(ControlSize::Small)
@@ -2429,6 +2480,48 @@ mod tests {
         let saved: crate::views::ViewsFile =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(saved.views.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // P1: the ai_search form fields roundtrip into config.json, clamp bad input, and the
+    // AI section reset restores the defaults.
+    #[test]
+    fn ai_search_settings_roundtrip_clamp_and_reset() {
+        let (root, mut s) = state_with_vault("ai-search");
+        s.edits.ai_search_auto_attach = false;
+        s.edits.ai_search_current_folder = true;
+        s.edits.ai_search_top_k = TextEdit::new("3");
+        s.edits.ai_search_snippet_chars = TextEdit::new("250");
+        s.edits.ai_search_total_chars = TextEdit::new("900");
+        apply_settings(&mut s);
+        assert_eq!(
+            s.config.ai_search,
+            crate::state::AiSearchConfig {
+                auto_attach: false,
+                scope: AiSearchScope::CurrentFolder,
+                top_k: 3,
+                snippet_chars: 250,
+                total_chars: 900,
+            }
+        );
+        assert_eq!(crate::state::load_config(&s.app_dir).ai_search, s.config.ai_search);
+
+        // Out-of-range input is clamped; a non-number falls back to the default.
+        s.edits.ai_search_top_k = TextEdit::new("0");
+        s.edits.ai_search_snippet_chars = TextEdit::new("999999");
+        s.edits.ai_search_total_chars = TextEdit::new("-5");
+        apply_settings(&mut s);
+        assert_eq!(s.config.ai_search.top_k, crate::state::AI_SEARCH_TOP_K_MIN);
+        assert_eq!(s.config.ai_search.snippet_chars, crate::state::AI_SEARCH_SNIPPET_MAX);
+        assert_eq!(s.config.ai_search.total_chars, crate::state::AiSearchConfig::default().total_chars);
+
+        s.reset_settings_section(SettingsSection::Ai);
+        assert_eq!(s.config.ai_search, crate::state::AiSearchConfig::default());
+        assert!(s.edits.ai_search_auto_attach);
+        assert!(!s.edits.ai_search_current_folder);
+        assert_eq!(s.edits.ai_search_top_k.text, "6");
+        assert_eq!(s.edits.ai_search_snippet_chars.text, "600");
+        assert_eq!(s.edits.ai_search_total_chars.text, "4000");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

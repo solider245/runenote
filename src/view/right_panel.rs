@@ -8,7 +8,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, CopyButton, Kit, Markdown, Se
 
 use crate::ai_confirm::{ApplyKind, DiffKind};
 use crate::links::{MAX_RELATED, RelatedNote, RelatedSource};
-use crate::state::{AppState, EditorMode, RightTab};
+use crate::state::{AiSearchScope, AppState, EditorMode, RightTab};
 use crate::vault;
 
 /// Smallest width the panel is drawn at, whatever the layout preset says.
@@ -63,6 +63,11 @@ pub fn build(s: &AppState, k: &Kit) -> El {
         .gap(8.0)
         .child(tabs);
     if let Some(card) = apply_preview_card(s, k) {
+        panel = panel.child(card);
+    }
+    // P1: the cross-note diff is independent of the active tab, so it stays visible from
+    // every right-panel tab until confirmed or cancelled.
+    if let Some(card) = cross_apply_card(s, k) {
         panel = panel.child(card);
     }
     panel.child(content)
@@ -311,6 +316,8 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                     bubble = bubble.child(ai_markdown(s, k, &m.content, cacheable, i));
                     // An error bubble is handled above and an empty reply has no
                     // content to append, so this row only exists for real answers.
+                    let cross_preview = !s.ai.streaming
+                        && s.ai.cross_target.as_ref().is_some_and(|t| t.message_index == i);
                     bubble = bubble.child(
                         row()
                             .key(format!("ai-actions-{i}"))
@@ -330,6 +337,17 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                                     .build(k)
                                     .key(format!("ai-append-{i}")),
                             )
+                            .children(cross_preview.then(|| {
+                                // Read-only until confirmed: builds the cross-note diff.
+                                Button::new("预览改写")
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Mini)
+                                    .on_press(move |s: &mut AppState| {
+                                        s.preview_cross_note_rewrite(i);
+                                    })
+                                    .build(k)
+                                    .key(format!("ai-cross-preview-{i}"))
+                            }))
                             .children(editing_active.then(|| {
                                 Button::new("替换选区")
                                     .variant(ButtonVariant::Ghost)
@@ -515,6 +533,33 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                 })
                 .build(k)
                 .key("ai-search-include-current"),
+        ),
+    );
+    // P1: retrieval scope for both 「查笔记」 and auto attach; persisted in config.json.
+    let folder_scope = s.config.ai_search.scope == AiSearchScope::CurrentFolder;
+    let scope_label = if folder_scope {
+        match s.active_tab() {
+            Some(tab) => format!("检索：当前文件夹（{}）", folder_of(&tab.note_path)),
+            None => "检索：当前文件夹（没有打开的笔记，回退全库）".to_string(),
+        }
+    } else {
+        "检索：全库".to_string()
+    };
+    panel = panel.child(
+        row().w_full().items_center().gap(6.0).child(
+            Switch::new(folder_scope)
+                .label(scope_label)
+                .control_size(ControlSize::Small)
+                .on_toggle(|s: &mut AppState| {
+                    let folder = s.config.ai_search.scope == AiSearchScope::Vault;
+                    s.config.ai_search.scope =
+                        if folder { AiSearchScope::CurrentFolder } else { AiSearchScope::Vault };
+                    s.edits.ai_search_current_folder = folder;
+                    s.persist_config();
+                    s.set_toast(format!("相关笔记检索范围：{}", s.config.ai_search.scope.label()));
+                })
+                .build(k)
+                .key("ai-search-scope"),
         ),
     );
     panel = panel.child(messages);
@@ -758,6 +803,138 @@ fn apply_preview_card(s: &AppState, k: &Kit) -> Option<El> {
     Some(card)
 }
 
+/// P1 cross-note rewrite diff card (`ai-cross-confirm` / `ai-cross-copy` / `ai-cross-cancel`).
+/// Same diff rendering as [`apply_preview_card`], plus the target's before/after sha so the
+/// optimistic lock is visible before the user confirms.
+fn cross_apply_card(s: &AppState, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let state = s.cross_apply.as_ref()?;
+    let preview = &state.preview;
+    let after_sha = crate::sync::sha256_hex(preview.proposed().as_bytes());
+    let mut card = col()
+        .key("ai-cross")
+        .w_full()
+        .px(8.0)
+        .py(6.0)
+        .radius(8.0)
+        .fill(c.layer_02)
+        .border(1.0, c.border_strong)
+        .gap(4.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(4.0)
+                .child(
+                    text("待应用修改 · 跨笔记改写")
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base),
+                )
+                .child(spacer())
+                .child(
+                    text(format!("+{} / -{} 行", preview.added_lines, preview.removed_lines))
+                        .font(k.ty.small)
+                        .color(c.text_muted),
+                ),
+        )
+        .child(
+            text(format!("目标笔记：{}", state.rel))
+                .font(k.ty.small)
+                .color(c.text_accent)
+                .truncate()
+                .key("ai-cross-target"),
+        )
+        .child(
+            text(format!(
+                "sha {} → {} · {} → {} 字符 · 确认前不会写入",
+                crate::state::short_sha(&state.base_sha),
+                crate::state::short_sha(&after_sha),
+                preview.original_len,
+                preview.new_len
+            ))
+            .font(k.ty.small)
+            .color(c.text_faint)
+            .key("ai-cross-sha"),
+        );
+    let excerpt = diff_excerpt(&preview.diff, DIFF_LINES_LIMIT);
+    let shown = excerpt.len();
+    let mut diff = col()
+        .key("ai-cross-diff")
+        .w_full()
+        .max_h(180.0)
+        .scroll(ScrollSpec::default())
+        .gap(0.0)
+        .px(4.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(c.bg_deep);
+    for (n, line) in excerpt.into_iter().enumerate() {
+        let (prefix, color) = match line.kind {
+            DiffKind::Add => ('+', c.success.fg),
+            DiffKind::Del => ('-', c.danger.fg),
+            DiffKind::Same => (' ', c.text_faint),
+        };
+        diff = diff.child(
+            text(format!("{prefix}{}", crate::ai::truncate_chars(&line.text, DIFF_LINE_CHARS)))
+                .key(format!("ai-cross-line-{n}"))
+                .font(k.ty.mono)
+                .color(color)
+                .truncate(),
+        );
+    }
+    if preview.diff.len() > shown {
+        diff = diff.child(
+            text(format!("… 已折叠 {} 行未显示", preview.diff.len() - shown))
+                .font(k.ty.small)
+                .color(c.text_faint),
+        );
+    }
+    card = card.child(diff).child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(4.0)
+            .child(spacer())
+            .child(
+                Button::new("取消")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .on_press(|s: &mut AppState| s.cancel_cross_apply())
+                    .build(k)
+                    .key("ai-cross-cancel"),
+            )
+            .child(
+                Button::new("仅复制")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .on_press(|s: &mut AppState| {
+                        s.copy_cross_apply_text();
+                    })
+                    .build(k)
+                    .key("ai-cross-copy"),
+            )
+            .child(
+                Button::new("应用并保存")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Mini)
+                    .on_press(|s: &mut AppState| {
+                        s.confirm_cross_apply();
+                    })
+                    .build(k)
+                    .key("ai-cross-confirm"),
+            ),
+    );
+    Some(card)
+}
+
+/// Directory of a vault-relative note, for the scope switch label.
+fn folder_of(rel: &str) -> &str {
+    match rel.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "（根目录）",
+    }
+}
+
 fn apply_kind_label(kind: &ApplyKind) -> String {
     match kind {
         ApplyKind::AppendToNote => "追加到末尾".to_string(),
@@ -797,7 +974,11 @@ fn diff_excerpt(lines: &[crate::ai_confirm::DiffLine], limit: usize) -> Vec<&cra
 /// 引用由 AI 生成，可能不实，所以每条都能点开原笔记核对。
 fn sources_list(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
-    let mut header = format!("来源（{} 篇", s.ai.sources.len());
+    let mut header = format!(
+        "来源（{} 篇，范围 {}",
+        s.ai.sources.len(),
+        s.config.ai_search.scope.label()
+    );
     if let Some(q) = &s.ai.sources_query {
         header.push_str(&format!("，关键词「{}」", crate::ai::truncate_chars(q, 30)));
     }
@@ -815,7 +996,7 @@ fn sources_list(s: &AppState, k: &Kit) -> El {
         list = list.child(
             text(format!(
                 "片段超过 {} 字符，已截断（仅附上前 {} 篇）",
-                crate::ai::RELATED_TOTAL_CHARS,
+                s.config.ai_search.effective_total_chars(),
                 s.ai.sources.len()
             ))
             .font(k.ty.small)
@@ -834,39 +1015,62 @@ fn sources_list(s: &AppState, k: &Kit) -> El {
             .find(|l| !l.is_empty())
             .map(|l| crate::ai::truncate_chars(l, 60).to_string())
             .unwrap_or_default();
+        let rewrite_rel = src.rel.clone();
         list = list.child(
-            col()
-                .key(format!("ai-source-{i}"))
-                .role("button")
+            row()
+                .key(format!("ai-source-wrap-{i}"))
                 .w_full()
+                .items_center()
+                .gap(4.0)
                 .py(3.0)
                 .px(5.0)
                 .radius(4.0)
-                .hover(c.hover)
-                .on_press(move |s: &mut AppState| s.open_note(&rel))
                 .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .gap(4.0)
+                    col()
+                        .key(format!("ai-source-{i}"))
+                        .role("button")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .hover(c.hover)
+                        .on_press(move |s: &mut AppState| s.open_note(&rel))
                         .child(
-                            text(format!("[[{}]]", src.rel))
-                                .font(k.ty.small)
-                                .color(c.text_accent)
-                                .truncate(),
+                            row()
+                                .w_full()
+                                .items_center()
+                                .gap(4.0)
+                                .child(
+                                    text(format!("[[{}]]", src.rel))
+                                        .font(k.ty.small)
+                                        .color(c.text_accent)
+                                        .truncate(),
+                                )
+                                .child(spacer())
+                                .child(
+                                    text(format!("第 {} 行", src.line))
+                                        .font(k.ty.small)
+                                        .color(c.text_faint),
+                                ),
                         )
-                        .child(spacer())
                         .child(
-                            text(format!("第 {} 行", src.line))
+                            text(preview)
                                 .font(k.ty.small)
-                                .color(c.text_faint),
+                                .color(c.text_muted)
+                                .truncate(),
                         ),
                 )
                 .child(
-                    text(preview)
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .truncate(),
+                    // P1: pick this note as the cross-note rewrite target. Goes through
+                    // the pre-send confirmation like every other AI action.
+                    Button::new("改写")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .disabled(s.ai.streaming)
+                        .on_press(move |s: &mut AppState| {
+                            s.stage_cross_note_rewrite(&rewrite_rel);
+                        })
+                        .build(k)
+                        .key(format!("ai-source-rewrite-{i}")),
                 ),
         );
     }
