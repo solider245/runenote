@@ -1,6 +1,6 @@
 # v0.5.1 引导 v2（单页 · 默认 AI 接管）实现记录
 
-日期：2026-12-22 · 分支 `feat/v051-onboarding` · 契约：`docs/lanes/v051-onboarding-simple.md`
+日期：2026-12-22 · 分支 `feat/v051-onboarding`（已合入 main `2f27ea3`）· 契约：`docs/lanes/v051-onboarding-simple.md` · 状态：**已通过 v0.5.1 全量验收（未发版）**
 
 ## 改了什么
 
@@ -26,3 +26,4 @@
 - 未配置空值保存：显示 `onboarding-ai-error`、引导不关、`config.json` 不写。
 - 空库接管：先建 `欢迎.md` 再接管；已有欢迎/最近笔记则直接打开。
 - 引导不发起任何 HTTP 请求。
+- 主线验收（2026-12-22 02:3x）：合入 main 后全量 **1046 passed / 8 ignored**；`scripts/run-acceptance.sh` 全绿（737 秒，含冷编译与高负载）；`cargo check --bin runenote --tests` 0 warnings；guardrails OK。

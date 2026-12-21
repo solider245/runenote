@@ -55,3 +55,4 @@ AI 看到仓库就能：下载/安装 → 读 `ONBOARDING.md` → `runenote setu
   单跑与二跑全绿，与本 lane 无关（`src/state.rs` 属禁改文件）。
 - `git diff --check`：干净。
 - 未 commit、未推远端；合并点：主线合入 `feat/v051-bootstrap`。
+- 主线复核补齐（2026-12-22 02:2x）：`src/main.rs` help_text 两行补回缺失的 `\n`；主线合入 `42c68ac`；main 上复跑全量 **1046 passed / 8 ignored**、check 0 warnings、acceptance 737 秒全绿、CLI 冒烟（`setup --dry-run` / 写入 / 幂等 / `doctor --json` / 无 key 泄漏）通过；`AGENTS.md` / `README.md` 测试数更新为 1046。
