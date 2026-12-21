@@ -84,3 +84,8 @@ runenote mcp-serve [--vault <dir>] [--data-dir <dir>]
 3. `write_note` 用 **`base_sha` 乐观锁**（不匹配返 `version_conflict`，不写盘）；`create:true` 只允许新建。
 4. `set_frontmatter` **砍掉**，v1 共 8 个工具。
 5. 文件所有权（分 lane）：A `src/agent_tools.rs` + `src/mcp_server.rs`（新建）；B `src/main.rs` 加 `mcp-serve` CLI 分支 + 测试/文档（不碰 `src/state.rs` 等）。主线已把 Phase 2 性能修复提交为 `5b66434`，工作区干净、无冲突。
+
+
+## 7. 实现记录（2026-12-21）
+- v1 已实现：`src/agent_tools.rs`、`src/mcp_server.rs`、`src/main.rs` `mcp-serve` CLI、`scripts/run-acceptance.sh` 冒烟、`docs/mcp-serve.md`；验收记录见 `docs/AGENT-TOOLS-MCP-V1-2026-12-21.md`。
+- 验证：986 passed / 7 ignored，check 0 warnings，acceptance 229s；真机 Alma 8 工具连通、observe 拒写不落盘，临时配置已恢复。

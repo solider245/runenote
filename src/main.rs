@@ -5,6 +5,7 @@
 // to AttachConsole. Test binaries keep the console subsystem so `cargo test` output works.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod agent_tools;
 mod ai;
 mod ai_config;
 mod ai_confirm;
@@ -29,6 +30,7 @@ mod instance;
 mod log;
 mod hub;
 mod mcp;
+mod mcp_server;
 mod notify;
 mod plugins;
 mod search;
@@ -45,9 +47,9 @@ mod winproc;
 fn help_text() -> String {
     format!(
         "RuneNote {ver} — local-first Markdown notes with AI, MCP and skills\n\n\
-USAGE:\n  runenote [--vault <path>]\n  runenote sync [--vault <path>] [--json]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n  runenote capture [--vault <dir>] [--file <rel>] [--json] [--clipboard] [text...]\n  runenote check-note [--vault <dir>] [--json] [--all | <rel>...]\n  runenote conflicts [--vault <dir>] [--json]\n  runenote ai-config [--json] [--check]\n  runenote layout [--list] [--use <name>] [--json]\n\n\
+USAGE:\n  runenote [--vault <path>]\n  runenote sync [--vault <path>] [--json]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n  runenote capture [--vault <dir>] [--file <rel>] [--json] [--clipboard] [text...]\n  runenote check-note [--vault <dir>] [--json] [--all | <rel>...]\n  runenote conflicts [--vault <dir>] [--json]\n  runenote ai-config [--json] [--check]\n  runenote layout [--list] [--use <name>] [--json]\n  runenote mcp-serve [--vault <dir>] [--data-dir <dir>] [--access observe|allow-all] [--allow-tool <name>]...\n\n\
 OPTIONS:\n  --vault <path>   open a vault directory (created only if it is the default vault)\n  -V, --version    print version and exit\n  -h, --help       print this help and exit\n\n\
-SUBCOMMANDS:\n  sync             run one sync now (Hub/S3, no window); see `runenote sync --help`\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  capture          quick-capture text (or --clipboard) into a vault note (no window); see `runenote capture --help`\n  check-note       按 kind 检查笔记的 AI-first 协议提示（只提示不阻止，no window）\n  conflicts        只读列出本地同步冲突副本（不删除，no window）；see `runenote conflicts --help`\n  ai-config        查看 / 校验 AI 三槽位（chat / embedding / vision）配置，永不输出 key\n  layout           列出 / 切换布局（app_dir/layouts.json），不打开窗口\n  init             prepare the vault + app dir (idempotent, no secrets); see `runenote init --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / add / remove / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
+SUBCOMMANDS:\n  sync             run one sync now (Hub/S3, no window); see `runenote sync --help`\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  capture          quick-capture text (or --clipboard) into a vault note (no window); see `runenote capture --help`\n  check-note       按 kind 检查笔记的 AI-first 协议提示（只提示不阻止，no window）\n  conflicts        只读列出本地同步冲突副本（不删除，no window）；see `runenote conflicts --help`\n  ai-config        查看 / 校验 AI 三槽位（chat / embedding / vision）配置，永不输出 key\n  layout           列出 / 切换布局（app_dir/layouts.json），不打开窗口\n  mcp-serve        以 stdio MCP 服务暴露 8 个 agent 工具（默认只读 observe），不打开窗口\n  init             prepare the vault + app dir (idempotent, no secrets); see `runenote init --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / add / remove / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
 ENVIRONMENT:\n  RUNENOTE_APP_DIR  app data directory (config.json / mcp.json / skills / bin)\n  RUNENOTE_VAULT    default vault path when --vault is not given\n  RUNENOTE_HUB_TOKEN / RUNENOTE_HUB_DATA  defaults for `runenote serve` and Hub sync\n\n\
 DEV:\n  --scene <name> --snap <png>   render a headless scene (debug builds)\n",
         ver = state::APP_VERSION
@@ -290,6 +292,137 @@ fn normalize_global_vault(args: &[String]) -> Vec<String> {
     rest
 }
 
+/// True when the first argument is `mcp-serve` (after [`normalize_global_vault`]).
+fn mcp_serve_cli_requested(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("mcp-serve")
+}
+
+fn mcp_serve_help() -> String {
+    "用法：runenote mcp-serve [--vault <dir>] [--data-dir <dir>] [--access observe|allow-all] [--allow-tool <name>]...\n\n\
+以 stdio 换行 JSON-RPC 暴露 8 个只读/写入工具给 MCP 客户端（无窗口、不抢 GUI 单实例锁）。\n\n\
+选项：\n\
+  --vault <dir>         vault 目录（缺省取 RUNENOTE_VAULT 或 config.json 的 vault_path）\n\
+  --data-dir <dir>      应用数据目录（审计 agent-audit.log 等；缺省 RUNENOTE_APP_DIR）\n\
+  --access <mode>       observe（默认，只允许 Read 工具）| allow-all（允许 Write）\n\
+  --allow-tool <name>   细粒度放行某个 Write 工具，可重复（如 --allow-tool write_note）\n\
+  -h, --help            显示本帮助\n\n\
+协议版本：2025-06-18 / 2025-03-26 / 2024-11-05。工具：search_notes read_note list_notes check_notes list_conflicts list_templates preview_note_change write_note\n".to_string()
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct McpServeOptions {
+    vault: Option<std::path::PathBuf>,
+    data_dir: Option<std::path::PathBuf>,
+    allow_all: bool,
+    allow_tools: Vec<String>,
+    help: bool,
+}
+
+fn parse_mcp_serve_args(args: &[String]) -> Result<McpServeOptions, String> {
+    let mut opts = McpServeOptions::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let take_value = |i: &mut usize, flag: &str| -> Result<String, String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| format!("{flag} 需要一个值"))
+        };
+        if arg == "-h" || arg == "--help" {
+            opts.help = true;
+        } else if arg == "--vault" {
+            opts.vault = Some(std::path::PathBuf::from(take_value(&mut i, "--vault")?));
+        } else if let Some(v) = arg.strip_prefix("--vault=") {
+            if v.trim().is_empty() { return Err("--vault= 需要一个值".to_string()); }
+            opts.vault = Some(std::path::PathBuf::from(v));
+        } else if arg == "--data-dir" {
+            opts.data_dir = Some(std::path::PathBuf::from(take_value(&mut i, "--data-dir")?));
+        } else if let Some(v) = arg.strip_prefix("--data-dir=") {
+            if v.trim().is_empty() { return Err("--data-dir= 需要一个值".to_string()); }
+            opts.data_dir = Some(std::path::PathBuf::from(v));
+        } else if arg == "--access" {
+            set_mcp_access(&mut opts, &take_value(&mut i, "--access")?)?;
+        } else if let Some(v) = arg.strip_prefix("--access=") {
+            set_mcp_access(&mut opts, v)?;
+        } else if arg == "--allow-tool" {
+            opts.allow_tools.push(take_value(&mut i, "--allow-tool")?);
+        } else if let Some(v) = arg.strip_prefix("--allow-tool=") {
+            if v.trim().is_empty() { return Err("--allow-tool= 需要一个工具名".to_string()); }
+            opts.allow_tools.push(v.to_string());
+        } else {
+            return Err(format!("未知参数: {arg}（--help 查看用法）"));
+        }
+        i += 1;
+    }
+    Ok(opts)
+}
+
+fn set_mcp_access(opts: &mut McpServeOptions, value: &str) -> Result<(), String> {
+    match value {
+        "observe" => {
+            opts.allow_all = false;
+            Ok(())
+        }
+        "allow-all" => {
+            opts.allow_all = true;
+            Ok(())
+        }
+        other => Err(format!("--access 只支持 observe 或 allow-all，收到: {other}")),
+    }
+}
+
+/// `runenote mcp-serve`: stdio MCP server exposing the v1 agent tools.
+fn mcp_serve_cli(args: &[String], default_app_dir: &std::path::Path) -> i32 {
+    let opts = match parse_mcp_serve_args(args) {
+        Ok(opts) => opts,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if opts.help {
+        print!("{}", mcp_serve_help());
+        return 0;
+    }
+    let app_dir = opts.data_dir.clone().unwrap_or_else(|| default_app_dir.to_path_buf());
+    let vault = if let Some(v) = opts.vault.clone() {
+        v
+    } else if let Ok(env_vault) = std::env::var("RUNENOTE_VAULT") {
+        if env_vault.trim().is_empty() {
+            std::path::PathBuf::new()
+        } else {
+            std::path::PathBuf::from(env_vault)
+        }
+    } else {
+        state::load_config(&app_dir).vault_path.map(std::path::PathBuf::from).unwrap_or_default()
+    };
+    if vault.as_os_str().is_empty() {
+        eprintln!("mcp-serve 需要一个 vault：请传 --vault <dir>，或设置 RUNENOTE_VAULT / config.json 的 vault_path");
+        return 2;
+    }
+    if !vault.is_dir() {
+        eprintln!("vault 不存在或不是目录: {}", vault.display());
+        return 1;
+    }
+    let mut policy = if opts.allow_all {
+        agent_tools::AccessPolicy::allow_all()
+    } else {
+        agent_tools::AccessPolicy::observe()
+    };
+    for tool in &opts.allow_tools {
+        policy = policy.with_allow_tool(tool.clone());
+    }
+    match mcp_server::run_stdio(vault, app_dir, policy) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("mcp-serve 失败: {e}");
+            1
+        }
+    }
+}
+
 fn handle_cli_meta(args: &[String]) -> bool {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("RuneNote {}", state::APP_VERSION);
@@ -350,6 +483,10 @@ fn main() {
     }
     if layout_cli_requested(&args) {
         std::process::exit(layout_cli(&args[1..], &state::app_dir()));
+    }
+    // `mcp-serve …`: headless stdio MCP server, no window / no single-instance lock.
+    if mcp_serve_cli_requested(&args) {
+        std::process::exit(mcp_serve_cli(&args[1..], &state::app_dir()));
     }
     if handle_cli_meta(&args) {
         return;
@@ -625,5 +762,43 @@ mod tests {
         assert!(!crate::check_cli_requested(&normalized));
         assert!(!crate::conflicts_cli_requested(&normalized));
         assert!(!crate::capture_cli_requested(&normalized));
+    }
+    #[test]
+    fn mcp_serve_cli_parses_flags_and_normalizes_global_vault() {
+        let parsed = crate::parse_mcp_serve_args(&args(&[
+            "--vault", "/tmp/v", "--data-dir=/tmp/a", "--access", "allow-all",
+            "--allow-tool", "write_note", "--allow-tool=other",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.vault, Some(std::path::PathBuf::from("/tmp/v")));
+        assert_eq!(parsed.data_dir, Some(std::path::PathBuf::from("/tmp/a")));
+        assert!(parsed.allow_all);
+        assert_eq!(parsed.allow_tools, vec!["write_note".to_string(), "other".to_string()]);
+        let default = crate::parse_mcp_serve_args(&args(&[])).unwrap();
+        assert!(!default.allow_all);
+        assert!(default.allow_tools.is_empty());
+        assert!(!default.help);
+        assert!(crate::parse_mcp_serve_args(&args(&["--access", "ask"])).is_err());
+        assert!(crate::parse_mcp_serve_args(&args(&["--vault"])).is_err());
+        assert!(crate::parse_mcp_serve_args(&args(&["--bogus"])).is_err());
+        assert!(crate::parse_mcp_serve_args(&args(&["--vault", "/tmp/v", "--data-dir"])).is_err());
+
+        let normalized = crate::normalize_global_vault(&args(&[
+            "--vault", "/tmp/v", "mcp-serve", "--access", "observe",
+        ]));
+        assert_eq!(normalized, args(&["mcp-serve", "--access", "observe", "--vault", "/tmp/v"]));
+        assert!(crate::mcp_serve_cli_requested(&normalized));
+        assert_eq!(crate::mcp_serve_cli(&args(&["--help"]), std::path::Path::new("/tmp")), 0);
+    }
+
+    #[test]
+    fn mcp_serve_cli_rejects_missing_vault_dir() {
+        let dir = tmp_app_dir("mcp-serve");
+        let missing = dir.join("not-a-vault");
+        let code = crate::mcp_serve_cli(&args(&[
+            "--vault", missing.to_str().unwrap(), "--data-dir", dir.to_str().unwrap(),
+        ]), &dir);
+        assert_eq!(code, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

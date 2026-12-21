@@ -147,6 +147,28 @@ RUNENOTE_APP_DIR=fixtures ./target/debug/runenote plugins test demo-recipe --dry
 RUNENOTE_APP_DIR=fixtures ./target/debug/runenote plugins test demo-publish --dry-run --json >/dev/null
 echo "templates + demo-recipe/demo-publish validate/test passed" | tee -a logs/acceptance.log
 
+# 4c. Agent tools MCP stdio smoke (v1, no window, observe mode refuses writes).
+echo "== mcp-serve stdio smoke ==" | tee -a logs/acceptance.log
+MCP_APP="$(mktemp -d)"
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_notes","arguments":{}}}' \
+  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"write_note","arguments":{"rel":"mcp-should-not-exist.md","content":"x","create":true}}}' \
+  | RUNENOTE_APP_DIR="$MCP_APP" ./target/debug/runenote mcp-serve --vault fixtures/vault --access observe \
+  > out/mcp-smoke.jsonl
+test "$(wc -l < out/mcp-smoke.jsonl | tr -d ' ')" -eq 4
+grep -q '"protocolVersion":"2025-06-18"' out/mcp-smoke.jsonl
+grep -q '"name":"write_note"' out/mcp-smoke.jsonl
+grep -q '"name":"search_notes"' out/mcp-smoke.jsonl
+grep -q '"isError":true' out/mcp-smoke.jsonl
+test ! -e fixtures/vault/mcp-should-not-exist.md
+test -s "$MCP_APP/agent-audit.log"
+grep -q '"permission_denied"' "$MCP_APP/agent-audit.log"
+rm -rf "$MCP_APP"
+echo "mcp-serve initialize/tools/list/list_notes/write-denied smoke passed" | tee -a logs/acceptance.log
+
 # 5. Secret scan: fixture placeholders & AWS example secret must never appear in out/ or logs.
 echo "== secret scan ==" | tee -a logs/acceptance.log
 if grep -R -a -n -E "fixture-secret-key|fixture-access-key|fixture-bot-token|wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY|sk-test-not-real|secret-key-value|sync-secret-value|tg-token-value" out logs 2>/dev/null; then

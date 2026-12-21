@@ -139,7 +139,7 @@ fn base_name(name: &str) -> String {
     }
 }
 
-fn collect_conflicts(root: &Path) -> Vec<ConflictEntry> {
+pub fn collect_conflicts(root: &Path) -> Vec<ConflictEntry> {
     let mut entries = Vec::new();
     walk(root, root, &mut entries);
     entries.sort_by(|a, b| a.path.cmp(&b.path));
