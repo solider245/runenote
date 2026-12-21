@@ -320,6 +320,75 @@ hub-restore-drill.sh [--host HOST|--local] [--archive PATH] [--backup-dir DIR]
 
 ---
 
+## 10. Hub 干净镜像重建 + LAN/手机入口（2026-12-22）
+
+脚本：`scripts/deploy/hub-rebuild.py`（默认 dry-run）、集成测试 `scripts/deploy/test_hub_rebuild.py`。
+计划与完整记录：`docs/PLAN-v22-hub-mirror-2026-12-22.md`。
+
+### 10.1 为什么需要重建
+
+Hub 只信任 `<data>/.runenote/state.json` + `journal.log`；把笔记直接拷进数据目录不会生成索引
+（两者都恢复不了且目录里有笔记时，`serve` 会报错退出）。所以干净镜像必须用全新空 Hub + 逐篇
+`PUT /api/note` 灌入。
+
+### 10.2 用法
+
+```bash
+# dry-run：扫描源、校验路径、打印计划（默认）
+python3 scripts/deploy/hub-rebuild.py
+
+# 生产执行（在 NAS 上，默认路径 /vol2/1000/runenote-hub）
+python3 scripts/deploy/hub-rebuild.py --apply
+
+# 回滚（脚本成功后会打印 rollback-<ts>.txt 与具体目录）
+python3 scripts/deploy/hub-rebuild.py --rollback-from /vol2/1000/runenote-hub/hub-old-<ts> --apply
+```
+
+执行顺序：前置校验（源路径安全、篇数 == `--expect`，默认 8128）→ 备份线上数据到
+`/vol2/1000/runenote-hub-backups/runenote-hub-<ts>-pre-rebuild.tar.gz`（0600，`tar -tzf` 校验 +
+`.sha256` + `.meta.json`）→ 127.0.0.1:`<port+1>` 起临时 Hub 灌入并校验 `/health` → 停生产服务 →
+旧目录改名 `hub-old-<ts>` → 新目录就位 → 需要时改 unit 的 `--bind`（unit 先备份）→ 启动 → 再校验。
+失败会自动把旧目录换回并重启。`bin/`（`install-timer` 装的备份脚本）会被复制进新目录，不会被换掉。
+
+### 10.3 2026-12-22 实际执行结果
+
+- 源：`/vol2/1000/notes/Obsidian` **8128** 个 `.md`（86.1MiB，最大单篇 455KB），路径全部 Hub-safe。
+- 旧 Hub：`notes:8033, seq:8044`（混合测试数据）。
+- 备份：`runenote-hub-backups/runenote-hub-20261222-032833-pre-rebuild.tar.gz`（33.9MB，8965 entries，
+  sha256 `e5c6b8a632629ff3459e4df5ba6fec36e3c4c1f1063e7d51b707054cd0660115`）。
+- 新 Hub：`{"notes":8128,"ok":true,"seq":8128,"service":"runenote-hub","version":"0.5.0"}`；
+  `state.json` 文件集合与源目录**精确相等**（0 missing / 0 extra）。
+- 旧数据目录保留：`/vol2/1000/runenote-hub/hub-old-20261222-032833`。
+- 入口：`runenote-hub.service` 改为 `--bind 0.0.0.0:8787`（unit 备份
+  `~/.config/systemd/user/runenote-hub.service.bak-20261222-033121`）。实测 `10.126.126.9:8787` 与
+  `192.168.1.16:8787` 均返回上面的 `/health`；`/api/notes` 无 token **401**、带 Bearer **200**。
+- 回滚命令：`/vol2/1000/runenote-hub/rollback-20261222-033122.txt`（也见 §10.2）。
+- 三端旧 `sync-state.json` 已改名备份为 `sync-state.json.bak-20261222-035318`（三端 `sync.enabled` 本来就是 false；
+  改名是为了以后开同步时不会用旧游标漏笔记）。
+
+### 10.4 手机 / 外网入口
+
+- **LAN/手机可达**：`0.0.0.0:8787` 同时覆盖 mesh、家里 LAN、Tailscale；`/api/*` 要 Bearer token，`/health` 开放（只含篇数/seq/版本）。
+- **外网**：NAS 有 `cloudflared` 二进制但没有任何 tunnel 配置/进程，因此未开放公网。最安全的现成方式是 **Tailscale**
+  （NAS 为 `100.120.8.71`）：手机装 Tailscale 加入同一 tailnet 后访问 `http://100.120.8.71:8787`，客户端再填 token。
+  Cloudflare 公网入口需要额外配置 tunnel + Access，未做（需用户确认）。
+- **限制**：RuneNote 没有手机 App，所以手机端目前只能是浏览器看 `/health` 或自带 HTTP 能力的客户端/脚本；
+  真正的手机客户端是后续工作。
+
+### 10.5 备份 / 异地备份失败可见性
+
+- 本地备份（NAS，每日 03:20）：`hub-backup.sh` 每次 `--apply` 都写
+  `/vol2/1000/runenote-hub-backups/.hub-backup-status.json`（time/host/ok/archive/sha256/entries/error）；
+  `hub-backup.sh status --out <dir>` 打印并以非零退出表示上次失败。
+- 可选 Telegram 告警：`/vol2/1000/runenote-hub-backups/.alert.env`（0600）写
+  `TELEGRAM_BOT_TOKEN=...`、`TELEGRAM_CHAT_ID=...`（或 `RUNENOTE_ALERT_TELEGRAM_TOKEN/CHAT` 环境变量）；
+  token 不会出现在日志/输出里。未配置时失败只在状态文件和 journal 里。
+- 异地备份（omarchy，每日 03:40，`runenote-hub-offsite.timer`）：用
+  `systemctl --user status runenote-hub-offsite.service` / `journalctl --user -u runenote-hub-offsite` 看失败；
+  该 unit 不在本 lane 改动范围内。
+
+---
+
 ## 相关文档
 
 - `docs/serve-hub.md` — `runenote serve` 协议、API、客户端 Hub 模式、冲突策略（本文的技术基础）

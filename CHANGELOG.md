@@ -7,6 +7,7 @@
 - 引导始终只写 `config.json`（`onboarding_done`），不发任何网络请求；命令面板 `onboarding` / `ai-takeover` 保留。
 - **仓库级 AI 接入（v0.5.1 lane）**：新增根目录 `ONBOARDING.md`（AI 与人都能照做的最短路径），以及两个 headless 子命令：`runenote setup`（复用 `init`，幂等写入 AI / Hub 配置并标记 `onboarding_done`；支持 `--dry-run` / `--json` / `--vault` / `--ai-base-url` / `--ai-model` / `--ai-key-env` / `--hub-url` / `--hub-token-env` / `--force`；写前备份 `config.json`，key/token 只从环境变量读且永不打印）与 `runenote doctor`（只读体检，`--json` + 退出码 0/1/2）。
 - 验收（2026-12-22 02:3x）：`cargo check --bin runenote --tests` 0 warnings；全量 **1046 passed / 8 ignored**（v0.5.0 基线 1035；引导 v2 +3，AI 接入 +8）；`scripts/run-acceptance.sh` 全绿（737 秒，含冷编译与高负载）；`scripts/guardrails.sh` OK；CLI 冒烟 `setup --dry-run` / `setup` 写入 / 幂等 / `doctor --json` / 无 key 泄漏全通过。
+- **Hub 干净镜像 + 入口/备份可见性（lane C，2026-12-22）**：新增 `scripts/deploy/hub-rebuild.py`（默认 dry-run；备份 → 临时 Hub 灌入 → 校验 → 换目录 → 改 bind → 重启 → 回滚文件）与集成测试；生产 Hub 从混合数据（8033）重建为 `/vol2/1000/notes/Obsidian` 的 8128 篇精确镜像（seq 8128），旧目录/备份保留、服务改绑 `0.0.0.0:8787`；`hub-backup.sh` 增加每次备份的状态文件、可选 Telegram 失败告警与 `status` 子命令。
 
 ## v0.5.0 — 2026-12-21「日常顺手」
 

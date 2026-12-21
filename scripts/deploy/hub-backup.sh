@@ -22,6 +22,17 @@ DEFAULT_OUT=/vol2/1000/runenote-hub-backups
 DEFAULT_KEEP=14
 DEFAULT_TIME=03:20
 
+# Written after every --apply backup (success or failure) so the timer's result
+# stays visible even when nobody reads the journal.
+STATUS_FILE_NAME=.hub-backup-status.json
+# Optional alert config (0600): TELEGRAM_BOT_TOKEN=... / TELEGRAM_CHAT_ID=...
+ALERT_ENV_NAME=.alert.env
+BACKUP_STARTED=0
+BACKUP_ARCHIVE=
+BACKUP_SHA=
+BACKUP_ENTRIES=0
+BACKUP_ERROR=
+
 PROG=$(basename -- "$0")
 SELF=$0
 if command -v readlink >/dev/null 2>&1; then
@@ -36,16 +47,88 @@ ARCHIVE=
 TIME=$DEFAULT_TIME
 WORKDIR=
 
+status_file() { printf '%s/%s' "$OUT" "$STATUS_FILE_NAME"; }
+
+json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n\r\t' '   '; }
+
+# Last line of defence for the backup timer: a failed run leaves a status file
+# (and, when configured, a Telegram alert) instead of only a journal entry.
 cleanup() {
+    local code=$?
     if [ -n "$WORKDIR" ] && [ -e "$WORKDIR" ]; then
         rm -rf -- "$WORKDIR"
     fi
+    if [ "$BACKUP_STARTED" -eq 1 ] && [ "$code" -ne 0 ]; then
+        BACKUP_ERROR=${BACKUP_ERROR:-"exit $code"}
+        write_backup_status fail || true
+        maybe_alert "RuneNote Hub backup FAILED on $(hostname) at $(date '+%F %T'): $BACKUP_ERROR" || true
+    fi
 }
+
+write_backup_status() { # $1 = ok|fail
+    local state=$1 file tmp ok=false
+    [ "$state" = ok ] && ok=true
+    file=$(status_file)
+    mkdir -p -- "$OUT" 2>/dev/null || return 1
+    tmp="$OUT/.$(basename -- "$STATUS_FILE_NAME").tmp.$$"
+    (
+        umask 077
+        {
+            printf '{\n'
+            printf '  "time": "%s",\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
+            printf '  "host": "%s",\n' "$(hostname)"
+            printf '  "ok": %s,\n' "$ok"
+            printf '  "archive": "%s",\n' "$(json_escape "$BACKUP_ARCHIVE")"
+            printf '  "sha256": "%s",\n' "$BACKUP_SHA"
+            printf '  "entries": %s,\n' "$BACKUP_ENTRIES"
+            printf '  "error": "%s"\n' "$(json_escape "$BACKUP_ERROR")"
+            printf '}\n'
+        } >"$tmp"
+    ) && mv -f -- "$tmp" "$file"
+}
+
+load_alert_config() {
+    ALERT_TOKEN=${RUNENOTE_ALERT_TELEGRAM_TOKEN:-}
+    ALERT_CHAT=${RUNENOTE_ALERT_TELEGRAM_CHAT:-}
+    local f="$OUT/$ALERT_ENV_NAME"
+    if [ -f "$f" ]; then
+        # shellcheck disable=SC1090
+        . "$f"
+        ALERT_TOKEN=${ALERT_TOKEN:-${TELEGRAM_BOT_TOKEN:-}}
+        ALERT_CHAT=${ALERT_CHAT:-${TELEGRAM_CHAT_ID:-}}
+    fi
+}
+
+maybe_alert() { # $1 = message; never prints the token
+    local msg=$1
+    load_alert_config
+    if [ -z "${ALERT_TOKEN:-}" ] || [ -z "${ALERT_CHAT:-}" ]; then
+        info "alert: not configured (set RUNENOTE_ALERT_TELEGRAM_TOKEN/CHAT or $OUT/$ALERT_ENV_NAME)"
+        return 0
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+        warn "alert: curl not found"
+        return 0
+    fi
+    if curl -fsS --max-time 10 -o /dev/null 2>/dev/null \
+        --data-urlencode "chat_id=$ALERT_CHAT" \
+        --data-urlencode "text=$msg" \
+        "https://api.telegram.org/bot$ALERT_TOKEN/sendMessage"; then
+        info "alert: sent"
+    else
+        warn "alert: Telegram send failed"
+    fi
+}
+
 trap cleanup EXIT
 
 info() { printf '%s\n' "$*"; }
 warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
-die() { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit 1; }
+die() {
+    printf '%s: error: %s\n' "$PROG" "$*" >&2
+    if [ "${BACKUP_STARTED:-0}" -eq 1 ]; then BACKUP_ERROR=$*; fi
+    exit 1
+}
 
 need_value() {
     [ "${2:-0}" -ge 2 ] || die "option $1 needs a value"
@@ -81,9 +164,17 @@ Usage:
   hub-backup.sh backup --data DIR [--out DIR] [--keep N] [--apply]
   hub-backup.sh restore --archive FILE --data DIR [--apply]
   hub-backup.sh install-timer [--time HH:MM] [--data DIR] [--out DIR] [--keep N] [--apply]
+  hub-backup.sh status [--out DIR]
 
 Back up, restore or schedule backups of a RuneNote sync hub data directory.
 Without --apply every subcommand only prints what it would do.
+
+Every applied backup writes OUT/.hub-backup-status.json (time, ok, archive,
+sha256, entries, error). A failed backup keeps its non-zero exit and also
+sends an optional Telegram alert when OUT/.alert.env (0600) defines
+TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID, or when
+RUNENOTE_ALERT_TELEGRAM_TOKEN / RUNENOTE_ALERT_TELEGRAM_CHAT are set.
+`status` prints that file and exits non-zero when the last run failed.
 
 Defaults:
   --data /vol2/1000/runenote-hub/hub
@@ -204,6 +295,7 @@ cmd_backup() {
         return 0
     fi
 
+    BACKUP_STARTED=1
     mkdir -p -- "$OUT"
     local snap
     snap=$(mktemp -d "${TMPDIR:-/tmp}/runenote-hub-backup.XXXXXX")
@@ -239,10 +331,43 @@ cmd_backup() {
     entries=$(tar -tzf "$archive" | wc -l)
     bytes=$(stat -c %s -- "$archive" 2>/dev/null || stat -f %z -- "$archive")
     human=$(du -h -- "$archive" | cut -f1)
+    if command -v sha256sum >/dev/null 2>&1; then
+        BACKUP_SHA=$(sha256sum -- "$archive" | cut -d' ' -f1)
+    elif command -v shasum >/dev/null 2>&1; then
+        BACKUP_SHA=$(shasum -a 256 -- "$archive" | cut -d' ' -f1)
+    fi
+    BACKUP_ARCHIVE=$archive
+    BACKUP_ENTRIES=$entries
+    BACKUP_ERROR=
+    write_backup_status ok || warn "could not write backup status: $(status_file)"
     info "archive: $archive"
     info "size:    $human ($bytes bytes, $entries entries)"
     info "verified with tar -tzf"
+    info "status:  $(status_file)"
     retention_plan apply
+}
+
+# ---------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------
+
+cmd_status() {
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --out) need_value "$1" $#; OUT=$2; shift 2 ;;
+            -h | --help) usage; exit 0 ;;
+            *) die "status: unknown argument: $1" ;;
+        esac
+    done
+    OUT=$(strip_trailing_slash "$OUT")
+    local file
+    file=$(status_file)
+    if [ ! -f "$file" ]; then
+        info "no backup status yet: $file"
+        return 0
+    fi
+    cat -- "$file"
+    grep -q '"ok": true' "$file"
 }
 
 # ---------------------------------------------------------------------------
@@ -441,6 +566,7 @@ case ${1:-} in
     backup) shift; cmd_backup "$@" ;;
     restore) shift; cmd_restore "$@" ;;
     install-timer) shift; cmd_install_timer "$@" ;;
+    status) shift; cmd_status "$@" ;;
     -h | --help | help) usage ;;
     '') usage >&2; exit 2 ;;
     *) die "unknown subcommand: $1" ;;
