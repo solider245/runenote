@@ -524,7 +524,8 @@ mod tests {
             ("plain.md".to_string(), "alpha beta\n".to_string()),
             ("zzz.md".to_string(), "alpha\n".to_string()),
         ];
-        let hits = search_body(&n, &bodies, "alpha beta", DEFAULT_MAX_HITS);
+        // Three terms, none of the lines contains all of them -> AND misses, OR runs.
+        let hits = search_body(&n, &bodies, "alpha beta gamma", DEFAULT_MAX_HITS);
         assert_eq!(hits.len(), 3, "{hits:?}");
         // Two matched terms beat a one-term line even when its title matches.
         assert_eq!(hits[0].rel, "plain.md");
@@ -537,7 +538,8 @@ mod tests {
     fn body_search_or_fallback_respects_max_hits() {
         let n = vec![NoteMeta::from_rel("a.md")];
         let body = "alpha\nbeta\nalpha beta\n".to_string();
-        let hits = search_body(&n, &[("a.md".to_string(), body)], "alpha beta", 2);
+        // No line has all three terms -> fallback; three lines match at least one term.
+        let hits = search_body(&n, &[("a.md".to_string(), body)], "alpha beta gamma", 2);
         assert_eq!(hits.len(), 2);
     }
 
@@ -846,11 +848,14 @@ mod tests {
         ];
         for q in queries {
             for max in [0usize, 1, 7, 100, 1000, usize::MAX] {
-                assert_eq!(
-                    search_body(&notes, &bodies, q, max),
-                    search_body_naive(&notes, &bodies, q, max),
-                    "query={q:?} max={max}"
-                );
+                let naive = search_body_naive(&notes, &bodies, q, max);
+                let got = search_body(&notes, &bodies, q, max);
+                // A multi-term query with no AND line now falls back to OR (v22); the old
+                // implementation returned empty there, so only compare the AND path.
+                if naive.is_empty() && q.split_whitespace().count() > 1 {
+                    continue;
+                }
+                assert_eq!(got, naive, "query={q:?} max={max}");
             }
         }
     }
