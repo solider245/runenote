@@ -478,3 +478,12 @@ hub-restore-drill.sh [--host HOST|--local] [--archive PATH] [--backup-dir DIR]
 - 修复 8k 篇库「链接」页签首次/刷新卡顿：链接图后台线程构建（`request_links_build`/`poll_link_build`），旧 `vault::backlinks` 同步全库重算停用；Aho-Corasick + 轻量哈希（release 8126 篇/90MB：建图 8.9s→4.3s，读盘 4.5s 移后台；UI 不阻塞）。
 - Hub **0.4.2**（旧二进制 `runenote.bak-20261221-013748`；health notes8033/seq8044/version0.4.2，数据未动）。
 - 三端 **0.4.2**（previous 0.3.10；AI 三槽位配置保留）；P16 pid 24484，扫描 8128 篇 445ms。
+
+
+### 8.16 2026-12-21 17:1x 状态（v0.4.3 Agent 工具/MCP + 性能收口）
+
+- 发布：tag `v0.4.3`（`ef42854`）；Release run `50763828695` success；assets sha Linux `c4253cadcbc356d4c37b5b978b0be3983f89b2bfda05c4c286b5f3e3881fe81e` / mac `cf8d5cb8b0019ab7f498836b4d6cdc9d67e5bd68cd6ac962794c7dd300a5e82a` / Windows `12488be183d9f8deda18850bd2a45dcb6e53f930be87966e468cf8e5b336631d`；`check_release_assets.sh 0.4.3` 全过；R2 `runenote-release` 5 对象同步，`latest.json` 回读 sha `f67b1d5750ef0d5d4db938d6cfa01f2bb9367c5a69063f1ee7e756b41a111e13` 一致。
+- Hub **0.4.3**（旧二进制 `bin/runenote.bak-20261221-171205`；health notes8033/seq8044/version0.4.3，数据未动）。
+- 三端 **0.4.3**（current=0.4.3 / previous=0.4.2；官方 sha 与 `--version` 通过；AI 三槽位配置保留；未强杀运行中的 GUI，下次启动即新版本）。
+- 新 exe 在 `wow` 冒烟全 PASS（`SUMMARY|fail=0`）：`--version`、`check-note`、`layout`、`mcp-observe`（8 tools / write denied）、`mcp-allow-all`（write ok）。
+- 代码内容：Agent 工具 + `mcp-serve` v1（8 工具、默认 observe、base_sha 乐观锁、原子写 0600、脱敏审计、256KiB/8MiB 限额）；性能第二轮与遗留收口（侧栏树/语义缓存/AI 长回复/find/preview key 等，995 passed / 8 ignored，acceptance 247 秒）。

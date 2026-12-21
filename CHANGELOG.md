@@ -81,7 +81,8 @@
   - 大笔记 preview key 只哈希实际渲染切片 + 总长度；5MB 未展开 11.07ms→0.422ms；`app.rs` poll 去无用 toast clone / `clone_from`；`flush_ai_chat` 未变化提前返回。
   - 新增 `scripts/wow-smoke.sh`（临时 vault 跑 `--version` / `check-note` / `layout` / MCP observe+allow-all，自动探测 `mcp-serve`）与 `docs/WOW-SMOKE-2026-12-21.md`；wow 基线冒烟 `SUMMARY|fail=0`。
 - 已知限制：455KB 切编辑首帧 ~0.8–3s 的瓶颈在 rune 依赖内 TextArea 全量 shaping/layout，不在本层硬改；正文无索引/`pending` 摘要缓存/`scan_signature` 重复遍历留下轮。
-- 验证：check 0 warnings；**995 passed / 8 ignored**；acceptance 247 秒全绿；guardrails OK。只本地 commit，未推送/未发版。
+- 验证：check 0 warnings；**995 passed / 8 ignored**；acceptance 247 秒全绿；guardrails OK。
+- 发布与落机：tag `v0.4.3`（`ef42854`）；Release run `50763828695` success；assets sha Linux `c4253cad…` / mac `cf8d5cb8…` / Windows `12488be1…`；`check_release_assets.sh 0.4.3` 全过；R2 latest sha `f67b1d57…`（回读一致）。Hub 0.4.3（旧二进制 `bin/runenote.bak-20261221-171205`；health notes8033/seq8044/version0.4.3，数据未动）；三端 0.4.3（current=0.4.3 / previous=0.4.2，官方 sha 校验 + `--version` 通过，配置保留，未强杀运行中 GUI）。新 Windows exe 在 `wow` 冒烟全 PASS：`--version` / `check-note` / `layout` / `mcp-observe`（8 tools、write denied）/ `mcp-allow-all`（write ok），`SUMMARY|fail=0`。
 
 ## v0.3.7 — 2026-12-20
 
