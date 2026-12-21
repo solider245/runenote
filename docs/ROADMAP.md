@@ -1,6 +1,8 @@
 # RuneNote 总路线（ROADMAP）
 
-本文固化 RuneNote 的产品与技术路线，供 AI 与维护者参考；与 `CHANGELOG.md` 保持一致，以仓库现状为准。当前稳定期为 `v0.3.x`（v0.3.10 AI 查笔记 + Vault 级 AI 对话已发布；回退点 `main@8248ed7`；任务书见 `docs/PLAN-v0.3.2-stabilize-2026-12-20.md`）。
+本文固化 RuneNote 的产品与技术路线，供 AI 与维护者参考；与 `CHANGELOG.md` 保持一致，以仓库现状为准。
+当前基线：**v0.4.3**（2026-12-21，995 passed / 8 ignored；Agent 工具 + `mcp-serve` v1、多笔记 P1 在 main、性能两轮收口）。
+当前开发阶段：**v0.5.0「日常顺手」**（2026-12-21 立项，任务书 `docs/PLAN-v0.5.0-usability-2026-12-21.md`）。
 
 ## 总路线
 
@@ -8,21 +10,22 @@
 2. **本地优先纯 Markdown**：vault 是纯 `.md` + `assets/`；文件即 API，可被任意编辑器、人类、agent 直接读写；不自动改写链接；不依赖云端才能用。
 3. **核心最小、插件即扩展**：core 只做文件、编辑/预览、搜索、模板、插件宿主、AI 面板、更新、Hub 同步；业务集成（竞品分析、模型追踪、发布到 EdgeEver……）以 `recipe` / `publish` / `command` 插件形式外置；旁注也不进 core。
 4. **自有底座、便携更新**：单二进制 + `app_dir` + vault + `runenote serve` Hub；S3 兼容同步可选；自建更新源（`latest.json` + sha256）+`bin/current|previous|ignored` 版本指针，可回滚，可离线 dry-run。
+5. **日常顺手（v0.5.0 起）**：轻量不等于粗糙；侧栏/标题/设置/引导这些“每天都碰到”的地方必须可发现、可预期、不卡首帧；UI 收口优先于继续堆新功能。
 
-## 三面红旗（稳定期不可破）
+## 三面红旗（不可破）
 
 ### ① 数据真源不锁死
 
 **可检查标准**
 - vault 下仅为 `.md` 与 `assets/` 下的普通文件（png/jpg/jpeg/gif/webp 等）；图片引用为标准 Markdown 相对路径，不使用 `file://`/base64/私有协议，不自动改写链接。
 - 可被任意文本编辑器与 agent 直接读写；导出即复制整个 vault 目录。
-- SQLite 仅可做可丢弃的本地派生索引（`app_dir/index.sqlite`，可从 vault 重建，不进 vault，不参与同步）；永远不作为笔记真源。
+- SQLite/本地索引仅可做可丢弃的派生索引（`app_dir/`，可从 vault 重建，不进 vault，不参与同步）；永远不作为笔记真源。
 - S3/Hub 只做同步/镜像，Markdown 链接不改；删除传播默认关闭，冲突留 `.conflict-*` 本地副本。
 
-**当前状态（v0.3.x 稳定期）**
-- vault 已是纯 Markdown（`src/vault.rs`：扫描/读写/frontmatter/wikilinks/反链）；图片粘贴走 `vault/assets/pasted-YYYYMMDD-HHMMSS.png`，≤8 MiB，原子写（`docs/PLAN-v0.3.2-stabilize-2026-12-20.md` L2）。
-- 未引入 SQLite（`docs/PLUGIN-FRAMEWORK-PLAN-2026-12-19.md` §7：暂不上，未来只做可丢弃派生索引）；
-- S3 双向同步与 `runenote serve` Hub 已存在，`.md` 兼容，`include_assets=1` 才包含附件（`docs/PLAN-v0.3.2-stabilize-2026-12-20.md` L3）。
+**当前状态（v0.4.3）**
+- vault 纯 Markdown；图片 `vault/assets/pasted-YYYYMMDD-HHMMSS.png`，≤8 MiB，原子写；附件同步白名单 `assets/**`。
+- 未引入以 SQLite 为真源的存储；embedding 索引保存在 `app_dir/ai-index/`，可重建。
+- S3 双向同步与 `runenote serve` Hub 存在；`include_assets=1` 才包含附件；2026-12-21 Hub 数据保持 notes8033 / seq8044 未动。
 
 ### ② 核心小、插件长
 
@@ -32,27 +35,39 @@
 - 插件声明权限（`vault.read/vault.write/net/process`），用户确认后启用；`publish/command` 通过子进程 JSON stdio 运行，超时与输出上限受控；
 - 插件不是 vault 唯一读写者。
 
-**当前状态（v0.3.x 稳定期）**
-- plugin v1 宿主已实现：`runenote plugins list|validate|test|enable|disable|run`，`runenote publish <id> <note>`（`src/plugins.rs`，`docs/PLUGIN-FRAMEWORK-PLAN-2026-12-19.md` §3）；
-- 参考插件：`edgeever-publish`（publish）、`competitor-analysis`（recipe，新增 `templates/competitor.md` + `prompts/analyze.md`）、`model-tracking`（recipe，新增 `templates/model.md`、`templates/model-watch.md`、`prompts/update.md`）；
-- 旁注约定见 `docs/recipes/marginalia.md`，不新增 core 代码、数据模型或同步类型。
+**当前状态（v0.4.3）**
+- plugin v1 宿主已实现：`runenote plugins list|validate|test|enable|disable|run`，`runenote publish <id> <note>`；
+- Agent 能力走独立 `runenote mcp-serve`（stdio JSON-RPC，8 工具，默认 `observe` 只读，`allow-all` / `--allow-tool` 才写；写前 `base_sha` 乐观锁，审计脱敏 `agent-audit.log`），不进 GUI 核心业务逻辑；
+- 参考插件与 recipe 保留在 `examples/plugins/`、`docs/recipes/`。
 
 ### ③ 可验证可回退可带走
 
 **可检查标准**
-- 每项功能有单测/干跑/验收（`cargo test --bin runenote` 全过；`scripts/run-acceptance.sh` 全绿；secret scan 通过）；
+- 每项功能有单测/干跑/验收（`cargo check --bin runenote --tests` 0 warnings；`cargo test --bin runenote` 全过；`scripts/run-acceptance.sh` 全绿；secret scan 通过）；
 - vault 备份与 Hub 备份有恢复演练（恢复到临时目录比对 sha，不动线上）；
 - 发布有校验（`checksums.txt` + `latest.json`），三端更新 E2E，About 页可切换/回滚已下载版本（`bin/current` / `bin/previous` / `bin/ignored`）；
 - 机器改动有台账（EdgeEver 台账）；发布前有回退点（tag + 记录的前一 commit）。
 
-**当前状态（v0.3.x 稳定期）**
-- 720 个测试 + 3 个 `#[ignore]` 真网烟测（`AGENTS.md`）；CI 做 `cargo check`（0 warning）+`cargo test` + 许可证新鲜度校验；
-- `rollback/pre-v0.3.2-stabilize-20261220`（`main@8248ed7`）为 v0.3.2 批回退点；v0.3.2 已发布并完成三端更新 E2E；
-- 生产 Hub 备份恢复演练已完成（54 个文件 sha 逐一匹配，临时端口健康检查通过），备份副本已上传 R2 `notes-backup/runenote-hub/`（见 `docs/SYNC-DEPLOY.md` 第 8 节）。
+**当前状态（v0.4.3）**
+- 995 passed / 8 ignored；`scripts/run-acceptance.sh` 全绿（247 秒）；guardrails OK；v0.4.3 三端与 Hub 已落机（tag `ef42854`，Release run `50763828695`）；
+- 测试基线随 v0.5.0 提高，验收脚本必须覆盖新增的 UI/引导/打开性能测试；
+- 发布回退点：`rollback/pre-v0.5.0-20261221`（v0.5.0 发布前打）。
 
-## 稳定期非目标（v0.3.x 稳定期不做）
+## v0.5.0「日常顺手」范围（2026-12-21）
 
-以下能力在稳定期明确暂缓，不作为验收项；未来如需上，需先有可验证的需求与性能基准：
+来源：用户在真实 wow / P16 使用后反馈的 6 个日常问题，详见 `docs/PLAN-v0.5.0-usability-2026-12-21.md`：
+1. 左侧栏信息层级乱、控件多；
+2. 点开新文件首帧卡顿（wow，库在 SMB `N:\Obsidian`）；
+3. 长标题/路径把预览、重命名、编辑等动作挤出；
+4. 配置分散（设置页 + `config.json` + vault `layouts.json`/`views.json`）；
+5. 找不到配置入口、不能快速直达；
+6. 首次使用无引导，不能一键“让 AI 接管当前笔记”。
+
+原则：不新增云端/账号/重型插件系统；不碰 vault 真源格式；AI 写回仍走 diff 确认；引导状态只写 `config.json` 不写 vault；性能先加测量再改，不以“感觉快了”作为验收。
+
+## 稳定期非目标（v0.4.x/v0.5.x 不做）
+
+以下能力明确暂缓，不作为验收项；未来如需上，需先有可验证的需求与性能基准：
 
 - 知识图谱 / Canvas / 块级数据库（块存储、块引用数据库化）
 - 插件市场服务器、付费、账号体系、一键订阅第三方插件
@@ -61,12 +76,11 @@
 - 移动端（iOS/Android）
 - 签名/公证/安装器 / 注册签名（macOS Gatekeeper、Windows SmartScreen 保持手动放行；README §5 已写明）
 - Notion / 飞书等双向 API 同步（继续走 Markdown/剪贴板/导出单向）
-- MCP 工具执行（MCP 只做管理/连通测试，`README.md` §4）
-- AI 自动写文件（AI 只建议，写回由用户确认，`docs/PLAN-v0.3.2-stabilize-2026-12-20.md`）
-- 超大 vault 性能基准（现有正文缓存、搜索上限与防抖，尚无基准测试，README §10）
+- **AI 静默自动写文件**（AI 写回必须显式确认或经由 mcp-serve 显式 `allow-all` / `--allow-tool` + `base_sha` 乐观锁）
+- 超大 vault 全量 SQLite 索引（只有实测达阈值才评估 `app_dir/index.sqlite` 可丢弃派生索引）
 
-## 后续方向（稳定期后可按需评估）
+## 后续方向（v0.5 之后按需评估）
 
 - `app_dir/index.sqlite` 可丢弃派生索引（FTS5、标签/大纲/链接），触发条件：vault 规模或延迟实测达阈值；损坏自动回退重建，不进 vault/同步（`docs/PLUGIN-FRAMEWORK-PLAN-2026-12-19.md` §7）。
-- 插件 `plugins add <dir>` 安装命令（v1 先手动复制目录 + `validate`/`test`）。
+- 虚拟视图编辑/布局命名新建表单（v0.5 先把配置入口集中；完整编辑表单仍可后置）。
 - 更多 recipe：故障复盘、决策记录、发布配方，见 `docs/recipes/`。
