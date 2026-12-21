@@ -35,3 +35,8 @@
 
 ## 验收（主线）
 - `cargo check --bin runenote --tests` 0 warnings；全量 `cargo test --bin runenote`；`scripts/guardrails.sh`；acceptance 全绿；最终用 L3 脚本在 wow 跑新 build/0.4.2 基线；主线程逐条复核数字；只本地 commit（暂不发版/不 push）。
+
+
+## 结果（主线）
+- L1/L2/L3 全部完成；数字与验收见 `docs/PERF-FIX-LEFTOVER-2026-12-21.md` 与 `docs/WOW-SMOKE-2026-12-21.md`。
+- 全量 995 passed / 8 ignored，check 0 warnings，acceptance 247s，guardrails OK；只本地 commit，未 push/发版。

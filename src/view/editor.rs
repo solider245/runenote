@@ -122,8 +122,29 @@ pub fn preview_key(s: &AppState, tab: &crate::state::Tab, window_width: f32, dar
             s.config.editor_line_height,
         ),
         expanded: s.preview_full,
-        source_hash: preview_source_hash(&tab.draft),
+        source_hash: preview_key_hash(&tab.draft, s.preview_full),
     }
+}
+
+/// Hash the part of `draft` the preview actually renders, mixed with the draft's total
+/// length.
+///
+/// The unexpanded preview renders at most [`PREVIEW_MAX_BYTES`], so hashing the whole
+/// draft every frame just to notice "something changed" costs ~25× more than hashing the
+/// visible slice on a multi-megabyte note. Folding in the total length keeps an edit past
+/// the truncation point (same visible slice, different note) invalidating the key, and
+/// [`crate::state::PreviewCache::get`] still compares the exact source, so a hash
+/// collision can never serve a stale render.
+pub fn preview_key_hash(draft: &str, expanded: bool) -> u64 {
+    let (source, _) = preview_source(draft, expanded);
+    let mut hash = preview_source_hash(source);
+    // Continue the FNV-1a stream used by `preview_source_hash` with the total length.
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    for byte in (draft.len() as u64).to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
 }
 
 pub fn build(s: &AppState, k: &Kit, window_width: f32, dark: bool) -> El {
@@ -663,6 +684,172 @@ mod tests {
         let (full, truncated) = preview_source(&big, true);
         assert!(!truncated);
         assert_eq!(full.len(), big.len());
+    }
+
+    /// A draft well past the preview cut, with a distinctive tail.
+    fn big_draft(tail: &str) -> String {
+        let mut draft = String::with_capacity(PREVIEW_MAX_BYTES + 8 * 1024 + tail.len());
+        while draft.len() <= PREVIEW_MAX_BYTES + 4 * 1024 {
+            draft.push_str("一行普通的中文 Markdown 内容，用来撑过大预览上限。\n");
+        }
+        draft.push_str(tail);
+        draft
+    }
+
+    #[test]
+    fn preview_key_hash_only_hashes_the_visible_slice() {
+        let a = big_draft("tail-one");
+        let b = big_draft("tail-two"); // same total length, differs only past the cut
+        assert_eq!(a.len(), b.len());
+        assert_eq!(
+            preview_key_hash(&a, false),
+            preview_key_hash(&b, false),
+            "an edit past the truncation point must not change the unexpanded key"
+        );
+        // The visible slice really is identical, so the cache source comparison still passes.
+        assert_eq!(preview_source(&a, false).0, preview_source(&b, false).0);
+        // Expanded hashes everything: the same edit now invalidates.
+        assert_ne!(preview_key_hash(&a, true), preview_key_hash(&b, true));
+
+        // A change inside the visible slice still invalidates (replace one whole char).
+        let mut c = a.clone();
+        let mut at = PREVIEW_MAX_BYTES / 2;
+        while !c.is_char_boundary(at) {
+            at -= 1;
+        }
+        let width = c[at..].chars().next().unwrap().len_utf8();
+        let replacement = if &c[at..at + width] == "中" { "文" } else { "中" };
+        c.replace_range(at..at + width, replacement);
+        assert_ne!(preview_key_hash(&a, false), preview_key_hash(&c, false));
+    }
+
+    #[test]
+    fn preview_key_hash_folds_in_total_length() {
+        let a = big_draft("tail");
+        let longer = format!("{a}多了几个字");
+        assert_eq!(preview_source(&a, false).0, preview_source(&longer, false).0);
+        assert_ne!(
+            preview_key_hash(&a, false),
+            preview_key_hash(&longer, false),
+            "growing the note past the cut must invalidate the key"
+        );
+        // Small notes: identical text hashes identically, same-length edits do not.
+        assert_eq!(preview_key_hash("# hi\n", false), preview_key_hash("# hi\n", false));
+        assert_ne!(preview_key_hash("abc", false), preview_key_hash("abd", false));
+        assert_ne!(preview_key_hash("abc", false), preview_key_hash("abcd", false));
+    }
+
+    #[test]
+    fn preview_key_hash_hit_still_serves_the_right_source() {
+        use crate::state::PreviewCache;
+        let a = big_draft("tail-one");
+        let b = big_draft("tail-two");
+        let theme = PreviewTheme::new(true, 13.0, 17.5);
+        let key_a = PreviewKey {
+            rel: "n.md".into(),
+            mtime: 7,
+            width: 800,
+            theme,
+            expanded: false,
+            source_hash: preview_key_hash(&a, false),
+        };
+        let mut cache = PreviewCache::new();
+        cache.insert(key_a.clone(), preview_source(&a, false).0.to_string(), rune::el());
+        let key_b = PreviewKey { source_hash: preview_key_hash(&b, false), ..key_a.clone() };
+        assert_eq!(key_a, key_b, "same visible slice and length share the key");
+        assert!(
+            cache.get(&key_b, preview_source(&b, false).0).is_some(),
+            "cache hit is correct because the rendered source is byte-identical"
+        );
+        // The cache's exact source guard still rejects a colliding key with other text.
+        assert!(cache.get(&key_b, "different source").is_none());
+    }
+
+    #[test]
+    fn preview_key_hash_truncated_is_much_cheaper_than_full_on_5mb() {
+        use std::time::{Duration, Instant};
+        let draft = big_draft(&"x".repeat(5 * 1024 * 1024 - PREVIEW_MAX_BYTES));
+        assert!(draft.len() >= 5 * 1024 * 1024);
+        let n = 10;
+        let _ = std::hint::black_box(preview_key_hash(&draft, false));
+        let t0 = Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(preview_key_hash(&draft, false));
+        }
+        let sliced = t0.elapsed() / n;
+        let t0 = Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(preview_source_hash(&draft));
+        }
+        let full = t0.elapsed() / n;
+        eprintln!("5MB preview key: visible-slice {sliced:?}, full-draft {full:?}");
+        assert!(
+            sliced * 10 < full,
+            "visible-slice hash {sliced:?} should be an order of magnitude below full {full:?}"
+        );
+        if !cfg!(debug_assertions) {
+            assert!(sliced < Duration::from_millis(1), "release: {sliced:?} should stay under 1ms");
+        }
+    }
+
+    /// Perf probe for the 455 KB "preview → edit" frame reported as 799 ms in
+    /// `docs/perf/B3-editor-search.md`. Ignored by default: run with
+    /// `cargo test --release --bin runenote probe_455kb -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "perf probe, not a correctness test"]
+    fn probe_455kb_preview_to_edit_frame() {
+        use rune::{Env, Runtime};
+        use std::fs;
+        use std::time::Instant;
+        let root = std::env::temp_dir().join(format!("runenote-editor-probe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let mut body = String::new();
+        while body.len() < 455 * 1024 {
+            body.push_str(
+                "## 小节标题\n\n这是一段普通的中文正文，包含 **强调** 与 `代码`，还有 [链接](https://example.com)。\n\n- 列表项一\n- 列表项二\n\n",
+            );
+        }
+        fs::write(vault.join("big.md"), &body).unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        crate::state::save_config(&app_dir, &crate::state::Config::default()).unwrap();
+        let state = AppState::setup(app_dir, Some(vault));
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.on_key = Some(crate::app::on_key);
+        rt.frame(0.0);
+        rt.update(|s, _| s.open_note("big.md"));
+        rt.update(|s, _| s.set_mode(EditorMode::Preview));
+        rt.frame(0.0);
+
+        let draft = rt.state.active_tab().unwrap().draft.clone();
+        let t0 = Instant::now();
+        let edit = rune::TextEdit::new(&draft);
+        let t_new = t0.elapsed();
+        drop(edit);
+
+        let t0 = Instant::now();
+        rt.update(|s, _| s.set_mode(EditorMode::Edit));
+        let t_set_mode = t0.elapsed();
+        let k = rune_kit::Kit::neutral(true);
+        let t0 = Instant::now();
+        let el = build(&rt.state, &k, 1280.0, true);
+        let t_build = t0.elapsed();
+        drop(el);
+        let t0 = Instant::now();
+        rt.frame(0.0);
+        let t_first_frame = t0.elapsed();
+        rt.update(|_, _| {});
+        let t0 = Instant::now();
+        rt.frame(0.0);
+        let t_next_frame = t0.elapsed();
+        eprintln!(
+            "455KB probe ({} bytes): TextEdit::new {t_new:?}, set_mode {t_set_mode:?}, view build {t_build:?}, first edit frame {t_first_frame:?}, next frame {t_next_frame:?}",
+            draft.len()
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     // L1: the editor field menu only grows selection actions when text is selected.

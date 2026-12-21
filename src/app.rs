@@ -418,7 +418,8 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     if let Some(id) = s.editor_tab {
         if let Some(idx) = s.tabs.iter().position(|tb| tb.id == id) {
             if s.tabs[idx].mode == EditorMode::Edit && s.tabs[idx].draft != s.editor.text {
-                s.tabs[idx].draft = s.editor.text.clone();
+                // Reuse the draft's allocation: same text, no per-poll allocation churn.
+                s.tabs[idx].draft.clone_from(&s.editor.text);
                 s.tabs[idx].dirty = true;
                 s.last_edit_time = Some(t);
                 changed = true;
@@ -649,8 +650,7 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     }
 
     // 9. Toast expiry.
-    if let Some(msg) = s.toast.clone() {
-        let _ = msg;
+    if s.toast.is_some() {
         let deadline = match s.toast_until {
             Some(d) => d,
             None => {

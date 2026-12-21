@@ -1,5 +1,8 @@
 //! Right sidebar: AI chat panel (with the two confirmations), outline and links.
 
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+
 use rune::{El, ScrollSpec, TextEdit, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, CopyButton, Kit, Markdown, SegmentedControl, Switch, TextArea};
 
@@ -302,11 +305,10 @@ fn ai_panel(s: &AppState, k: &Kit) -> El {
                 } else {
                     // `[[rel]]` in an answer (a 「查笔记」 citation) becomes a clickable link;
                     // clicking only opens notes that exist, never creates one.
-                    bubble = bubble.child(
-                        Markdown::new(vault::wikilinks_to_markdown(&m.content))
-                            .on_link(|s: &mut AppState, url| s.handle_ai_link(url))
-                            .build(k),
-                    );
+                    // The last message changes while streaming; everything above it is
+                    // stable, so only that tail is re-rendered every frame (B4).
+                    let cacheable = !(s.ai.streaming && i + 1 == s.ai.messages.len());
+                    bubble = bubble.child(ai_markdown(s, k, &m.content, cacheable, i));
                     // An error bubble is handled above and an empty reply has no
                     // content to append, so this row only exists for real answers.
                     bubble = bubble.child(
@@ -987,7 +989,7 @@ fn links_panel(s: &AppState, k: &Kit) -> El {
                     .key("links-refresh"),
             ),
     );
-    let Some(graph) = s.link_graph.as_ref() else {
+    if s.link_graph.is_none() {
         let msg = if s.link_building {
             "正在后台建立链接索引…（可继续阅读，不会卡住）".to_string()
         } else if let Some(err) = &s.link_build_error {
@@ -996,10 +998,10 @@ fn links_panel(s: &AppState, k: &Kit) -> El {
             "正在准备链接索引…".to_string()
         };
         return list.child(text(msg).font(k.ty.small).color(c.text_muted).px(4.0));
-    };
-    let links = graph.links_for_current(&rel);
+    }
+    let links = links_view(s, &rel);
     let semantic = semantic_related_view(s, &rel);
-    let related = graph.related_for_current(&rel, &semantic, MAX_RELATED);
+    let related = related_view(s, &rel, &semantic);
 
     // --- 出链 -------------------------------------------------------------
     list = list.child(section_header("出链", links.outgoing.len(), k));
@@ -1300,6 +1302,11 @@ fn overflow_row(total: usize, limit: usize, k: &Kit) -> Option<El> {
 /// Semantic related candidates from the already-loaded embedding index, mirroring
 /// [`AppState::related_notes_current`] with read-only access (the render pass only
 /// has `&AppState`). Empty when no index/vector exists; the keyword fallback wins.
+///
+/// The `search_top_k` result (and the titles map it needs) is cached per
+/// `(rel, index identity + length + query vector, vault generation)` so an idle frame
+/// does not re-run a 8k-vector search. Any rebuild replaces the index (new pointer), and
+/// any vault change bumps the generation, so a hit can never serve stale data.
 fn semantic_related_view(s: &AppState, rel: &str) -> Vec<RelatedNote> {
     let Some(index) = s.embed_index.index.as_ref() else {
         return Vec::new();
@@ -1310,13 +1317,32 @@ fn semantic_related_view(s: &AppState, rel: &str) -> Vec<RelatedNote> {
     if entry.vector.is_empty() {
         return Vec::new();
     }
+    let key = SemanticKey {
+        rel: rel.to_string(),
+        index_ptr: index as *const _ as usize,
+        index_len: index.len(),
+        vector_hash: hash_f32s(&entry.vector),
+        vault_generation: s.vault_generation,
+    };
+    let cached = s
+        .right_cache
+        .borrow()
+        .semantic
+        .as_ref()
+        .filter(|c| c.key == key)
+        .map(|c| c.notes.clone());
+    if let Some(notes) = cached {
+        s.right_cache.borrow_mut().semantic_hits += 1;
+        return notes;
+    }
     let hits = index.search_top_k(&entry.vector, crate::state::SEMANTIC_RELATED_K + 1);
-    let titles: std::collections::HashMap<&str, &str> = s
+    let titles: HashMap<&str, &str> = s
         .vault
         .as_ref()
         .map(|v| v.notes.iter().map(|n| (n.rel.as_str(), n.title.as_str())).collect())
         .unwrap_or_default();
-    hits.into_iter()
+    let notes: Vec<RelatedNote> = hits
+        .into_iter()
         .filter(|hit| hit.rel != rel)
         .take(crate::state::SEMANTIC_RELATED_K)
         .map(|hit| {
@@ -1326,7 +1352,247 @@ fn semantic_related_view(s: &AppState, rel: &str) -> Vec<RelatedNote> {
                 .unwrap_or_else(|| hit.rel.trim_end_matches(".md").to_string());
             RelatedNote::semantic(hit.rel, title, hit.score)
         })
-        .collect()
+        .collect();
+    s.right_cache.borrow_mut().semantic = Some(SemanticCache { key, notes: notes.clone() });
+    notes
+}
+
+/// Cached `LinkGraph::links_for_current`: the graph is immutable between rebuilds, so
+/// `(rel, graph identity, vault signature)` is a complete key.
+fn links_view(s: &AppState, rel: &str) -> crate::links::CurrentLinks {
+    let Some(graph) = s.link_graph.as_ref() else {
+        return crate::links::CurrentLinks { rel: rel.to_string(), ..Default::default() };
+    };
+    let key = LinksKey {
+        rel: rel.to_string(),
+        graph_ptr: graph as *const _ as usize,
+        graph_sig: s.link_graph_sig,
+    };
+    if let Some(cached) = s.right_cache.borrow().links.as_ref().filter(|c| c.key == key) {
+        return cached.links.clone();
+    }
+    let links = graph.links_for_current(rel);
+    s.right_cache.borrow_mut().links = Some(LinksCache { key, links: links.clone() });
+    links
+}
+
+/// Cached `LinkGraph::related_for_current` (the keyword fallback is an O(notes) scan):
+/// keyed by the note, the graph identity and a fingerprint of the semantic candidates.
+fn related_view(s: &AppState, rel: &str, semantic: &[RelatedNote]) -> Vec<RelatedNote> {
+    let Some(graph) = s.link_graph.as_ref() else {
+        return Vec::new();
+    };
+    let key = RelatedKey {
+        rel: rel.to_string(),
+        graph_ptr: graph as *const _ as usize,
+        graph_sig: s.link_graph_sig,
+        semantic_sig: semantic_sig(semantic),
+    };
+    if let Some(cached) = s.right_cache.borrow().related.as_ref().filter(|c| c.key == key) {
+        return cached.notes.clone();
+    }
+    let notes = graph.related_for_current(rel, semantic, MAX_RELATED);
+    s.right_cache.borrow_mut().related = Some(RelatedCache { key, notes: notes.clone() });
+    notes
+}
+
+/// Render one AI reply bubble, reusing the previously built `El` when the content and the
+/// kit (theme/fonts/width) are unchanged. Disabled for the streaming tail, whose content
+/// changes every frame.
+fn ai_markdown(s: &AppState, k: &Kit, content: &str, cacheable: bool, slot: usize) -> El {
+    let build = |content: &str| {
+        Markdown::new(vault::wikilinks_to_markdown(content))
+            .on_link(|s: &mut AppState, url| s.handle_ai_link(url))
+            .build(k)
+    };
+    if !cacheable {
+        return build(content);
+    }
+    let key = MarkdownKey { slot, len: content.len() };
+    let sig = markdown_render_sig(s, k);
+    if let Some(el) = s.right_cache.borrow_mut().markdown.get(sig, &key, content) {
+        return el;
+    }
+    let el = build(content);
+    s.right_cache.borrow_mut().markdown.put(sig, key, content, el.clone());
+    el
+}
+
+/// Everything `Markdown::build` reads besides the source text: the resolved palette
+/// (theme + system appearance), the panel width and the configured editor metrics.
+fn markdown_render_sig(s: &AppState, k: &Kit) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    k.c.hash(&mut hasher);
+    s.right_width.to_bits().hash(&mut hasher);
+    s.config.editor_font_size.to_bits().hash(&mut hasher);
+    s.config.editor_line_height.to_bits().hash(&mut hasher);
+    hasher.finish()
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = FNV_OFFSET;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn hash_f32s(values: &[f32]) -> u64 {
+    let mut hash = FNV_OFFSET;
+    for v in values {
+        for b in v.to_bits().to_le_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    }
+    hash
+}
+
+fn semantic_sig(notes: &[RelatedNote]) -> u64 {
+    let mut hash = FNV_OFFSET;
+    for n in notes {
+        hash ^= fnv_bytes(n.rel.as_bytes());
+        hash = hash.wrapping_mul(FNV_PRIME);
+        hash ^= u64::from(n.score.to_bits());
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// Per-frame render caches for the right panel (P1-6 / B4). Stored in `AppState` behind a
+/// `RefCell` because the render pass only gets `&AppState`. Every entry keeps the full key
+/// it was computed from, so a hit never serves a stale note, index or link graph.
+#[derive(Default)]
+pub struct RightPanelCache {
+    /// Number of semantic-cache hits (a cheap invariant for tests and profiling).
+    semantic_hits: u64,
+    semantic: Option<SemanticCache>,
+    links: Option<LinksCache>,
+    related: Option<RelatedCache>,
+    markdown: MarkdownCache,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SemanticKey {
+    rel: String,
+    index_ptr: usize,
+    index_len: usize,
+    vector_hash: u64,
+    vault_generation: u64,
+}
+
+struct SemanticCache {
+    key: SemanticKey,
+    notes: Vec<RelatedNote>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LinksKey {
+    rel: String,
+    graph_ptr: usize,
+    graph_sig: Option<u64>,
+}
+
+struct LinksCache {
+    key: LinksKey,
+    links: crate::links::CurrentLinks,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RelatedKey {
+    rel: String,
+    graph_ptr: usize,
+    graph_sig: Option<u64>,
+    semantic_sig: u64,
+}
+
+struct RelatedCache {
+    key: RelatedKey,
+    notes: Vec<RelatedNote>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MarkdownKey {
+    /// Position of the message in the conversation: a stable slot for completed replies.
+    slot: usize,
+    len: usize,
+}
+
+/// Small bounded cache of rendered Markdown trees. A hit clones the `Rc`-backed `El`
+/// instead of re-parsing (and re-converting wikilinks) a long AI reply.
+struct MarkdownEntry {
+    /// Exact source the tree was built from (guards against a same-length edit).
+    content: String,
+    el: El,
+}
+
+struct MarkdownCache {
+    sig: u64,
+    entries: HashMap<MarkdownKey, MarkdownEntry>,
+    order: VecDeque<MarkdownKey>,
+    capacity: usize,
+    hits: u64,
+    misses: u64,
+}
+
+impl Default for MarkdownCache {
+    fn default() -> Self {
+        Self {
+            sig: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            capacity: 8,
+            hits: 0,
+            misses: 0,
+        }
+    }
+}
+
+impl MarkdownCache {
+    fn get(&mut self, sig: u64, key: &MarkdownKey, content: &str) -> Option<El> {
+        if self.sig != sig {
+            self.entries.clear();
+            self.order.clear();
+            self.sig = sig;
+            return None;
+        }
+        match self.entries.get(key).filter(|e| e.content == content) {
+            Some(entry) => {
+                self.hits += 1;
+                Some(entry.el.clone())
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
+        }
+    }
+
+    fn put(&mut self, sig: u64, key: MarkdownKey, content: &str, el: El) {
+        if self.sig != sig {
+            self.entries.clear();
+            self.order.clear();
+            self.sig = sig;
+        }
+        let entry = MarkdownEntry { content: content.to_string(), el };
+        if self.entries.insert(key, entry).is_none() {
+            self.order.push_back(key);
+        }
+        while self.entries.len() > self.capacity {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn hits(&self) -> u64 {
+        self.hits
+    }
 }
 
 /// The active note text a write-back preview would be computed against: the live
@@ -1575,6 +1841,63 @@ mod tests {
         let line = "see RustNotes here";
         let (offset, end) = find_mention(line, "rustnotes").expect("case-insensitive");
         assert_eq!(&line[offset..end], "RustNotes");
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("runenote-right-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("vault")).unwrap();
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn long_ai_reply_markdown_is_cached_across_frames() {
+        let root = tmp("md-cache");
+        let s = AppState::setup(root.join("app"), Some(root.join("vault")));
+        let k = crate::theme::kit_for(false);
+        let long = "这是一段很长的 AI 回复。".repeat(2000);
+        let _first = ai_markdown(&s, &k, &long, true, 0);
+        let hits = s.right_cache.borrow().markdown.hits();
+        let _second = ai_markdown(&s, &k, &long, true, 0);
+        assert_eq!(s.right_cache.borrow().markdown.hits(), hits + 1, "second frame is a hit");
+        // The streaming tail is never cached: a new content string misses every time.
+        let _ = ai_markdown(&s, &k, &format!("{long}尾"), false, 1);
+        assert_eq!(s.right_cache.borrow().markdown.hits(), hits + 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn semantic_related_is_cached_and_invalidated_by_index_or_vault() {
+        let root = tmp("sem-cache");
+        let mut s = AppState::setup(root.join("app"), Some(root.join("vault")));
+        let mut index = crate::embed::EmbedIndex::open(root.join("idx"));
+        index.ensure_model("test-model");
+        let notes = [
+            crate::embed::NoteText::new("a.md", "sha-a", "a"),
+            crate::embed::NoteText::new("b.md", "sha-b", "b"),
+            crate::embed::NoteText::new("c.md", "sha-c", "c"),
+        ];
+        let mut call = 0;
+        index.update(&notes, &mut |_| {
+            call += 1;
+            Ok(vec![if call == 1 { 1.0 } else { 0.0 }, 0.5])
+        });
+        s.embed_index.index = Some(index);
+
+        let first = semantic_related_view(&s, "a.md");
+        assert!(!first.is_empty(), "two other vectors should be related");
+        let hits = s.right_cache.borrow().semantic_hits;
+        let second = semantic_related_view(&s, "a.md");
+        assert_eq!(first, second);
+        assert_eq!(s.right_cache.borrow().semantic_hits, hits + 1, "second call is a cache hit");
+
+        // A vault change (refresh/switch) bumps the generation: the entry must not match.
+        s.vault_generation += 1;
+        let third = semantic_related_view(&s, "a.md");
+        assert_eq!(first, third);
+        assert_eq!(s.right_cache.borrow().semantic_hits, hits + 1, "no hit after invalidation");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Vault scanning, note IO, frontmatter preservation, wikilinks, outline and backlinks.
 //! Pure helpers live here so they are easy to unit test.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -29,12 +29,86 @@ impl NoteMeta {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Vault {
     pub root: PathBuf,
     pub notes: Vec<NoteMeta>,
     pub dirs: Vec<String>,
     pub expanded_dirs: BTreeSet<String>,
+    /// Derived sidebar index, built lazily from `notes`/`dirs` (P1-3). It is pure cache:
+    /// cloning a vault starts empty, and the index is rebuilt from the cloned contents.
+    pub(crate) tree_index: std::sync::OnceLock<TreeIndex>,
+}
+
+impl Clone for Vault {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            notes: self.notes.clone(),
+            dirs: self.dirs.clone(),
+            expanded_dirs: self.expanded_dirs.clone(),
+            tree_index: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl Vault {
+    /// The sidebar tree index for this vault, built once on first use and then reused.
+    /// `notes`/`dirs` are only replaced together with the whole vault (scan/refresh/switch),
+    /// so a rebuilt `Vault` starts with a fresh (empty) cache.
+    pub(crate) fn tree_index(&self) -> &TreeIndex {
+        self.tree_index.get_or_init(|| TreeIndex::build(&self.notes, &self.dirs))
+    }
+}
+
+/// Precomputed parent→children structure for the sidebar file tree (P1-3): grouping notes
+/// and directories by parent used to happen on every frame (two `BTreeMap`s and a `String`
+/// per parent path). Orders are precomputed too, so a frame only walks visible rows.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TreeIndex {
+    /// Parent dir rel ("" = root) → child dir rels, sorted.
+    pub(crate) dir_children: BTreeMap<String, Vec<String>>,
+    /// Parent dir rel → positions in [`Vault::notes`], sorted by title.
+    pub(crate) notes_by_name: BTreeMap<String, Vec<usize>>,
+    /// Parent dir rel → positions in [`Vault::notes`], newest mtime first (title tie-break).
+    pub(crate) notes_by_recent: BTreeMap<String, Vec<usize>>,
+}
+
+impl TreeIndex {
+    fn build(notes: &[NoteMeta], dirs: &[String]) -> Self {
+        let mut index = TreeIndex::default();
+        for d in dirs {
+            let (parent, _name) = match d.rsplit_once('/') {
+                Some((p, _)) => (p.to_string(), d),
+                None => (String::new(), d),
+            };
+            index.dir_children.entry(parent).or_default().push(d.clone());
+        }
+        for children in index.dir_children.values_mut() {
+            children.sort();
+        }
+        for (i, n) in notes.iter().enumerate() {
+            let parent = Path::new(&n.rel)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            index.notes_by_name.entry(parent.clone()).or_default().push(i);
+            index.notes_by_recent.entry(parent).or_default().push(i);
+        }
+        for positions in index.notes_by_name.values_mut() {
+            positions.sort_by(|&a, &b| notes[a].title.cmp(&notes[b].title));
+        }
+        for positions in index.notes_by_recent.values_mut() {
+            // Newest first; ties fall back to the title so the order is deterministic.
+            positions.sort_by(|&a, &b| {
+                notes[b]
+                    .mtime
+                    .cmp(&notes[a].mtime)
+                    .then_with(|| notes[a].title.cmp(&notes[b].title))
+            });
+        }
+        index
+    }
 }
 
 /// Build-tool and cache directories that never hold vault notes.

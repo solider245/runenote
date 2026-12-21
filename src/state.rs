@@ -1944,6 +1944,9 @@ pub struct FindState {
     /// Query text and draft length behind `matches`, so poll only recomputes on change.
     last_query: String,
     last_source_len: usize,
+    /// Cheap FNV hash of the draft `matches` were computed against: a same-length edit
+    /// (typing over a character) keeps the length but changes the content.
+    last_source_hash: u64,
 }
 
 impl Default for FindState {
@@ -1957,6 +1960,7 @@ impl Default for FindState {
             tab_id: None,
             last_query: String::new(),
             last_source_len: 0,
+            last_source_hash: 0,
         }
     }
 }
@@ -1972,6 +1976,7 @@ impl FindState {
         self.tab_id = None;
         self.last_query.clear();
         self.last_source_len = 0;
+        self.last_source_hash = 0;
     }
 
     /// The current match's byte range, if any.
@@ -2015,18 +2020,66 @@ pub fn find_matches(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
     if needle.is_empty() {
         return Vec::new();
     }
+    // ASCII is the common case (code, logs): Boyer–Moore–Horspool on lowercased bytes
+    // skips most of the haystack instead of comparing the needle at every offset.
+    if haystack.is_ascii() && needle.is_ascii() {
+        return find_matches_ascii(haystack.as_bytes(), needle.as_bytes());
+    }
+    // Non-ASCII: only try offsets whose first character case-folds to the needle's first,
+    // then let `find_at` decide (same per-character semantics as before).
+    let first = needle.chars().next().expect("non-empty needle");
     let mut out = Vec::new();
     let mut start = 0;
     while start < haystack.len() {
-        match find_at(haystack, start, needle) {
+        let Some(candidate) = next_char_match(haystack, start, first) else { break };
+        match find_at(haystack, candidate, needle) {
             Some(end) => {
-                out.push((start, end));
+                out.push((candidate, end));
                 start = end;
             }
             None => {
-                let Some(ch) = haystack[start..].chars().next() else { break };
-                start += ch.len_utf8();
+                let ch = haystack[candidate..].chars().next().expect("candidate is a char boundary");
+                start = candidate + ch.len_utf8();
             }
+        }
+    }
+    out
+}
+
+/// First byte offset at or after `pos` whose char case-folds equal to `first`.
+fn next_char_match(haystack: &str, mut pos: usize, first: char) -> Option<usize> {
+    while pos < haystack.len() {
+        let ch = haystack[pos..].chars().next()?;
+        if find_char_eq(ch, first) {
+            return Some(pos);
+        }
+        pos += ch.len_utf8();
+    }
+    None
+}
+
+/// Case-insensitive ASCII search (Boyer–Moore–Horspool), non-overlapping like the
+/// Unicode path. Only called with ASCII input, so byte offsets are char boundaries.
+fn find_matches_ascii(haystack: &[u8], needle: &[u8]) -> Vec<(usize, usize)> {
+    let m = needle.len();
+    let pattern: Vec<u8> = needle.iter().map(|b| b.to_ascii_lowercase()).collect();
+    let mut shift = [m; 256];
+    for (i, &b) in pattern.iter().enumerate().take(m - 1) {
+        shift[b as usize] = m - 1 - i;
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start + m <= haystack.len() {
+        let mut j = m;
+        while j > 0 && haystack[start + j - 1].to_ascii_lowercase() == pattern[j - 1] {
+            j -= 1;
+        }
+        if j == 0 {
+            out.push((start, start + m));
+            start += m;
+        } else {
+            let last = haystack[start + m - 1].to_ascii_lowercase() as usize;
+            start += shift[last].max(1);
         }
     }
     out
@@ -2160,6 +2213,15 @@ pub struct PreviewKey {
     pub theme: PreviewTheme,
     pub expanded: bool,
     pub source_hash: u64,
+}
+
+/// Fast hash for per-frame change detection (find bar draft, render-cache keys).
+/// The value is never persisted, so stability across builds is not required.
+pub fn frame_content_hash(source: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// FNV-1a over the preview source: cheap enough to run every frame and stable across builds.
@@ -2508,6 +2570,12 @@ pub struct AppState {
     /// Rendered Markdown previews keyed by note/mtime/width/theme/source (#63). Interior
     /// mutability because `view` takes `&AppState` but fills the cache on a miss.
     pub preview_cache: std::cell::RefCell<PreviewCache>,
+    /// Bumped whenever the vault's note list is replaced (initial install, refresh, switch,
+    /// close). Render caches that derive from vault contents key on it.
+    pub vault_generation: u64,
+    /// Right-panel render caches (P1-6 semantic related, B4 AI Markdown). Interior mutability
+    /// because `view` takes `&AppState` but fills them on a miss.
+    pub right_cache: std::cell::RefCell<crate::view::right_panel::RightPanelCache>,
     /// Shared image cache for Markdown previews (Rune decodes files off-thread).
     pub image_cache: std::rc::Rc<rune::ImageCache>,
     /// Last successfully pasted image digest + monotonic time; suppresses duplicate paste
@@ -2807,6 +2875,8 @@ impl AppState {
             move_note_target: None,
             body_cache: std::collections::HashMap::new(),
             preview_cache: std::cell::RefCell::new(PreviewCache::new()),
+            vault_generation: 0,
+            right_cache: std::cell::RefCell::new(crate::view::right_panel::RightPanelCache::default()),
             // The real runtime replaces this cache with a waker-backed one in `AppSpec::setup`;
             // headless runs and tests keep the no-op waker.
             image_cache: std::rc::Rc::new(rune::ImageCache::new(std::sync::Arc::new(|| {}))),
@@ -2943,7 +3013,8 @@ impl AppState {
             }
         }
         let summary = ScanSummary { notes: notes.len(), ms };
-        self.vault = Some(Vault { root: root.clone(), notes, dirs, expanded_dirs: expanded });
+        self.vault_generation = self.vault_generation.wrapping_add(1);
+        self.vault = Some(Vault { root: root.clone(), notes, dirs, expanded_dirs: expanded, ..Default::default() });
         self.config.vault_path = Some(root.to_string_lossy().to_string());
         self.push_recent_vault(&root);
         self.persist_config();
@@ -3073,6 +3144,7 @@ impl AppState {
         }
         self.flush_ai_chat();
         self.vault = None;
+        self.vault_generation = self.vault_generation.wrapping_add(1);
         self.vault_pending = None;
         self.tabs.clear();
         self.active_tab = None;
@@ -3138,6 +3210,7 @@ impl AppState {
             v.notes = notes;
             v.dirs = dirs;
         }
+        self.vault_generation = self.vault_generation.wrapping_add(1);
         self.refresh_search();
         if self.git.is_repo {
             self.git.last_commit = crate::git::last_commit_short(&root);
@@ -3391,9 +3464,14 @@ impl AppState {
     /// only an explicit 清空 deletes an entry.
     pub fn flush_ai_chat(&mut self) {
         let key = self.ai_chat_key.clone().unwrap_or_else(|| AI_CHAT_UNBOUND_KEY.to_string());
+        // Fast path: the stored conversation is already what we would write. Skip the
+        // full clone + sanitize (a 4MiB chat cost 10.9ms) when nothing changed.
+        if self.ai.messages.is_empty() || self.ai_chats.get(&key) == Some(&self.ai.messages) {
+            return;
+        }
         let mut messages = self.ai.messages.clone();
         sanitize_ai_messages(&mut messages);
-        if messages.is_empty() || self.ai_chats.get(&key) == Some(&messages) {
+        if self.ai_chats.get(&key) == Some(&messages) {
             return;
         }
         self.ai_chats.insert(key, messages);
@@ -4115,15 +4193,31 @@ impl AppState {
         let Some(tab) = self.active_tab() else { return false };
         let (id, len) = (tab.id, tab.draft.len());
         let query_changed = self.find.last_query != self.find.query.text;
-        let source_changed = self.find.last_source_len != len;
-        if self.find.tab_id == Some(id) && !query_changed && !source_changed {
+        let same_target = self.find.tab_id == Some(id) && !query_changed;
+        // Length plus a cheap content hash: a same-length edit keeps `len` but must still
+        // recompute. The hash is only needed when everything else looks unchanged.
+        let source_hash = if same_target && self.find.last_source_len == len {
+            frame_content_hash(&tab.draft)
+        } else {
+            0
+        };
+        let source_changed =
+            self.find.last_source_len != len || (same_target && source_hash != self.find.last_source_hash);
+        if same_target && !source_changed {
             return false;
         }
-        let source = tab.draft.clone();
+        // Borrow the draft for the search only; no full clone of the note.
+        let matches = find_matches(&tab.draft, &self.find.query.text);
+        let hash_now = if same_target && self.find.last_source_len == len {
+            source_hash
+        } else {
+            frame_content_hash(&tab.draft)
+        };
         self.find.tab_id = Some(id);
         self.find.last_query = self.find.query.text.clone();
         self.find.last_source_len = len;
-        self.find.matches = find_matches(&source, &self.find.query.text);
+        self.find.last_source_hash = hash_now;
+        self.find.matches = matches;
         if query_changed {
             self.find.index = 0;
             self.find_apply_current(tx);
@@ -7661,28 +7755,15 @@ pub enum TreeRow {
 /// whether more rows were cut off (#65); the walk stops as soon as the limit is reached, so a
 /// huge vault stays cheap per frame.
 pub fn tree_rows_page(v: &Vault, sort: TreeSort, limit: usize) -> (Vec<TreeRow>, bool) {
+    let index = v.tree_index();
     let mut rows = Vec::new();
     let mut truncated = false;
-    let mut children_dirs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut children_notes: BTreeMap<String, Vec<&NoteMeta>> = BTreeMap::new();
-    for d in &v.dirs {
-        let (parent, name) = match d.rsplit_once('/') {
-            Some((p, _)) => (p.to_string(), d.clone()),
-            None => (String::new(), d.clone()),
-        };
-        children_dirs.entry(parent).or_default().push(name);
-    }
-    for n in &v.notes {
-        let parent = Path::new(&n.rel).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-        children_notes.entry(parent).or_default().push(n);
-    }
     #[allow(clippy::too_many_arguments)]
     fn visit(
         parent: &str,
         depth: usize,
         v: &Vault,
-        dirs: &BTreeMap<String, Vec<String>>,
-        notes: &BTreeMap<String, Vec<&NoteMeta>>,
+        index: &vault::TreeIndex,
         sort: TreeSort,
         limit: usize,
         rows: &mut Vec<TreeRow>,
@@ -7691,56 +7772,36 @@ pub fn tree_rows_page(v: &Vault, sort: TreeSort, limit: usize) -> (Vec<TreeRow>,
         if *truncated {
             return;
         }
-        if let Some(ds) = dirs.get(parent) {
-            let mut ds = ds.clone();
-            ds.sort();
+        if let Some(ds) = index.dir_children.get(parent) {
             for d in ds {
                 if rows.len() >= limit {
                     *truncated = true;
                     return;
                 }
-                let expanded = v.expanded_dirs.contains(&d);
+                let expanded = v.expanded_dirs.contains(d);
                 rows.push(TreeRow::Dir { rel: d.clone(), depth, expanded });
                 if expanded {
-                    visit(&d, depth + 1, v, dirs, notes, sort, limit, rows, truncated);
+                    visit(d, depth + 1, v, index, sort, limit, rows, truncated);
                 }
             }
         }
-        if let Some(ns) = notes.get(parent) {
-            let mut ns = ns.clone();
-            match sort {
-                TreeSort::Name => ns.sort_by(|a, b| a.title.cmp(&b.title)),
-                // Newest first; ties fall back to the title so the order is deterministic.
-                TreeSort::Recent => {
-                    let mut keyed: Vec<(i64, &NoteMeta)> = ns
-                        .iter()
-                        .map(|n| (note_mtime_ns(&v.root, &n.rel), *n))
-                        .collect();
-                    keyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
-                    ns = keyed.into_iter().map(|(_, n)| n).collect();
-                }
-            }
-            for n in ns {
+        let notes = match sort {
+            TreeSort::Name => index.notes_by_name.get(parent),
+            TreeSort::Recent => index.notes_by_recent.get(parent),
+        };
+        if let Some(positions) = notes {
+            for &i in positions {
                 if rows.len() >= limit {
                     *truncated = true;
                     return;
                 }
+                let n = &v.notes[i];
                 rows.push(TreeRow::Note { rel: n.rel.clone(), title: n.title.clone(), depth });
             }
         }
     }
-    visit("", 0, v, &children_dirs, &children_notes, sort, limit, &mut rows, &mut truncated);
+    visit("", 0, v, index, sort, limit, &mut rows, &mut truncated);
     (rows, truncated)
-}
-
-/// Modification time of a note in nanoseconds since the Unix epoch (0 when unavailable).
-fn note_mtime_ns(root: &Path, rel: &str) -> i64 {
-    fs::metadata(root.join(rel))
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
 }
 
 /// Fingerprint of the externally editable MCP/skills files: `mcp.json` (missing counts too) and
@@ -7843,13 +7904,43 @@ mod tree_rows_tests {
         let (notes, dirs) = vault::scan(&root);
         let mut expanded = BTreeSet::new();
         for d in &dirs { if !d.contains('/') { expanded.insert(d.clone()); } }
-        let v = Vault { root, notes, dirs, expanded_dirs: expanded };
+        let v = Vault { root, notes, dirs, expanded_dirs: expanded, ..Default::default() };
         let rows = tree_rows_page(&v, TreeSort::Name, usize::MAX).0;
         let labels: Vec<String> = rows.iter().map(|r| match r {
             TreeRow::Dir { rel, .. } => format!("D:{rel}"),
             TreeRow::Note { rel, .. } => format!("N:{rel}"),
         }).collect();
         assert!(labels.iter().any(|l| l == "N:文件夹/嵌套.md"), "{labels:?}");
+    }
+
+    /// P1-3: the Recent order comes from the scanned `NoteMeta.mtime`, never from a
+    /// per-frame `fs::metadata`. Deleting the files after the scan must not change it
+    /// (the old implementation re-stat'ed every note and fell back to the title order).
+    #[test]
+    fn recent_sort_reads_scanned_mtime_without_touching_disk() {
+        let root = std::env::temp_dir().join(format!("runenote-tree-mtime-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.md"), "a").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(root.join("b.md"), "b").unwrap();
+        let (notes, dirs) = vault::scan(&root);
+        let v = Vault { root: root.clone(), notes, dirs, expanded_dirs: BTreeSet::new(), ..Default::default() };
+        let titles = |rows: Vec<TreeRow>| -> Vec<String> {
+            rows.into_iter()
+                .filter_map(|r| match r {
+                    TreeRow::Note { title, .. } => Some(title),
+                    _ => None,
+                })
+                .collect()
+        };
+        let first = titles(tree_rows_page(&v, TreeSort::Recent, usize::MAX).0);
+        assert_eq!(first, vec!["b", "a"], "newest note first");
+        fs::remove_file(root.join("a.md")).unwrap();
+        fs::remove_file(root.join("b.md")).unwrap();
+        let second = titles(tree_rows_page(&v, TreeSort::Recent, usize::MAX).0);
+        assert_eq!(second, first, "no per-frame stat: removing the files changes nothing");
+        let _ = fs::remove_dir_all(&root);
     }
 }
 
@@ -7924,7 +8015,7 @@ mod ui_robust_tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(root.join("newest.md"), "newest").unwrap();
         let (notes, dirs) = vault::scan(&root);
-        let v = Vault { root: root.clone(), notes, dirs, expanded_dirs: BTreeSet::new() };
+        let v = Vault { root: root.clone(), notes, dirs, expanded_dirs: BTreeSet::new(), ..Default::default() };
 
         let titles = |rows: Vec<TreeRow>| -> Vec<String> {
             rows.into_iter()
@@ -8043,7 +8134,7 @@ mod ui_robust_tests {
             fs::write(root.join(format!("n{i}.md")), "x").unwrap();
         }
         let (notes, dirs) = vault::scan(&root);
-        let v = Vault { root: root.clone(), notes, dirs, expanded_dirs: BTreeSet::new() };
+        let v = Vault { root: root.clone(), notes, dirs, expanded_dirs: BTreeSet::new(), ..Default::default() };
 
         let (all, truncated) = tree_rows_page(&v, TreeSort::Name, usize::MAX);
         assert_eq!(all.len(), 3);
@@ -10597,6 +10688,58 @@ mod ui_robust_tests {
     fn find_matches_none_when_absent() {
         assert!(find_matches("你好世界", "不存在").is_empty());
         assert!(find_matches("short", "longer than the haystack").is_empty());
+    }
+
+    /// The ASCII Boyer–Moore–Horspool path must agree with the straightforward
+    /// per-character scan on every input (mixed case, overlaps, empty haystack).
+    #[test]
+    fn find_matches_ascii_fast_path_matches_the_naive_scan() {
+        fn naive(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+            if needle.is_empty() {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            let mut start = 0;
+            while start < haystack.len() {
+                match find_at(haystack, start, needle) {
+                    Some(end) => {
+                        out.push((start, end));
+                        start = end;
+                    }
+                    None => {
+                        let Some(ch) = haystack[start..].chars().next() else { break };
+                        start += ch.len_utf8();
+                    }
+                }
+            }
+            out
+        }
+        let cases = [
+            ("Hello hello HELLO", "hello"),
+            ("aaa", "aa"),
+            ("abcabc", "abc"),
+            ("a-b_c", "-"),
+            ("ABC", "abcD"),
+            ("", "a"),
+            ("short", "longer than the haystack"),
+            ("xXxXx", "xX"),
+        ];
+        for (h, n) in cases {
+            assert_eq!(find_matches(h, n), naive(h, n), "haystack {h:?} needle {n:?}");
+        }
+    }
+
+    /// P1-10: a 1MiB no-hit search must not compare the needle at every byte.
+    #[test]
+    fn find_matches_one_megabyte_no_hit_is_fast() {
+        let haystack = "a".repeat(1024 * 1024);
+        let started = std::time::Instant::now();
+        let matches = find_matches(&haystack, "zzzz");
+        let elapsed = started.elapsed();
+        assert!(matches.is_empty());
+        // Debug builds are much slower than release; the 5ms budget is a release target.
+        let budget = if cfg!(debug_assertions) { 50 } else { 5 };
+        assert!(elapsed < std::time::Duration::from_millis(budget), "{elapsed:?} over {budget}ms");
     }
 
     #[test]
