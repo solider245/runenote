@@ -482,6 +482,17 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    // 2c3. v0.5 (#2): `last_note` is written once the open/switch settles instead of on
+    // every note open. Close still persists immediately (`on_close`/`on_close_request`).
+    if s.last_note_save_at.is_some() {
+        s.poll_last_note_save(t);
+        if s.last_note_save_at.is_some() {
+            tx.wake_after(std::time::Duration::from_millis(
+                (crate::state::LAST_NOTE_SAVE_DEBOUNCE_SECS * 1000.0) as u64,
+            ));
+        }
+    }
+
     // 2d. Backlinks are computed on demand (#62): only while the right panel shows them.
     if s.backlinks_stale && s.right_tab == RightTab::Backlinks {
         s.refresh_backlinks();

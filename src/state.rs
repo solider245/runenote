@@ -1431,6 +1431,14 @@ pub const SCAN_ENTRIES_PER_FRAME: usize = 2000;
 pub const SAVED_VIEW_RESULT_LIMIT: usize = 200;
 /// v0.4.0: 语义相关笔记的余弦 top-k 候选数（合并关键词兜底前）。
 pub const SEMANTIC_RELATED_K: usize = 12;
+/// v0.5: 打开/切换笔记后，`last_note` 落盘前的防抖秒数（窗口关闭时立即落盘）。
+pub const LAST_NOTE_SAVE_DEBOUNCE_SECS: f64 = 1.0;
+/// v0.5: 打开/切换笔记总耗时超过这个毫秒数才写一行计时日志（不写正文）。
+pub const OPEN_SLOW_MS: u128 = 16;
+/// v0.5: 后台链接图构建每读这么多篇笔记让出一次，减轻 SMB 大库的 I/O 突发。
+pub const LINKS_BUILD_YIELD_EVERY: usize = 128;
+/// v0.5: 每次让出的时长；8126 篇 ≈ 63 次 ≈ 126ms，远小于整轮 46s。
+pub const LINKS_BUILD_YIELD_MS: u64 = 2;
 
 /// Set by the `on_ready` hook once the first frame is on screen, so `poll` knows it may run the
 /// deferred vault scan (#71). Headless/test runs never set it and fall back to a short delay.
@@ -2316,6 +2324,28 @@ fn body_cache_stat_count() -> usize {
     BODY_CACHE_STATS.with(|c| c.get())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `config.json` writes made by [`AppState::persist_config`] on this thread (v0.5).
+    /// Thread-local so parallel tests cannot pollute each other's counts.
+    static CONFIG_SAVE_STATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_config_save() {
+    CONFIG_SAVE_STATS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn config_save_count() -> usize {
+    CONFIG_SAVE_STATS.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn reset_config_save_count() {
+    CONFIG_SAVE_STATS.with(|c| c.set(0));
+}
+
 /// Drop cached bodies whose note no longer exists (#70) so a long session does not keep
 /// deleted notes in memory. Returns how many entries were removed.
 pub fn retain_existing_bodies(
@@ -2765,6 +2795,15 @@ pub struct AppState {
     /// #42: debounce marker for persisting the window frame after a move/resize.
     /// `Some(f64::NEG_INFINITY)` arms it; `poll` stamps `t` and saves once it settles.
     pub window_save_at: Option<f64>,
+    /// v0.5: debounce marker for writing `last_note` to `config.json` after an open/switch.
+    /// `Some(f64::NEG_INFINITY)` arms it; `poll` stamps `t` and saves once it settles
+    /// (see [`Self::poll_last_note_save`]). Window close still persists unconditionally.
+    pub last_note_save_at: Option<f64>,
+    /// v0.5: true for the GUI shell path ([`Self::setup_shell`]), which is driven by
+    /// `app::poll` and can therefore flush debounced config saves. Synchronous setup paths
+    /// (headless scene renders, tests) keep writing config immediately so nothing is lost
+    /// without an event loop.
+    pub defer_config_saves: bool,
     /// Fingerprint of the last vault scan, used to detect external modifications (#76).
     pub vault_sig: Option<u64>,
     /// Fingerprint of `mcp.json` + the skill files, refreshed on focus so external edits
@@ -3047,6 +3086,8 @@ impl AppState {
             tab_menu_target: None,
             focus_check_at: None,
             window_save_at: None,
+            last_note_save_at: None,
+            defer_config_saves: defer_vault,
             vault_sig: None,
             mcp_skills_sig: None,
             settings_reset_section: None,
@@ -3117,7 +3158,29 @@ impl AppState {
     }
 
     pub fn persist_config(&self) {
+        #[cfg(test)]
+        count_config_save();
         let _ = save_config(&self.app_dir, &self.config);
+    }
+
+    /// v0.5: flush the debounced `last_note` write, driven from `app::poll`.
+    ///
+    /// Opening/switching notes only updates `config.last_note` in memory and arms
+    /// [`Self::last_note_save_at`]; this writes `config.json` once the change settled for
+    /// [`LAST_NOTE_SAVE_DEBOUNCE_SECS`] (or immediately on window close, which already calls
+    /// [`Self::persist_config`]). Returns true when the config was written.
+    pub fn poll_last_note_save(&mut self, t: f64) -> bool {
+        let Some(since) = self.last_note_save_at else { return false };
+        if since == f64::NEG_INFINITY {
+            self.last_note_save_at = Some(t);
+            return false;
+        }
+        if t - since < LAST_NOTE_SAVE_DEBOUNCE_SECS {
+            return false;
+        }
+        self.last_note_save_at = None;
+        self.persist_config();
+        true
     }
 
     pub fn open_vault(&mut self, path: &std::path::Path) -> Result<(), String> {
@@ -3333,6 +3396,8 @@ impl AppState {
         // 旧 vault 的延迟自动提交不能落到新 vault 上。
         self.git.pending = None;
         self.config.last_note = None;
+        // v0.5: 新 vault 的扫描会立即 persist_config，旧的 last_note 防抖没有意义。
+        self.last_note_save_at = None;
     }
 
     /// Remember the last scan for the UI and append the `scan N notes in M ms` log line (#61).
@@ -3734,19 +3799,32 @@ impl AppState {
     }
 
     pub fn open_note(&mut self, rel: &str) {
+        // v0.5: stage timing for #2 (slow first frame on an 8k SMB vault). Only a total over
+        // `OPEN_SLOW_MS` is logged, as one structured line with the path *length* only.
+        let started = std::time::Instant::now();
+        let mut read_ms = 0u128;
+        let mut tab_ms = 0u128;
         self.flush_editor_to_tab();
         if let Some(idx) = self.active_tab {
             self.save_tab_if_dirty(idx);
         }
         if let Some(idx) = self.tabs.iter().position(|t| t.note_path == rel) {
             self.active_tab = Some(idx);
+            let editor_at = std::time::Instant::now();
             self.load_editor_for_active();
+            let editor_ms = editor_at.elapsed().as_millis();
             self.register_recent_note(rel);
+            let config_at = std::time::Instant::now();
             self.remember_last_note();
+            let config_ms = config_at.elapsed().as_millis();
+            self.log_open_timing("open_note", rel, read_ms, tab_ms, editor_ms, config_ms, started.elapsed().as_millis());
             return;
         }
         let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        let read_at = std::time::Instant::now();
         let content = vault::read_note(&root, rel).unwrap_or_default();
+        read_ms = read_at.elapsed().as_millis();
+        let tab_at = std::time::Instant::now();
         let (fm, body) = vault::split_frontmatter(&content);
         let title = Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or(rel).to_string();
         let id = self.next_tab_id;
@@ -3756,9 +3834,38 @@ impl AppState {
         let mode = self.default_open_mode(&body);
         self.tabs.push(Tab::new(id, rel.to_string(), title, body, fm, mode));
         self.active_tab = Some(self.tabs.len() - 1);
+        tab_ms = tab_at.elapsed().as_millis();
+        let editor_at = std::time::Instant::now();
         self.load_editor_for_active();
+        let editor_ms = editor_at.elapsed().as_millis();
         self.register_recent_note(rel);
+        let config_at = std::time::Instant::now();
         self.remember_last_note();
+        let config_ms = config_at.elapsed().as_millis();
+        self.log_open_timing("open_note", rel, read_ms, tab_ms, editor_ms, config_ms, started.elapsed().as_millis());
+    }
+
+    /// v0.5: write one structured timing line for a slow open/switch. The note text and the
+    /// path itself are never logged, only the path length (see `OPEN_SLOW_MS`).
+    #[allow(clippy::too_many_arguments)]
+    fn log_open_timing(
+        &self,
+        op: &str,
+        rel: &str,
+        read_ms: u128,
+        tab_ms: u128,
+        editor_ms: u128,
+        config_ms: u128,
+        total_ms: u128,
+    ) {
+        if total_ms <= OPEN_SLOW_MS {
+            return;
+        }
+        self.ui_log(&format!(
+            "{op}: rel_len={} read_ms={read_ms} tab_ms={tab_ms} editor_ms={editor_ms} \
+             config_ms={config_ms} total_ms={total_ms}",
+            rel.chars().count()
+        ));
     }
 
     /// v0.4.0: default mode for a note opened from disk — preview when it already has
@@ -3838,26 +3945,41 @@ impl AppState {
         if idx >= self.tabs.len() || Some(idx) == self.active_tab {
             return;
         }
+        let started = std::time::Instant::now();
         self.flush_editor_to_tab();
         if let Some(old) = self.active_tab {
             self.save_tab_if_dirty(old);
         }
         self.active_tab = Some(idx);
+        let editor_at = std::time::Instant::now();
         self.load_editor_for_active();
+        let editor_ms = editor_at.elapsed().as_millis();
+        let config_at = std::time::Instant::now();
         self.remember_last_note();
+        let config_ms = config_at.elapsed().as_millis();
         if let Some(rel) = self.active_tab().map(|t| t.note_path.clone()) {
             self.register_recent_note(&rel);
+            self.log_open_timing("switch_tab", &rel, 0, 0, editor_ms, config_ms, started.elapsed().as_millis());
         }
     }
 
-    /// Persist the active note path so the next launch restores it (writes only on change).
+    /// Remember the active note path so the next launch restores it (updates on change).
+    ///
+    /// v0.5: on the GUI shell path this only updates memory and arms the debounced write
+    /// ([`Self::poll_last_note_save`]) instead of rewriting `config.json` on every open or
+    /// tab switch (a synchronous write per open was part of the #2 first-frame stall).
+    /// Synchronous setup paths without an event loop still write immediately.
     fn remember_last_note(&mut self) {
         let Some(rel) = self.active_tab().map(|t| t.note_path.clone()) else { return };
         if self.config.last_note.as_deref() == Some(rel.as_str()) {
             return;
         }
         self.config.last_note = Some(rel);
-        self.persist_config();
+        if self.defer_config_saves {
+            self.last_note_save_at = Some(f64::NEG_INFINITY);
+        } else {
+            self.persist_config();
+        }
     }
 
     pub fn close_tab(&mut self, idx: usize) {
@@ -4222,12 +4344,16 @@ impl AppState {
 
     /// Modification time of a note as recorded by the last vault scan (0 when unknown).
     /// Part of the preview cache key, so external edits invalidate a rendered preview.
+    ///
+    /// v0.5: `Vault::notes` is always sorted by `rel` (every scan/refresh installs it that
+    /// way and nothing reorders it afterwards), so this is a binary search instead of a
+    /// linear scan over 8k+ notes on every preview frame (#2).
     pub fn note_mtime(&self, rel: &str) -> u128 {
-        self.vault
-            .as_ref()
-            .and_then(|v| v.notes.iter().find(|n| n.rel == rel))
-            .map(|n| n.mtime)
-            .unwrap_or(0)
+        let Some(v) = &self.vault else { return 0 };
+        match v.notes.binary_search_by(|n| n.rel.as_str().cmp(rel)) {
+            Ok(i) => v.notes[i].mtime,
+            Err(_) => 0,
+        }
     }
 
     /// Cached `(words, chars)` for the active note. Recomputed on open and on save so the
@@ -7673,7 +7799,7 @@ impl AppState {
             let started = std::time::Instant::now();
             let mut bodies: Vec<(String, String)> = Vec::with_capacity(notes.len());
             let mut error: Option<String> = None;
-            for note in &notes {
+            for (i, note) in notes.iter().enumerate() {
                 match crate::vault::read_note(&root, &note.rel) {
                     Ok(body) => bodies.push((note.rel.clone(), body)),
                     Err(e) => {
@@ -7681,6 +7807,13 @@ impl AppState {
                             error = Some(format!("读取 .md 失败 {}: {e}", note.rel));
                         }
                     }
+                }
+                // v0.5 (#2): yield every `LINKS_BUILD_YIELD_EVERY` notes so a background
+                // build over 8k SMB files does not monopolize I/O while the user is
+                // opening a note. 8126 notes ≈ 63 × 2ms ≈ 126ms extra, far below the
+                // ~46s the build itself takes; the outcome is unchanged.
+                if (i + 1) % LINKS_BUILD_YIELD_EVERY == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(LINKS_BUILD_YIELD_MS));
                 }
             }
             let graph = crate::links::LinkGraph::build(&notes, &bodies);
@@ -11478,6 +11611,147 @@ mod ui_robust_tests {
         s.git.missing_identity = true;
         let full = s.git_status_full();
         assert!(full.contains("未配置 git user.name / user.email"), "{full}");
+    }
+}
+
+/// v0.5 Lane D: open-path performance, debounced config writes and the 8k note_mtime lookup.
+#[cfg(test)]
+mod open_perf_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("runenote-open-perf-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn opening_notes_defers_config_writes_until_the_debounced_flush() {
+        let root = tmp("last-note-debounce");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        for i in 0..6 {
+            fs::write(vault_dir.join(format!("n{i}.md")), format!("# n{i}\n")).unwrap();
+        }
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let mut s = AppState::setup_shell(app_dir.clone(), Some(vault_dir));
+        s.flush_pending_vault();
+        // The startup open already ran; count only what the user's opens cause.
+        reset_config_save_count();
+        for i in 0..5 {
+            s.open_note(&format!("n{i}.md"));
+        }
+        assert_eq!(config_save_count(), 0, "opening notes must not rewrite config.json");
+        assert_eq!(s.config.last_note.as_deref(), Some("n4.md"), "memory tracks the last open");
+        assert!(load_config(&app_dir).last_note.is_none(), "nothing written before the flush");
+        assert!(!s.poll_last_note_save(10.0), "first poll arms the debounce");
+        assert!(!s.poll_last_note_save(10.5), "still inside the debounce window");
+        assert_eq!(config_save_count(), 0);
+        assert!(s.poll_last_note_save(11.5), "settled: write once");
+        assert_eq!(config_save_count(), 1, "one write for five opens");
+        assert_eq!(load_config(&app_dir).last_note.as_deref(), Some("n4.md"));
+        assert!(!s.poll_last_note_save(20.0), "nothing left to flush");
+        assert_eq!(config_save_count(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn synchronous_setup_paths_still_persist_last_note_immediately() {
+        // Headless renders and tests have no event loop to flush a debounce.
+        let root = tmp("last-note-sync");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(vault_dir.join("a.md"), "# a\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "# b\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let mut s = AppState::setup(app_dir.clone(), Some(vault_dir));
+        assert!(!s.defer_config_saves);
+        s.open_note("b.md");
+        assert_eq!(load_config(&app_dir).last_note.as_deref(), Some("b.md"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn note_mtime_binary_searches_an_8k_sorted_vault() {
+        let root = tmp("mtime-8k");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        let mut s = AppState::setup(root.join("app"), Some(vault_dir));
+        let notes: Vec<NoteMeta> = (0..8126)
+            .map(|i| NoteMeta::from_rel_mtime(&format!("dir/{i:05}.md"), i as u128 + 1))
+            .collect();
+        s.vault = Some(Vault { notes, ..Default::default() });
+        assert_eq!(s.note_mtime("dir/00000.md"), 1, "first note");
+        assert_eq!(s.note_mtime("dir/04000.md"), 4001, "middle note");
+        assert_eq!(s.note_mtime("dir/08125.md"), 8126, "last note");
+        assert_eq!(s.note_mtime("missing.md"), 0, "unknown rel");
+        // Same answer as the old linear scan on a few samples, then time the binary search
+        // alone (the linear closure would dominate the measurement).
+        let linear = |rel: &str| {
+            s.vault.as_ref().unwrap().notes.iter().find(|n| n.rel == rel).map(|n| n.mtime).unwrap_or(0)
+        };
+        for i in [0, 1, 4000, 8125] {
+            let rel = format!("dir/{i:05}.md");
+            assert_eq!(s.note_mtime(&rel), linear(&rel), "{rel}");
+        }
+        let started = std::time::Instant::now();
+        let mut acc = 0u128;
+        for i in 0..1000 {
+            acc += s.note_mtime(&format!("dir/{:05}.md", i * 8 % 8126));
+        }
+        let us = started.elapsed().as_micros();
+        assert!(acc > 0);
+        assert!(us < 50_000, "1000 lookups over 8126 notes took {us}µs");
+        eprintln!("note_mtime: 1000 lookups over 8126 notes = {us}µs (binary search)");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opening_20_notes_in_a_2k_vault_is_fast_and_writes_no_config() {
+        let root = tmp("open-bench");
+        let vault_dir = root.join("vault");
+        let bench = vault_dir.join("bench");
+        fs::create_dir_all(&bench).unwrap();
+        for i in 0..2000 {
+            fs::write(bench.join(format!("{i:04}.md")), format!("# Note {i}\n\nbody {i}\n")).unwrap();
+        }
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let mut s = AppState::setup_shell(app_dir, Some(vault_dir));
+        s.flush_pending_vault();
+        reset_config_save_count();
+        let mut times = Vec::new();
+        for i in 0..20 {
+            let rel = format!("bench/{:04}.md", i * 97);
+            let at = std::time::Instant::now();
+            s.open_note(&rel);
+            times.push(at.elapsed().as_micros());
+        }
+        times.sort();
+        let total: u128 = times.iter().sum();
+        let p50 = times[10];
+        assert_eq!(config_save_count(), 0, "20 opens must not write config.json");
+        assert!(total < 1_000_000, "20 opens took {total}µs (p50 {p50}µs, max {}µs)", times[19]);
+        eprintln!("open 20 notes in a 2k vault: total={total}µs p50={p50}µs max={}µs", times[19]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn slow_open_logs_one_structured_line_without_note_content() {
+        let root = tmp("open-log");
+        let s = AppState::setup(root.join("app"), None);
+        s.log_open_timing("open_note", "秘密笔记.md", 3, 4, 5, 6, 42);
+        let log = fs::read_to_string(s.app_dir.join("runenote.log")).unwrap();
+        assert!(log.contains("open_note: rel_len="), "{log}");
+        assert!(log.contains("read_ms=3 tab_ms=4 editor_ms=5 config_ms=6 total_ms=42"), "{log}");
+        assert!(!log.contains("秘密"), "note path/text must never be logged: {log}");
+        // At or under the threshold nothing is written.
+        s.log_open_timing("open_note", "a.md", 0, 0, 0, 0, OPEN_SLOW_MS);
+        assert_eq!(fs::read_to_string(s.app_dir.join("runenote.log")).unwrap(), log);
+        let _ = fs::remove_dir_all(&root);
     }
 }
 
