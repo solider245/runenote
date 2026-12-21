@@ -1,6 +1,6 @@
 # v0.5.0「日常顺手」开发与验收计划
 
-日期：2026-12-21 · 基线：`main@bd7cb68`（v0.4.3 + 图标修复）· 状态：执行中
+日期：2026-12-21 · 基线：`main@bd7cb68`（v0.4.3 + 图标修复）· 状态：**已实现并通过全量验收（main，未发版）**
 总路线：`docs/ROADMAP.md`（v0.5.0「日常顺手」）· 并行车道契约：`docs/lanes/v05-*.md`
 
 ## 1. 背景与目标
@@ -86,3 +86,12 @@
 - 不加新 crate 依赖；`#![deny(unsafe_code)]` 保持。
 - 不碰 P16/wow/NAS 运行中配置与真实笔记；开发测试只用临时目录 fixture。
 - 不发布、不部署（除非用户后续明确要求发版）。
+
+## 7. 实施结果（2026-12-21）
+
+- 4 条免费 Savant 车道在独立 worktree 并行完成后合入 main（合入 commit：`50f0b8e` open-perf、`b9ffa8e` shell、`ed2b024` settings、`1e04dfa` onboarding）；onboarding 与 settings 在 `COMMANDS` 表的一处冲突已主线合并保留两者。
+- 主线额外收口：`⌘,` 走 `open_settings(General)`；headless 场景 `reset_overlays` 关闭 onboarding/sidebar 菜单；`Esc` 将 `onboarding_open` 视为 overlay。
+- 测试：`cargo check --bin runenote --tests` **0 warnings**；全量 **1035 passed / 8 ignored**；`scripts/run-acceptance.sh` **全绿（323 秒）**；`scripts/guardrails.sh` **OK**；新增 acceptance 集成测试 `v05_onboarding_to_ai_takeover_and_settings_direct_entries`。
+- open-perf 基准：2k 笔记临时库连开 20 篇 debug p50 **36µs** / max 150µs / total 865µs；期间 config 写入 0 次；`note_mtime` 8126 条 1000 次 1692µs；链接图后台构建每 128 篇让出 2ms（8k 约 +126ms，对 46s 整轮无感）。
+- wow 根因结论：库为 `N:\Obsidian`（SMB 8126 篇），单篇 SMB 读 2–12ms 不是瓶颈；慢在打开新笔记的 UI 线程首帧同步工作（预览构建/字数/config 写入）与 46s 后台链接图构建叠加；上述日志+延迟落盘+二分+让出已落地，发布后看 `runenote.log` 的 `open_note:` 行复核。
+- 未发布/未部署：等用户拍板是否发 v0.5.0。

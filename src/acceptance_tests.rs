@@ -2797,3 +2797,63 @@ fn ai_vision_uses_vision_role_and_attaches_image_only_after_confirm() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+// v0.5.0 集成：首次引导 → 保存 AI 配置 → 让 AI 接管当前笔记（不自动发送/不改文件）；
+// 设置搜索与命令直达可用。
+#[test]
+fn v05_onboarding_to_ai_takeover_and_settings_direct_entries() {
+    let root = tmp_dir("v05-usability");
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("note.md"), "# Note\n\n正文不改\n").unwrap();
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.ai.base_url = "http://127.0.0.1:3435/v1".into();
+    cfg.ai.api_key = "sk-local".into();
+    cfg.ai.model = "chat-model".into();
+    let note_before = fs::read(vault.join("note.md")).unwrap();
+    let mut rt = runtime_for(&app_dir, &vault, &cfg);
+    rt.update(|s, _| {
+        s.open_note("note.md");
+        s.open_onboarding();
+    });
+    rt.frame(0.0);
+    assert!(rt.find("onboarding-vault").is_some(), "guide opens on step 1");
+    rt.click("onboarding-next");
+    rt.frame(0.0);
+    assert!(rt.find("onboarding-ai").is_some(), "guide reaches AI step");
+    assert!(rt.find("onboarding-ai-base").is_some());
+    rt.click("onboarding-ai-save");
+    rt.frame(0.0);
+    assert_eq!(rt.state.onboarding_step, 2);
+    assert_eq!(rt.state.right_tab, crate::state::RightTab::Ai);
+    rt.click("onboarding-start-ai");
+    rt.frame(0.0);
+    assert!(!rt.state.onboarding_open, "guide closes after takeover");
+    assert!(rt.state.config.onboarding_done);
+    assert!(rt.state.ai.include_note, "takeover attaches the note");
+    assert_eq!(rt.state.ai.input.text, crate::state::AI_TAKEOVER_PROMPT);
+    assert!(rt.state.ai.messages.is_empty(), "takeover never sends automatically");
+    assert_eq!(fs::read(vault.join("note.md")).unwrap(), note_before, "vault unchanged");
+    // 配置只写进 app_dir/config.json
+    let saved = crate::state::load_config(&app_dir);
+    assert_eq!(saved.ai.model, "chat-model");
+    assert!(saved.onboarding_done);
+
+    // 设置直达与搜索
+    rt.update(|s, _| s.run_command("settings-ai"));
+    rt.frame(0.0);
+    assert!(rt.state.settings_open);
+    assert_eq!(rt.state.settings_section, crate::state::SettingsSection::Ai);
+    assert!(rt.find("settings-search").is_some());
+    rt.update(|s, _| {
+        s.settings_search = rune::TextEdit::new("主题");
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.find("settings-search-results").is_some(),
+        "settings search returns matches"
+    );
+    let _ = fs::remove_dir_all(&root);
+}

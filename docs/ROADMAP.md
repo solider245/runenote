@@ -1,8 +1,8 @@
 # RuneNote 总路线（ROADMAP）
 
 本文固化 RuneNote 的产品与技术路线，供 AI 与维护者参考；与 `CHANGELOG.md` 保持一致，以仓库现状为准。
-当前基线：**v0.4.3**（2026-12-21，995 passed / 8 ignored；Agent 工具 + `mcp-serve` v1、多笔记 P1 在 main、性能两轮收口）。
-当前开发阶段：**v0.5.0「日常顺手」**（2026-12-21 立项，任务书 `docs/PLAN-v0.5.0-usability-2026-12-21.md`）。
+已发布基线：**v0.4.3**（2026-12-21，tag `ef42854`；Agent 工具 + `mcp-serve` v1、多笔记 P1、性能两轮收口）。
+当前 main：**v0.5.0「日常顺手」已实现并通过验收（未发版）**（2026-12-21，1035 passed / 8 ignored；acceptance 323 秒；任务书 `docs/PLAN-v0.5.0-usability-2026-12-21.md`）。
 
 ## 总路线
 
@@ -49,7 +49,7 @@
 - 机器改动有台账（EdgeEver 台账）；发布前有回退点（tag + 记录的前一 commit）。
 
 **当前状态（v0.4.3）**
-- 995 passed / 8 ignored；`scripts/run-acceptance.sh` 全绿（247 秒）；guardrails OK；v0.4.3 三端与 Hub 已落机（tag `ef42854`，Release run `50763828695`）；
+- v0.4.3：995 passed / 8 ignored；acceptance 247 秒；v0.4.3 三端与 Hub 已落机（tag `ef42854`，Release run `50763828695`）；v0.5.0（main 未发版）：**1035 passed / 8 ignored**、acceptance 323 秒、guardrails OK；
 - 测试基线随 v0.5.0 提高，验收脚本必须覆盖新增的 UI/引导/打开性能测试；
 - 发布回退点：`rollback/pre-v0.5.0-20261221`（v0.5.0 发布前打）。
 

@@ -163,9 +163,12 @@ pub fn headless_scene_run() -> bool {
 }
 
 fn reset_overlays(s: &mut AppState) {
+    s.onboarding_open = false;
+    s.onboarding_step = 0;
     s.palette_open = false;
     s.quick_open = false;
     s.settings_open = false;
+    s.sidebar_menu_open = false;
     s.mcp_form.open = false;
     s.rename_open = false;
     s.delete_confirm = false;
@@ -815,8 +818,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command(',') {
-        s.settings_open = true;
-        s.reload_plugins();
+        s.open_settings(SettingsSection::General);
         return true;
     }
     // #75: ⌘+ / ⌘- 调整编辑器字号（10–28 pt，步长 1），⌘0 回到默认 13 pt。

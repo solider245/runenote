@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased — 多笔记 P1（2026-12-21，已合入 main，未发版）
+## Unreleased — v0.5.0 日常顺手（2026-12-21，已合入 main，未发版）
+
+### v0.5.0 日常顺手
+
+- **左侧栏降噪（shell）**：顶栏第一行从 6 个文字按钮收敛为「Vault（超长截断+tooltip） + `+` + `⋯` 菜单」；文件夹/折叠/排序/刷新移入 `sidebar-menu`；最近搜索 chips 仅在搜索框聚焦且空查询时显示；扫描摘要不再常驻（完成后收进菜单）；文件树/正文搜索加区块标题、当前笔记高亮。
+- **长标题/多标签不再挤掉动作**：`editor-header` 标题与路径可伸缩省略 + tooltip，右侧「重命名/删除/编辑|预览」固定不可压缩；标签栏单标签限宽截断且横向滚动，右侧「命令/设置」始终保留。
+- **设置中心 + 快速直达**：新增 `open_settings(section)` 统一入口（默认通用；`⌘,`/顶部/ribbon/命令面板/状态栏同走此门）；设置弹窗顶部加设置搜索（关键词命中分区并跳转：模型→AI、主题→通用、同步→同步、插件→插件…）；命令面板新增 7 条 `设置：通用/AI/同步/通知/Git/插件/关于`；在通用页展示 `app_dir/config.json` 与 vault `.runenote/layouts.json`/`views.json` 的位置和「打开应用数据目录」；ribbon 的 AI 换成独立 AI 图标；状态栏 `AI: 未配置 Key` 点击直达 AI 设置、未配置同步点击直达同步设置。
+- **首次引导 + AI 接管**：`config.onboarding_done`（旧 config 缺失视为未完成，仅首次弹一次）；三步引导 Vault → AI（Base URL / Key / Model，可跳过/测试）→ 开始（写一篇 / 从剪贴板新建 / 让 AI 接管当前笔记）；引导只写 `config.json` 不写 vault；`begin_ai_takeover` 打开 AI 面板、勾选附加当前笔记、预填可编辑提示词，**不自动发请求、不写文件**；AI 面板空对话给出总结/检查/改写/接管快捷动作，未配置时给设置 CTA；命令面板新增 `onboarding` 与 `ai-takeover`。
+- **打开新文件首帧性能（#2，open-perf）**：wow 定位为库在 SMB 映射 `N:\Obsidian`（8126 篇；SMB 单篇读 2–12ms，链接图后台构建 46.4s），UI 线程每次打开同步做预览首帧/字数/config 写入；新增 `open_note`/`switch_tab` 阶段耗时日志（仅 >16ms 写 `runenote.log`，只记路径长度/毫秒）；`remember_last_note` 改 1s 防抖落盘（关闭窗口仍立即保存），连开 5 篇 config 写 0 次→flush 恰好 1 次；`note_mtime` 改二分（8126 条 1000 次 1692µs）；链接图后台读每 128 篇让出 2ms；2k 临时库连开 20 篇 debug total 865µs / p50 36µs / max 150µs。
+- 验证：`cargo check --bin runenote --tests` 0 warnings；全量 **1035 passed / 8 ignored**；`scripts/run-acceptance.sh` 全绿（323 秒）；`scripts/guardrails.sh` OK；截图 `out/01-home.png` / `out/04-settings.png` 已更新。并行开发：4 条免费 Savant 车道（shell / settings / onboarding / open-perf）独立 worktree，主线合并 + 复核 + 验收。未发版/未部署。
+
+### 同时带入（v0.4.3 之后未发版）
 
 - **Windows 快捷方式图标修复（2026-12-21）**：新增 `assets/icon.ico`（16/24/32/48/64/128/256 多尺寸，由 `assets/icon.png` 生成）；`scripts/install/windows.ps1` 默认改用 `assets/icon.ico` 并复制到 `%APPDATA%\RuneNote\icon.ico`，快捷方式 `IconLocation` 指向 `icon.ico,0`（原默认 `icon.png` 不能被 Windows 快捷方式用作图标；wow 快捷方式指向的 exe 又无内嵌图标资源，导致两边空白）。wow/P16 现有快捷方式已修复。
 

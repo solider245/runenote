@@ -71,6 +71,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 return false;
             }
             let overlay_open = s.settings_open
+                || s.onboarding_open
                 || s.palette_open
                 || s.quick_open
                 || s.vault_switcher_open
