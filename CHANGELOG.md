@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — 多笔记 P1（2026-12-21，已合入 main，未发版）
+
+- **自定义提问自动附相关笔记**：`send_ai` 用提问文本检索相关笔记并随请求附带；`ai_search.auto_attach` 默认开、Settings → AI 可关；零命中/无 vault 保持原行为；来源列表与日志显示附了哪些笔记（仅元数据，无正文/key）。
+- **当前文件夹范围**：`ai_search.scope` = `vault` / `current_folder`，AI 面板与 Settings 可切换并持久化；当前笔记目录及子树；无打开笔记回退全库并有提示。
+- **预算进 Settings**：`ai_search` 保存 `top_k`（1–20，默认 6）、`snippet_chars`（100–4000，默认 600）、`total_chars`（200–20000，默认 4000）；加载/使用时双重 clamp，旧 config 缺字段用默认值；检索、截断、提示、来源列表、日志统一使用新值。
+- **跨笔记改写 diff 确认**：来源列表每条笔记「改写」→ 发送前确认 → `CrossRewrite` 回答气泡「预览改写」→ `ApplyPreview` 显示目标 rel、前后 sha、行级 diff 与 +/- 行数 → 用户确认才写盘；取消/外部改动 sha 冲突/打开 tab 未保存 draft 冲突均拒绝不写；支持已打开 tab（更新 draft/dirty 保存）与未打开笔记（原子写）；模型候选解析失败给可操作错误。
+- 记录：`docs/AI-MULTI-NOTE-P1-2026-12-21.md`；分支 `feat/multi-note-p1`（`139b0d0`）合入 main（`3c66f7a`）；遗留整篇替换粒度、自动附带未节流（每问一次本地缓存校验）、关键词 AND 检索。
+- 验证：check 0 warnings；全量测试 **1005 passed / 8 ignored**（首轮 1 条既存 `mcp::tests::failed_connection_includes_stderr_tail` 5s 超时 flaky，单测与全量重跑通过）；`scripts/run-acceptance.sh` 全绿（319 秒）；guardrails OK。未发版/未部署。
+
 ## v0.3.8 — 2026-12-20
 
 - **多 Vault 切换（Obsidian 式列表）**：Config 新增 `recent_vaults`（最多 12 个，去重、最新在前、旧 config 兼容）；侧栏顶部 `文件 · <vault>` 改为可点击按钮、设置→通用加「切换 Vault…」、命令面板 `switch-vault`、快捷键 `⌘⇧O`；弹窗列出最近 Vault（当前标记 + 名字/完整路径）+「打开其他 Vault…」走系统文件夹选择器；`switch_vault` 先校验路径，保存当前 dirty tabs/flush，清旧 tabs/预览/正文/搜索/AI 会话关联后打开新 Vault 欢迎/首篇；失败（如路径不存在）保留旧 vault/tabs/配置/磁盘不变；空列表也可加。新增 15 个测试。
