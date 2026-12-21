@@ -11,6 +11,7 @@ mod ai_config;
 mod ai_confirm;
 mod ai_vision;
 mod embed;
+mod embed_cli;
 mod layout;
 mod links;
 mod views;
@@ -48,9 +49,9 @@ mod winproc;
 fn help_text() -> String {
     format!(
         "RuneNote {ver} — local-first Markdown notes with AI, MCP and skills\n\n\
-USAGE:\n  runenote [--vault <path>]\n  runenote sync [--vault <path>] [--json]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n  runenote capture [--vault <dir>] [--file <rel>] [--json] [--clipboard] [text...]\n  runenote check-note [--vault <dir>] [--json] [--all | <rel>...]\n  runenote conflicts [--vault <dir>] [--json]\n  runenote ai-config [--json] [--check]\n  runenote layout [--list] [--use <name>] [--json]\n  runenote mcp-serve [--vault <dir>] [--data-dir <dir>] [--access observe|allow-all] [--allow-tool <name>]...\n\n\
+USAGE:\n  runenote [--vault <path>]\n  runenote sync [--vault <path>] [--json]\n  runenote serve [--bind <addr>] [--data <dir>] [--token <token>]\n  runenote capture [--vault <dir>] [--file <rel>] [--json] [--clipboard] [text...]\n  runenote check-note [--vault <dir>] [--json] [--all | <rel>...]\n  runenote conflicts [--vault <dir>] [--json]\n  runenote ai-config [--json] [--check]\n  runenote layout [--list] [--use <name>] [--json]\n  runenote mcp-serve [--vault <dir>] [--data-dir <dir>] [--access observe|allow-all] [--allow-tool <name>]...\n  runenote embed-index [--status|--dry-run|--apply] [--limit N] [--batch N] [--json] [--vault <path>]\n\n\
 OPTIONS:\n  --vault <path>   open a vault directory (created only if it is the default vault)\n  -V, --version    print version and exit\n  -h, --help       print this help and exit\n\n\
-SUBCOMMANDS:\n  sync             run one sync now (Hub/S3, no window); see `runenote sync --help`\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  capture          quick-capture text (or --clipboard) into a vault note (no window); see `runenote capture --help`\n  check-note       按 kind 检查笔记的 AI-first 协议提示（只提示不阻止，no window）\n  conflicts        只读列出本地同步冲突副本（不删除，no window）；see `runenote conflicts --help`\n  ai-config        查看 / 校验 AI 三槽位（chat / embedding / vision）配置，永不输出 key\n  layout           列出 / 切换布局（app_dir/layouts.json），不打开窗口\n  mcp-serve        以 stdio MCP 服务暴露 8 个 agent 工具（默认只读 observe），不打开窗口\n  init             prepare the vault + app dir (idempotent, no secrets); see `runenote init --help`\n  setup            one-shot AI-first setup: init + AI/Hub config, idempotent; see `runenote setup --help`\n  doctor           read-only health check with `--json` and exit codes; see `runenote doctor --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / add / remove / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
+SUBCOMMANDS:\n  sync             run one sync now (Hub/S3, no window); see `runenote sync --help`\n  serve            run the sync hub (HTTP + SSE, no window); see `runenote serve --help`\n  capture          quick-capture text (or --clipboard) into a vault note (no window); see `runenote capture --help`\n  check-note       按 kind 检查笔记的 AI-first 协议提示（只提示不阻止，no window）\n  conflicts        只读列出本地同步冲突副本（不删除，no window）；see `runenote conflicts --help`\n  ai-config        查看 / 校验 AI 三槽位（chat / embedding / vision）配置，永不输出 key\n  layout           列出 / 切换布局（app_dir/layouts.json），不打开窗口\n  mcp-serve        以 stdio MCP 服务暴露 8 个 agent 工具（默认只读 observe），不打开窗口\n  embed-index      规划 / 断点续跑地构建本地 embedding 索引（默认只读，--apply 才请求）\n  init             prepare the vault + app dir (idempotent, no secrets); see `runenote init --help`\n  setup            one-shot AI-first setup: init + AI/Hub config, idempotent; see `runenote setup --help`\n  doctor           read-only health check with `--json` and exit codes; see `runenote doctor --help`\n  template         create notes from built-in/plugin/vault templates; see `runenote template --help`\n  plugins          list / validate / add / remove / test / enable / disable / run plugins (see `runenote plugins --help`)\n  publish          publish a note through an enabled publish plugin\n\n\
 ENVIRONMENT:\n  RUNENOTE_APP_DIR  app data directory (config.json / mcp.json / skills / bin)\n  RUNENOTE_VAULT    default vault path when --vault is not given\n  RUNENOTE_HUB_TOKEN / RUNENOTE_HUB_DATA  defaults for `runenote serve` and Hub sync\n\n\
 DEV:\n  --scene <name> --snap <png>   render a headless scene (debug builds)\n",
         ver = state::APP_VERSION
@@ -308,6 +309,11 @@ fn mcp_serve_cli_requested(args: &[String]) -> bool {
     args.first().map(String::as_str) == Some("mcp-serve")
 }
 
+/// True when the first argument is `embed-index` (after [`normalize_global_vault`]).
+fn embed_index_cli_requested(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("embed-index")
+}
+
 fn mcp_serve_help() -> String {
     "用法：runenote mcp-serve [--vault <dir>] [--data-dir <dir>] [--access observe|allow-all] [--allow-tool <name>]...\n\n\
 以 stdio 换行 JSON-RPC 暴露 8 个只读/写入工具给 MCP 客户端（无窗口、不抢 GUI 单实例锁）。\n\n\
@@ -505,6 +511,10 @@ fn main() {
     // `mcp-serve …`: headless stdio MCP server, no window / no single-instance lock.
     if mcp_serve_cli_requested(&args) {
         std::process::exit(mcp_serve_cli(&args[1..], &state::app_dir()));
+    }
+    // `embed-index …`: headless embedding index build; read-only unless `--apply`.
+    if embed_index_cli_requested(&args) {
+        std::process::exit(embed_cli::cli(&args[1..], &state::app_dir()));
     }
     if handle_cli_meta(&args) {
         return;
@@ -771,6 +781,9 @@ mod tests {
         assert!(crate::ai_config_cli_requested(&normalized));
         let normalized = crate::normalize_global_vault(&args(&["--vault", "/tmp/v", "layout", "--list"]));
         assert!(crate::layout_cli_requested(&normalized));
+        let normalized =
+            crate::normalize_global_vault(&args(&["--vault", "/tmp/v", "embed-index", "--status"]));
+        assert!(crate::embed_index_cli_requested(&normalized));
 
         // A bare vault flag is not a subcommand request.
         let normalized = crate::normalize_global_vault(&args(&["--vault", "/tmp/v"]));
