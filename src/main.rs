@@ -36,6 +36,7 @@ mod mcp_server;
 mod notify;
 mod plugins;
 mod search;
+mod search_index;
 mod skills;
 mod state;
 mod sync;

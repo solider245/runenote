@@ -2918,6 +2918,11 @@ pub struct AppState {
     pub move_note_target: Option<String>,
     /// Parsed note bodies keyed by rel path, invalidated by (mtime, size) or explicit clears.
     pub body_cache: std::collections::HashMap<String, BodyCacheEntry>,
+    /// Persistent derived full-text search index (`app_dir/search-index/<vault-key>/`).
+    /// Opened lazily by [`AppState::ensure_search_index`]; the vault is its only source.
+    pub search_index: Option<crate::search_index::SearchIndex>,
+    /// Vault key [`AppState::search_index`] was opened for, so a vault switch reopens it.
+    pub search_index_key: Option<String>,
     /// Rendered Markdown previews keyed by note/mtime/width/theme/source (#63). Interior
     /// mutability because `view` takes `&AppState` but fills the cache on a miss.
     pub preview_cache: std::cell::RefCell<PreviewCache>,
@@ -3254,6 +3259,8 @@ impl AppState {
             move_note_open: false,
             move_note_target: None,
             body_cache: std::collections::HashMap::new(),
+            search_index: None,
+            search_index_key: None,
             preview_cache: std::cell::RefCell::new(PreviewCache::new()),
             vault_generation: 0,
             right_cache: std::cell::RefCell::new(crate::view::right_panel::RightPanelCache::default()),
@@ -3646,9 +3653,35 @@ impl AppState {
             self.search.body_hits.clear();
             return;
         }
-        let unreadable = self.ensure_body_cache();
         let max_hits = self.config.search.effective_max_hits();
+        // Persistent derived index first: it answers without loading every note body.
+        if self.ensure_search_index() {
+            if let (Some(v), Some(idx)) = (self.vault.as_ref(), self.search_index.as_ref()) {
+                if let Ok(hits) = idx.search(&v.notes, None, &q, max_hits) {
+                    self.search.body_hits = hits;
+                    return;
+                }
+            }
+        }
+        let unreadable = self.ensure_body_cache();
         self.search.body_hits = self.search_bodies(&q, max_hits, &unreadable, None, None);
+    }
+
+    /// Open (once per vault) and incrementally sync the persistent search index in
+    /// `app_dir/search-index/<vault-key>/`. Only changed notes are re-read, so a warm
+    /// index costs one metadata pass. Returns `false` when there is no vault or the
+    /// index cannot be opened, in which case callers fall back to the linear scan.
+    fn ensure_search_index(&mut self) -> bool {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return false };
+        let key = vault_index_key(&root);
+        if self.search_index_key.as_deref() != Some(key.as_str()) || self.search_index.is_none() {
+            let dir = search_index_dir(&self.app_dir, &root);
+            self.search_index = crate::search_index::SearchIndex::open(&dir, &root);
+            self.search_index_key = Some(key);
+        }
+        let Some(notes) = self.vault.as_ref().map(|v| &v.notes) else { return false };
+        let Some(idx) = self.search_index.as_mut() else { return false };
+        idx.sync_or_rebuild(notes)
     }
 
     /// Body-search the cached vault bodies, borrowing them straight out of [`Self::body_cache`]
@@ -7959,6 +7992,15 @@ pub fn embed_index_dir(app_dir: &Path, vault_root: &Path) -> PathBuf {
     app_dir.join(EMBED_INDEX_DIR).join(vault_index_key(vault_root))
 }
 
+/// `app_dir/search-index/<vault-key>/` — the persistent derived full-text search
+/// index ([`crate::search_index`]). Outside the vault (never synced, rebuildable
+/// from the Markdown at any time).
+pub fn search_index_dir(app_dir: &Path, vault_root: &Path) -> PathBuf {
+    app_dir
+        .join(crate::search_index::SEARCH_INDEX_DIR)
+        .join(vault_index_key(vault_root))
+}
+
 /// Cheap content fingerprint of one file (mtime + size), used to detect external edits
 /// to `layouts.json` on focus without re-parsing it every time.
 fn file_signature(path: &Path) -> u64 {
@@ -8735,12 +8777,25 @@ impl AppState {
             return crate::views::apply_view_borrowed(&spec, &v.notes, &[], SAVED_VIEW_RESULT_LIMIT);
         }
         let unreadable = self.ensure_body_cache();
+        // Narrow the matcher scan with the persistent index: a note can only match when,
+        // for every term, its title/path or its body contains that term. Notes outside
+        // the candidate set are handed over without a body and are rejected by the same
+        // exact matcher, so results stay identical. Skipped when tag filters are set
+        // (they read frontmatter from every body).
+        let terms: Vec<String> =
+            view.query.split_whitespace().map(|t| t.to_lowercase()).collect();
+        let narrowed = if view.tags.as_ref().map_or(true, |t| t.is_empty()) && !terms.is_empty() {
+            self.view_candidate_rels(&terms)
+        } else {
+            None
+        };
         let Some(v) = self.vault.as_ref() else { return Vec::new() };
         let cache = &self.body_cache;
         let bodies: Vec<(&str, &str)> = v
             .notes
             .iter()
             .filter(|n| !unreadable.contains(&n.rel))
+            .filter(|n| narrowed.as_ref().map_or(true, |c| c.contains(&n.rel)))
             .filter_map(|n| {
                 cache
                     .get(n.rel.as_str())
@@ -8748,6 +8803,36 @@ impl AppState {
             })
             .collect();
         crate::views::apply_view_borrowed(&spec, &v.notes, &bodies, SAVED_VIEW_RESULT_LIMIT)
+    }
+
+    /// Candidate rels for a saved view's query terms (see [`Self::compute_view_results`]):
+    /// intersection over terms of (title/path contains OR body contains). `None` when the
+    /// index is unavailable, so the caller keeps the old full scan.
+    fn view_candidate_rels(&mut self, terms: &[String]) -> Option<std::collections::HashSet<String>> {
+        if !self.ensure_search_index() {
+            return None;
+        }
+        let v = self.vault.as_ref()?;
+        let idx = self.search_index.as_ref()?;
+        let mut candidates: Option<std::collections::HashSet<String>> = None;
+        for term in terms {
+            let in_body = idx.notes_matching(term).ok()?;
+            let set: std::collections::HashSet<String> = v
+                .notes
+                .iter()
+                .filter(|n| {
+                    in_body.contains(&n.rel)
+                        || n.title.to_lowercase().contains(term.as_str())
+                        || n.rel.to_lowercase().contains(term.as_str())
+                })
+                .map(|n| n.rel.clone())
+                .collect();
+            candidates = Some(match candidates {
+                None => set,
+                Some(prev) => prev.intersection(&set).cloned().collect(),
+            });
+        }
+        candidates
     }
 
     /// Open a saved view: it becomes the active one and its results are computed now.
@@ -9724,6 +9809,9 @@ mod ui_robust_tests {
         s.search.mode = SearchMode::Body;
         s.search.query = TextEdit::new("alpha");
         s.refresh_search();
+        // Body search now runs on the derived index; warm the linear body cache
+        // explicitly to keep testing its pruning rules.
+        let _ = s.ensure_body_cache();
         assert!(s.body_cache.contains_key("a.md"));
         assert!(s.body_cache.contains_key("b.md"));
 
@@ -9794,10 +9882,7 @@ mod ui_robust_tests {
         s.refresh_vault();
         s.search.mode = SearchMode::Body;
         s.search.query = TextEdit::new("alpha");
-        s.refresh_search(); // cold: reads both notes
-        assert_eq!(s.body_cache.len(), 2);
-
-        // Give the files an old, stable mtime and rescan: the cached bodies now match
+        // Give the files an old, stable mtime and rescan: the cached bodies then match
         // the scan snapshot and must be trusted without touching the filesystem.
         for rel in ["a.md", "b.md"] {
             let file = fs::OpenOptions::new().write(true).open(vault_dir.join(rel)).unwrap();
@@ -9805,11 +9890,15 @@ mod ui_robust_tests {
                 .unwrap();
         }
         s.refresh_vault();
+        // The index serves body search; the linear cache is checked directly here.
+        let _ = s.ensure_body_cache(); // cold: reads both notes
+        assert_eq!(s.body_cache.len(), 2);
         let before = body_cache_stat_count();
+        let _ = s.ensure_body_cache();
+        let _ = s.ensure_body_cache();
+        assert_eq!(body_cache_stat_count() - before, 0, "warm reads must not stat the vault");
         s.refresh_search();
-        s.refresh_search();
-        assert_eq!(body_cache_stat_count() - before, 0, "warm searches must not stat the vault");
-        assert_eq!(s.search.body_hits.len(), 1, "cached body is still searched");
+        assert_eq!(s.search.body_hits.len(), 1, "body is still searched");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -9906,24 +9995,25 @@ mod ui_robust_tests {
         fs::write(vault_dir.join("b.md"), "beta\n").unwrap();
         s.refresh_vault();
         s.search.mode = SearchMode::Body;
+        // Body search is served by the persistent derived index, so it does not fill
+        // the linear-scan body cache at all.
         s.search.query = TextEdit::new("alpha");
         s.refresh_search();
         assert_eq!(s.search.body_hits.len(), 1);
-        assert_eq!(s.body_cache.len(), 2);
-
-        // Same query again: cached bodies are reused, nothing is dropped.
+        assert!(s.body_cache.is_empty(), "body search is answered by the index");
         s.refresh_search();
-        assert_eq!(s.body_cache.len(), 2);
         assert_eq!(s.search.body_hits.len(), 1);
-
-        // Switching query keeps both cache entries (only refresh_vault prunes).
         s.search.query = TextEdit::new("beta");
         s.refresh_search();
         assert_eq!(s.search.body_hits.len(), 1);
-        assert_eq!(s.body_cache.len(), 2);
 
-        // A rewritten note invalidates its entry (size changed) and the stale body is
-        // never served again.
+        // The linear fallback still keeps its mtime/size body-cache semantics.
+        let unreadable = s.ensure_body_cache();
+        assert_eq!(s.body_cache.len(), 2);
+        assert_eq!(s.search_bodies("alpha", 100, &unreadable, None, None).len(), 1);
+
+        // A rewritten note is re-read (index and cache) and the stale body is never
+        // served again.
         fs::write(vault_dir.join("a.md"), "gamma new content\n").unwrap();
         s.search.query = TextEdit::new("gamma");
         s.refresh_search();
@@ -9932,6 +10022,11 @@ mod ui_robust_tests {
         s.search.query = TextEdit::new("alpha");
         s.refresh_search();
         assert!(s.search.body_hits.is_empty(), "stale body must not be served");
+        let unreadable = s.ensure_body_cache();
+        assert!(
+            s.search_bodies("alpha", 100, &unreadable, None, None).is_empty(),
+            "stale body must not be served by the linear path either"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -12785,6 +12880,7 @@ mod vault_switcher_tests {
         s.search.query = TextEdit::new("紫水晶");
         s.refresh_search();
         assert_eq!(s.search.body_hits.len(), 1);
+        let _ = s.ensure_body_cache();
         assert!(!s.body_cache.is_empty());
         let stale_preview = preview_key("a.md", 1, 800, true, "# A");
         s.preview_cache.borrow_mut().insert(stale_preview.clone(), "# A".into(), rune::el());
@@ -13525,6 +13621,49 @@ mod v040_state_tests {
         assert!(s.remove_saved_view(&id));
         assert!(s.saved_views().is_empty());
         assert!(crate::views::ViewsStore::load(&vault_dir).unwrap().views().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // The index only narrows the candidate bodies; the exact matcher still decides.
+    // Both paths must return byte-identical view results.
+    #[test]
+    fn view_results_narrowed_by_index_match_the_full_scan() {
+        let (root, mut s) = state_with_vault("views-narrow");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("body.md"), "alpha beta both\n").unwrap();
+        fs::write(vault_dir.join("alpha title beta.md"), "unrelated body\n").unwrap();
+        fs::write(vault_dir.join("alpha-only.md"), "alpha only\n").unwrap();
+        fs::write(vault_dir.join("tagged.md"), "---\ntags: [proj]\n---\nalpha beta\n").unwrap();
+        s.refresh_vault();
+
+        let full_scan = |s: &mut AppState, view: crate::views::View| {
+            let v = s.vault.as_ref().unwrap();
+            let mut bodies: Vec<(String, String)> = Vec::new();
+            for n in &v.notes {
+                if let Ok(c) = vault::read_note(&v.root, &n.rel) {
+                    bodies.push((n.rel.clone(), vault::split_frontmatter(&c).1.to_string()));
+                }
+            }
+            let borrowed: Vec<(&str, &str)> =
+                bodies.iter().map(|(r, b)| (r.as_str(), b.as_str())).collect();
+            crate::views::apply_view_borrowed(
+                &crate::views::ViewSpec::User(view),
+                &v.notes,
+                &borrowed,
+                SAVED_VIEW_RESULT_LIMIT,
+            )
+        };
+
+        let id = s.add_saved_view("两词", "alpha beta", None, None).expect("added");
+        let view = s.saved_views().iter().find(|v| v.id == id).unwrap().clone();
+        let got = s.view_results(&id);
+        assert_eq!(got, full_scan(&mut s, view), "index prefilter must not change results");
+
+        // Tag filters skip the narrowing path; results still come from the same matcher.
+        let id = s.add_saved_view("带标签", "alpha", None, Some(vec!["proj".into()])).expect("added");
+        let view = s.saved_views().iter().find(|v| v.id == id).unwrap().clone();
+        let got = s.view_results(&id);
+        assert_eq!(got, full_scan(&mut s, view));
         let _ = fs::remove_dir_all(&root);
     }
 

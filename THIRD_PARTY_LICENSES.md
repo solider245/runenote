@@ -16,15 +16,17 @@ The `License` column is the verbatim SPDX expression from each crate's `Cargo.to
 ## Summary
 
 - Root crate: `runenote 0.5.1`
-- Third-party crates: **169**
-- Distinct license expressions: 17
+- Third-party crates: **183**
+- Distinct license expressions: 19
 
 | License expression | Crates |
 |---|---:|
-| MIT OR Apache-2.0 | 67 |
-| MIT | 63 |
+| MIT OR Apache-2.0 | 73 |
+| MIT | 65 |
 | Unicode-3.0 | 18 |
 | Apache-2.0 OR MIT | 6 |
+| MIT/Apache-2.0 | 4 |
+| BSD-2-Clause OR Apache-2.0 OR MIT | 2 |
 | CDLA-Permissive-2.0 | 2 |
 | ISC | 2 |
 | (MIT OR Apache-2.0) AND Unicode-3.0 | 1 |
@@ -34,8 +36,8 @@ The `License` column is the verbatim SPDX expression from each crate's `Cargo.to
 | BSD-3-Clause | 1 |
 | MIT AND BSD-3-Clause | 1 |
 | MIT AND OFL-1.1 | 1 |
+| MIT OR Apache-2.0 OR LGPL-2.1-or-later | 1 |
 | MIT OR Apache-2.0 OR Zlib | 1 |
-| MIT/Apache-2.0 | 1 |
 | Unlicense OR MIT | 1 |
 | Zlib OR Apache-2.0 OR MIT | 1 |
 
@@ -47,9 +49,11 @@ Git dependencies (pinned, not from crates.io):
 
 | Crate | Version | License | Source |
 |---|---|---|---|
+| `ahash` | 0.8.17 | MIT OR Apache-2.0 | crates.io |
 | `android_system_properties` | 0.1.7 | MIT OR Apache-2.0 | crates.io |
 | `autocfg` | 1.5.2 | Apache-2.0 OR MIT | crates.io |
 | `base64` | 0.22.1 | MIT OR Apache-2.0 | crates.io |
+| `bitflags` | 2.13.2 | MIT OR Apache-2.0 | crates.io |
 | `block-buffer` | 0.10.4 | MIT OR Apache-2.0 | crates.io |
 | `bumpalo` | 3.20.4 | MIT OR Apache-2.0 | crates.io |
 | `bytemuck` | 1.25.2 | Zlib OR Apache-2.0 OR MIT | crates.io |
@@ -61,6 +65,8 @@ Git dependencies (pinned, not from crates.io):
 | `crypto-common` | 0.1.7 | MIT OR Apache-2.0 | crates.io |
 | `digest` | 0.10.7 | MIT OR Apache-2.0 | crates.io |
 | `displaydoc` | 0.2.7 | MIT OR Apache-2.0 | crates.io |
+| `fallible-iterator` | 0.3.0 | MIT/Apache-2.0 | crates.io |
+| `fallible-streaming-iterator` | 0.1.9 | MIT/Apache-2.0 | crates.io |
 | `find-msvc-tools` | 0.1.18 | MIT OR Apache-2.0 | crates.io |
 | `form_urlencoded` | 1.2.3 | MIT OR Apache-2.0 | crates.io |
 | `futures-core` | 0.3.34 | MIT OR Apache-2.0 | crates.io |
@@ -68,6 +74,9 @@ Git dependencies (pinned, not from crates.io):
 | `futures-util` | 0.3.34 | MIT OR Apache-2.0 | crates.io |
 | `generic-array` | 0.14.7 | MIT | crates.io |
 | `getrandom` | 0.2.17 | MIT OR Apache-2.0 | crates.io |
+| `getrandom` | 0.4.4 | MIT OR Apache-2.0 | crates.io |
+| `hashbrown` | 0.14.5 | MIT OR Apache-2.0 | crates.io |
+| `hashlink` | 0.9.1 | MIT OR Apache-2.0 | crates.io |
 | `hmac` | 0.12.1 | MIT OR Apache-2.0 | crates.io |
 | `iana-time-zone` | 0.1.65 | MIT OR Apache-2.0 | crates.io |
 | `iana-time-zone-haiku` | 0.1.2 | MIT OR Apache-2.0 | crates.io |
@@ -83,6 +92,7 @@ Git dependencies (pinned, not from crates.io):
 | `itoa` | 1.0.19 | MIT OR Apache-2.0 | crates.io |
 | `js-sys` | 0.3.107 | MIT OR Apache-2.0 | crates.io |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 | crates.io |
+| `libsqlite3-sys` | 0.30.1 | MIT | crates.io |
 | `litemap` | 0.8.3 | Unicode-3.0 | crates.io |
 | `log` | 0.4.35 | MIT OR Apache-2.0 | crates.io |
 | `memchr` | 2.8.4 | Unlicense OR MIT | crates.io |
@@ -90,10 +100,12 @@ Git dependencies (pinned, not from crates.io):
 | `once_cell` | 1.21.4 | MIT OR Apache-2.0 | crates.io |
 | `percent-encoding` | 2.3.2 | MIT OR Apache-2.0 | crates.io |
 | `pin-project-lite` | 0.2.19 | Apache-2.0 OR MIT | crates.io |
+| `pkg-config` | 0.3.34 | MIT OR Apache-2.0 | crates.io |
 | `potential_utf` | 0.1.6 | Unicode-3.0 | crates.io |
 | `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 | crates.io |
 | `procwatch` | 0.1.0 | MIT | git anomalyco/rune @ 6751b5f |
 | `quote` | 1.0.47 | MIT OR Apache-2.0 | crates.io |
+| `r-efi` | 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | crates.io |
 | `raw-window-handle` | 0.6.2 | MIT OR Apache-2.0 OR Zlib | crates.io |
 | `ring` | 0.17.14 | Apache-2.0 AND ISC | crates.io |
 | `rune` | 0.0.1 | MIT | git anomalyco/rune @ 6751b5f |
@@ -156,6 +168,7 @@ Git dependencies (pinned, not from crates.io):
 | `rune-window` | 0.0.1 | MIT | git anomalyco/rune @ 6751b5f |
 | `rune-x11` | 0.0.1 | MIT | git anomalyco/rune @ 6751b5f |
 | `rune-xkb` | 0.1.0 | MIT | git anomalyco/rune @ 6751b5f |
+| `rusqlite` | 0.32.1 | MIT | crates.io |
 | `rustls` | 0.23.49 | Apache-2.0 OR ISC OR MIT | crates.io |
 | `rustls-pki-types` | 1.16.0 | MIT OR Apache-2.0 | crates.io |
 | `rustls-webpki` | 0.103.17 | ISC | crates.io |
@@ -181,6 +194,7 @@ Git dependencies (pinned, not from crates.io):
 | `url` | 2.5.9 | MIT OR Apache-2.0 | crates.io |
 | `utf8_iter` | 1.1.0 | Apache-2.0 OR MIT | crates.io |
 | `utf_types` | 1.0.0 | Apache-2.0 OR MIT | crates.io |
+| `vcpkg` | 0.2.15 | MIT/Apache-2.0 | crates.io |
 | `version_check` | 0.9.5 | MIT/Apache-2.0 | crates.io |
 | `wasi` | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | crates.io |
 | `wasm-bindgen` | 0.2.130 | MIT OR Apache-2.0 | crates.io |
@@ -209,6 +223,8 @@ Git dependencies (pinned, not from crates.io):
 | `writeable` | 0.6.4 | Unicode-3.0 | crates.io |
 | `yoke` | 0.8.4 | Unicode-3.0 | crates.io |
 | `yoke-derive` | 0.8.4 | Unicode-3.0 | crates.io |
+| `zerocopy` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | crates.io |
+| `zerocopy-derive` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | crates.io |
 | `zerofrom` | 0.1.8 | Unicode-3.0 | crates.io |
 | `zerofrom-derive` | 0.1.8 | Unicode-3.0 | crates.io |
 | `zeroize` | 1.9.2 | Apache-2.0 OR MIT | crates.io |

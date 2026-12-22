@@ -140,7 +140,7 @@ pub fn body_searchable(len: usize) -> bool {
 }
 
 /// Split a body query into whitespace-separated terms (all must match: AND).
-fn query_terms(query: &str) -> Vec<String> {
+pub(crate) fn query_terms(query: &str) -> Vec<String> {
     query.split_whitespace().map(|t| t.to_lowercase()).filter(|t| !t.is_empty()).collect()
 }
 
@@ -367,7 +367,7 @@ where
 }
 
 /// Clamp a snippet to ~120 chars, centred on the first query term so the match stays visible.
-fn make_snippet(line: &str, term: &str) -> String {
+pub(crate) fn make_snippet(line: &str, term: &str) -> String {
     let trimmed = line.trim();
     let chars: Vec<char> = trimmed.chars().collect();
     if chars.len() <= 120 {
