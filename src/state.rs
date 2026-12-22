@@ -2741,6 +2741,8 @@ pub struct LinkBuildOutcome {
     pub notes: usize,
     pub bodies: usize,
     pub error: Option<String>,
+    /// One-line link-cache report (reused/recomputed/timings).
+    pub cache: Option<String>,
 }
 
 /// Sidebar 「视图」 create/edit form (v0.5.2 views-ui lane). UI-only scratch state:
@@ -3436,6 +3438,9 @@ impl AppState {
         // v0.4.0: the link graph, the saved views and the embedding index all belong to
         // the vault that was just installed.
         self.clear_links();
+        // Warm the links panel from the persisted graph (no body reads when the
+        // cache is fully valid); a stale cache is left for `ensure_links`.
+        self.preload_links_cache();
         self.load_views_for_vault();
         self.reset_embed_index_for_vault();
         self.record_scan(summary);
@@ -3841,7 +3846,9 @@ impl AppState {
     /// Read (or reuse cached) parsed note bodies as owned pairs. Cache entries are keyed
     /// by rel path and validated against file mtime + size, so only changed notes hit disk.
     /// Search borrows the cache directly via [`Self::ensure_body_cache`]; this owned form
-    /// is kept for callers that need `&[(String, String)]` (backlinks).
+    /// is kept for the legacy backlink helper (tests only now that the link graph
+    /// is fed by the persistent cache).
+    #[cfg(test)]
     fn cached_bodies(&mut self) -> Vec<(String, String)> {
         let unreadable = self.ensure_body_cache();
         let Some(v) = &self.vault else { return Vec::new() };
@@ -7959,6 +7966,43 @@ pub fn embed_index_dir(app_dir: &Path, vault_root: &Path) -> PathBuf {
     app_dir.join(EMBED_INDEX_DIR).join(vault_index_key(vault_root))
 }
 
+/// v0.6: `app_dir/link-cache/<vault-key>/` — persistent incremental link-graph
+/// cache (one entry per note). Derived data: never synced, safe to delete.
+pub const LINK_CACHE_DIR: &str = "link-cache";
+
+pub fn link_cache_dir(app_dir: &Path, vault_root: &Path) -> PathBuf {
+    app_dir
+        .join(LINK_CACHE_DIR)
+        .join(vault_index_key(vault_root))
+}
+
+/// Refresh mtimes for notes written recently (or with unknown mtime) before the
+/// link cache validates entries. A just-saved note may still carry the mtime of
+/// the last scan in `vault.notes`; trusting it would reuse a stale entry.
+fn links_notes_with_fresh_mtimes(root: &Path, notes: &[NoteMeta]) -> Vec<NoteMeta> {
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut out = notes.to_vec();
+    for note in &mut out {
+        if note.mtime > 0
+            && now_ns.saturating_sub(note.mtime) > AppState::BODY_CACHE_RECENT_NS
+        {
+            continue;
+        }
+        if let Ok(meta) = std::fs::metadata(root.join(&note.rel)) {
+            note.mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+        }
+    }
+    out
+}
+
 /// Cheap content fingerprint of one file (mtime + size), used to detect external edits
 /// to `layouts.json` on focus without re-parsing it every time.
 fn file_signature(path: &Path) -> u64 {
@@ -8190,20 +8234,80 @@ impl AppState {
             return false;
         }
         let started = std::time::Instant::now();
-        let bodies = self.cached_bodies();
-        let notes = self.vault.as_ref().map(|v| v.notes.clone()).unwrap_or_default();
-        self.link_graph = Some(crate::links::LinkGraph::build(&notes, &bodies));
+        let notes = {
+            let raw = self.vault.as_ref().map(|v| v.notes.clone()).unwrap_or_default();
+            links_notes_with_fresh_mtimes(&root, &raw)
+        };
+        let cache_dir = link_cache_dir(&self.app_dir, &root);
+        let mtimes: std::collections::HashMap<String, u128> =
+            notes.iter().map(|n| (n.rel.clone(), n.mtime)).collect();
+        // The cache only asks for bodies of new/changed notes; reuse the body
+        // cache for those and read the rest from disk without warming it whole.
+        let (graph, report) = {
+            let body_cache = &mut self.body_cache;
+            let mut read = |rel: &str| -> Option<String> {
+                if let Some(entry) = body_cache.get(rel) {
+                    let mtime_ok =
+                        mtimes.get(rel).is_none_or(|&mtime| mtime == 0 || entry.mtime_ns == mtime);
+                    if mtime_ok {
+                        return Some(entry.body.clone());
+                    }
+                }
+                let content = crate::vault::read_note(&root, rel).ok()?;
+                let meta = std::fs::metadata(root.join(rel)).ok();
+                let mtime_ns = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let (_, body) = crate::vault::split_frontmatter(&content);
+                body_cache.insert(
+                    rel.to_string(),
+                    BodyCacheEntry { mtime_ns, len, body: body.clone() },
+                );
+                Some(body)
+            };
+            crate::links::links_cache::build_with_cache(&notes, &cache_dir, Some(sig), &mut read)
+        };
+        self.link_graph = Some(graph);
         self.link_graph_sig = Some(sig);
         self.link_graph_ms = started.elapsed().as_millis();
         self.link_build_error = None;
         let notes_len = self.link_graph.as_ref().map(|g| g.len()).unwrap_or(0);
         self.ui_log(&format!(
-            "链接图重建: notes={} bodies={} ms={}",
+            "链接图重建: notes={} {} ms={}",
             notes_len,
-            bodies.len(),
+            report.summary(),
             self.link_graph_ms
         ));
         true
+    }
+
+    /// Load the persisted link graph at vault-install time, before anything asks
+    /// for the links panel. Only a fully trustworthy cache is used; otherwise this
+    /// is a no-op and [`Self::ensure_links`] takes the incremental/full path later.
+    fn preload_links_cache(&mut self) {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        let notes = {
+            let raw = self.vault.as_ref().map(|v| v.notes.clone()).unwrap_or_default();
+            links_notes_with_fresh_mtimes(&root, &raw)
+        };
+        let sig = self.vault_sig.unwrap_or_else(|| scan_signature(&root));
+        let dir = link_cache_dir(&self.app_dir, &root);
+        if let Some((graph, report)) =
+            crate::links::links_cache::preload_cached_graph(&notes, &dir, Some(sig))
+        {
+            self.link_graph = Some(graph);
+            self.link_graph_sig = Some(sig);
+            self.link_graph_ms = report.load_ms;
+            self.ui_log(&format!(
+                "链接图缓存预载: notes={} ms={}",
+                notes.len(),
+                report.load_ms
+            ));
+        }
     }
 
     /// Force a rebuild now (the links panel's 「刷新」).
@@ -8229,7 +8333,10 @@ impl AppState {
         if self.link_building {
             return false;
         }
-        let notes = self.vault.as_ref().map(|v| v.notes.clone()).unwrap_or_default();
+        let notes = {
+            let raw = self.vault.as_ref().map(|v| v.notes.clone()).unwrap_or_default();
+            links_notes_with_fresh_mtimes(&root, &raw)
+        };
         if notes.len() <= 64 {
             return self.ensure_links();
         }
@@ -8239,37 +8346,42 @@ impl AppState {
         self.link_build_error = None;
         let generation = self.link_build_generation;
         let total = notes.len();
+        let app_dir = self.app_dir.clone();
         self.ui_log(&format!("链接图后台构建开始: notes={total}"));
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
-            let mut bodies: Vec<(String, String)> = Vec::with_capacity(notes.len());
+            let cache_dir = link_cache_dir(&app_dir, &root);
             let mut error: Option<String> = None;
-            for (i, note) in notes.iter().enumerate() {
-                match crate::vault::read_note(&root, &note.rel) {
-                    Ok(body) => bodies.push((note.rel.clone(), body)),
-                    Err(e) => {
-                        if error.is_none() {
-                            error = Some(format!("读取 .md 失败 {}: {e}", note.rel));
-                        }
-                    }
-                }
+            let mut reads = 0usize;
+            let mut read = |rel: &str| -> Option<String> {
                 // v0.5 (#2): yield every `LINKS_BUILD_YIELD_EVERY` notes so a background
                 // build over 8k SMB files does not monopolize I/O while the user is
-                // opening a note. 8126 notes ≈ 63 × 2ms ≈ 126ms extra, far below the
-                // ~46s the build itself takes; the outcome is unchanged.
-                if (i + 1) % LINKS_BUILD_YIELD_EVERY == 0 {
+                // opening a note.
+                if reads > 0 && reads % LINKS_BUILD_YIELD_EVERY == 0 {
                     std::thread::sleep(std::time::Duration::from_millis(LINKS_BUILD_YIELD_MS));
                 }
-            }
-            let graph = crate::links::LinkGraph::build(&notes, &bodies);
+                reads += 1;
+                match crate::vault::read_note(&root, rel) {
+                    Ok(content) => Some(crate::vault::split_frontmatter(&content).1),
+                    Err(e) => {
+                        if error.is_none() {
+                            error = Some(format!("读取 .md 失败 {rel}: {e}"));
+                        }
+                        None
+                    }
+                }
+            };
+            let (graph, report) =
+                crate::links::links_cache::build_with_cache(&notes, &cache_dir, Some(sig), &mut read);
             let outcome = LinkBuildOutcome {
                 graph: Some(graph),
                 sig,
                 generation,
                 elapsed_ms: started.elapsed().as_millis(),
                 notes: notes.len(),
-                bodies: bodies.len(),
+                bodies: report.reused + report.recomputed,
                 error,
+                cache: Some(report.summary()),
             };
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(outcome);
@@ -8328,6 +8440,9 @@ impl AppState {
                 .map(|e| format!(" err={e}"))
                 .unwrap_or_default()
         ));
+        if let Some(cache) = outcome.cache {
+            self.ui_log(&format!("链接图后台重建缓存: {cache}"));
+        }
         true
     }
 
@@ -9637,6 +9752,25 @@ mod ui_robust_tests {
         assert!(!s.link_building, "background build finishes");
         assert!(s.link_graph.is_some(), "poll installs the graph");
         assert_eq!(s.link_graph_sig, s.vault_sig, "graph matches the current vault");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v0.6 links-cache: a restart reuses the persisted graph (preloaded during the
+    // vault scan) and `ensure_links` does not rebuild it.
+    #[test]
+    fn link_cache_survives_a_restart_and_preloads_at_vault_install() {
+        let (root, mut s) = link_vault("links-cache-restart");
+        s.clear_links();
+        assert!(s.ensure_links());
+        let before = s.link_graph.as_ref().unwrap().links_for_current("n05.md");
+        drop(s);
+
+        let mut s2 = AppState::setup(root.join("app"), Some(root.join("vault")));
+        assert!(s2.link_graph.is_some(), "cache is preloaded by the vault scan");
+        assert_eq!(s2.link_graph_sig, s2.vault_sig);
+        let after = s2.link_graph.as_ref().unwrap().links_for_current("n05.md");
+        assert_eq!(before, after);
+        assert!(!s2.ensure_links(), "preloaded graph is already fresh");
         let _ = fs::remove_dir_all(&root);
     }
 

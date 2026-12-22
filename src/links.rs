@@ -55,6 +55,9 @@ type CharMap<V> = HashMap<char, V, BuildHasherDefault<CharHasher>>;
 
 use crate::vault::NoteMeta;
 
+#[path = "links_cache.rs"]
+pub mod links_cache;
+
 /// Hard cap for unlinked mentions kept per note (UI safety).
 pub const MAX_MENTIONS: usize = 50;
 /// Hard cap for backlinks kept per note (UI safety).
@@ -71,7 +74,7 @@ pub const MIN_ASCII_NAME_CHARS: usize = 3;
 pub const MIN_CJK_NAME_CHARS: usize = 2;
 
 /// Where an outgoing link came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum LinkKind {
     /// `[[target]]`, `[[target|alias]]` or `[[target#heading]]`.
     Wiki,
@@ -80,7 +83,9 @@ pub enum LinkKind {
 }
 
 /// One outgoing link of a note, in first-occurrence order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub struct OutgoingLink {
     /// Target as written (wiki target without alias/anchor) or the normalized
     /// vault-relative path for Markdown links.
@@ -210,12 +215,37 @@ pub fn build_link_graph(notes: &[NoteMeta], bodies: &[(String, String)]) -> Link
     LinkGraph::build(notes, bodies)
 }
 
-impl LinkGraph {
-    /// Index `notes` and their bodies. Body entries are deduped by rel path
-    /// (first wins) and body-only rels are added as synthetic notes, so the
-    /// graph is still usable when the notes list is partial.
-    pub fn build(notes: &[NoteMeta], bodies: &[(String, String)]) -> Self {
-        // Normalize notes by rel path (case-insensitive, like the vault scan).
+/// Per-note indexing context: normalized notes, aliases, resolver maps and the
+/// mention automaton. Shared by the full build and the incremental cache
+/// (`links::links_cache`) so both produce byte-identical results.
+struct ScanContext {
+    metas: Vec<NoteMeta>,
+    aliases: Vec<Vec<String>>,
+    by_rel: HashMap<String, usize>,
+    by_title: HashMap<String, usize>,
+    trie: NameTrie,
+}
+
+/// One note's contribution to the graph, before the global backlink/mention
+/// merge (cross-note dedupe and caps happen in [`assemble`]).
+struct NoteScan {
+    idx: usize,
+    rel: String,
+    title: String,
+    aliases: Vec<String>,
+    outgoing: Vec<OutgoingLink>,
+    /// `(target index, line, snippet)` in first-occurrence order.
+    backlinks: Vec<(usize, usize, String)>,
+    /// `(target index, line, snippet, matched name)`.
+    mentions: Vec<(usize, usize, String, String)>,
+}
+
+impl ScanContext {
+    /// Normalize notes and bodies exactly like the full build always did:
+    /// notes deduped by lowercase rel (first wins), bodies deduped (first wins),
+    /// body-only rels become synthetic notes, and the indexing order is sorted
+    /// by rel path (deterministic mention caps).
+    fn prepare(notes: &[NoteMeta], bodies: &[(String, String)]) -> (Self, Vec<(usize, usize)>) {
         let mut metas: Vec<NoteMeta> = Vec::new();
         let mut by_rel_lower: HashMap<String, usize> = HashMap::new();
         for note in notes {
@@ -226,11 +256,9 @@ impl LinkGraph {
             }
         }
 
-        // Dedupe bodies and add body-only notes; keep the body order stable
-        // afterwards by sorting on rel path (deterministic mention caps).
-        let mut ordered: Vec<(usize, &str)> = Vec::new();
+        let mut ordered: Vec<(usize, usize)> = Vec::new();
         let mut seen_bodies: HashSet<String> = HashSet::new();
-        for (rel, body) in bodies {
+        for (body_idx, (rel, _)) in bodies.iter().enumerate() {
             let key = rel.to_lowercase();
             if !seen_bodies.insert(key.clone()) {
                 continue;
@@ -244,10 +272,24 @@ impl LinkGraph {
                     idx
                 }
             };
-            ordered.push((idx, body.as_str()));
+            ordered.push((idx, body_idx));
         }
         ordered.sort_by(|a, b| metas[a.0].rel.cmp(&metas[b.0].rel));
 
+        // Frontmatter aliases per note (first body entry wins). The prefix is
+        // only borrowed: indexing must not copy each body twice.
+        let mut aliases: Vec<Vec<String>> = vec![Vec::new(); metas.len()];
+        for &(idx, body_idx) in &ordered {
+            let body = &bodies[body_idx].1;
+            let fm_len = frontmatter_len(body);
+            aliases[idx] = parse_aliases_prefix(&body[..fm_len]);
+        }
+
+        (Self::from_parts(metas, aliases), ordered)
+    }
+
+    /// Resolver maps + mention automaton for an already-normalized note list.
+    fn from_parts(metas: Vec<NoteMeta>, aliases: Vec<Vec<String>>) -> Self {
         let mut by_rel: HashMap<String, usize> = HashMap::new();
         let mut by_title: HashMap<String, usize> = HashMap::new();
         for (idx, note) in metas.iter().enumerate() {
@@ -258,16 +300,6 @@ impl LinkGraph {
                 .to_lowercase();
             by_rel.entry(rel_key).or_insert(idx);
             by_title.entry(note.title.to_lowercase()).or_insert(idx);
-        }
-
-        // Frontmatter aliases per note (first body entry wins). The prefix is
-        // only borrowed: indexing must not copy each body twice.
-        let mut aliases: Vec<Vec<String>> = vec![Vec::new(); metas.len()];
-        let mut frontmatter_lens: Vec<usize> = Vec::with_capacity(ordered.len());
-        for &(idx, body) in &ordered {
-            let fm_len = frontmatter_len(body);
-            frontmatter_lens.push(fm_len);
-            aliases[idx] = parse_aliases_prefix(&body[..fm_len]);
         }
 
         let mut trie = NameTrie::default();
@@ -286,148 +318,222 @@ impl LinkGraph {
         }
         trie.finish();
 
-        let note_count = metas.len();
-        let mut graph = Self {
-            notes: metas,
+        Self {
+            metas,
             aliases,
-            outgoing: vec![Vec::new(); note_count],
-            backlinks: vec![Vec::new(); note_count],
-            mentions: vec![Vec::new(); note_count],
             by_rel,
             by_title,
-        };
+            trie,
+        }
+    }
 
-        let mut backlink_seen: HashSet<(usize, usize)> = HashSet::new();
-        let mut mention_counts: Vec<usize> = vec![0; note_count];
+    fn resolve_target(&self, target: &str) -> Option<usize> {
+        resolve_in(&self.by_rel, &self.by_title, target)
+    }
+
+    /// Index one note. Mentions are emitted uncapped: the global per-target cap
+    /// is applied later by [`assemble`] in source order, which yields exactly
+    /// the same survivors as capping during the scan.
+    fn scan(&self, src: usize, body: &str) -> NoteScan {
+        let src_rel = self.metas[src].rel.clone();
+        let src_title = self.metas[src].title.clone();
+        let mut outgoing: Vec<OutgoingLink> = Vec::new();
+        let mut backlinks: Vec<(usize, usize, String)> = Vec::new();
+        let mut mentions: Vec<(usize, usize, String, String)> = Vec::new();
+        let mut outgoing_seen: HashSet<String> = HashSet::new();
+        let mut backlink_seen: HashSet<usize> = HashSet::new();
+        let fm_len = frontmatter_len(body);
+        let frontmatter_lines = body[..fm_len].lines().count();
+        let mut fence: Option<&str> = None;
         // Reused across every line to avoid millions of tiny HashMap allocations.
         let mut line_mentions: HashMap<usize, (usize, usize, usize)> = HashMap::new();
 
-        for (&(src, body), &fm_len) in ordered.iter().zip(&frontmatter_lens) {
-            let src_rel = graph.notes[src].rel.clone();
-            let src_title = graph.notes[src].title.clone();
-            let mut outgoing_seen: HashSet<String> = HashSet::new();
-            let frontmatter_lines = body[..fm_len].lines().count();
-            let mut fence: Option<&str> = None;
-
-            // Skip the frontmatter by slicing, not by copying it out first.
-            for (line_idx, line) in body[fm_len..].lines().enumerate() {
-                let line_no = frontmatter_lines + line_idx + 1;
-                let trimmed = line.trim_start();
-                if let Some(marker) = fence {
-                    if trimmed.starts_with(marker) {
-                        fence = None;
-                    }
-                    continue;
+        // Skip the frontmatter by slicing, not by copying it out first.
+        for (line_idx, line) in body[fm_len..].lines().enumerate() {
+            let line_no = frontmatter_lines + line_idx + 1;
+            let trimmed = line.trim_start();
+            if let Some(marker) = fence {
+                if trimmed.starts_with(marker) {
+                    fence = None;
                 }
-                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                    fence = Some(if trimmed.starts_with("```") {
-                        "```"
-                    } else {
-                        "~~~"
-                    });
-                    continue;
-                }
-                let mut line_targets: Option<HashSet<usize>> = None;
-
-                // Most lines contain no links at all: skip all parser/vec work.
-                if line.contains("[[") || line.contains("](") {
-                    for parsed in parse_links_in_line(line, &src_rel) {
-                        let resolved_idx = graph.resolve_target(&parsed.target);
-                        let resolved_rel = resolved_idx.map(|idx| graph.notes[idx].rel.clone());
-                        let key = match &resolved_rel {
-                            Some(rel) => format!("r:{}", rel.to_lowercase()),
-                            None => format!("m:{}", parsed.target.to_lowercase()),
-                        };
-                        if outgoing_seen.insert(key) {
-                            graph.outgoing[src].push(OutgoingLink {
-                                target: parsed.target,
-                                display: parsed.display,
-                                kind: parsed.kind,
-                                resolved: resolved_rel,
-                                line: line_no,
-                            });
-                        }
-                        if let Some(idx) = resolved_idx {
-                            line_targets.get_or_insert_with(HashSet::new).insert(idx);
-                            if idx != src && backlink_seen.insert((idx, src)) {
-                                graph.backlinks[idx].push(Backlink {
-                                    rel: src_rel.clone(),
-                                    title: src_title.clone(),
-                                    line: line_no,
-                                    snippet: snippet(line, SNIPPET_MAX_CHARS),
-                                });
-                            }
-                        }
-                    }
-                }
-
-                // Unlinked mentions: one trie walk per line, then filter.
-                // Borrow the line unless it actually contains uppercase characters,
-                // so the common no-allocation path avoids a String per line.
-                let needs_lower = if line.is_ascii() {
-                    line.bytes().any(|b| b.is_ascii_uppercase())
+                continue;
+            }
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                fence = Some(if trimmed.starts_with("```") {
+                    "```"
                 } else {
-                    line.chars().any(char::is_uppercase)
-                };
-                let lower: Cow<'_, str> = if needs_lower {
-                    Cow::Owned(line.to_lowercase())
-                } else {
-                    Cow::Borrowed(line)
-                };
-                line_mentions.clear();
-                trie.matches_in_line(&lower, &mut line_mentions);
-                if !line_mentions.is_empty() {
-                    // Inline-code spans are computed once per line (only when the
-                    // line actually has a backtick) instead of rescanning the line
-                    // prefix for every match.
-                    let code_ranges = if lower.contains('`') {
-                        inline_code_ranges(&lower)
-                    } else {
-                        Vec::new()
+                    "~~~"
+                });
+                continue;
+            }
+            let mut line_targets: Option<HashSet<usize>> = None;
+
+            // Most lines contain no links at all: skip all parser/vec work.
+            if line.contains("[[") || line.contains("](") {
+                for parsed in parse_links_in_line(line, &src_rel) {
+                    let resolved_idx = self.resolve_target(&parsed.target);
+                    let resolved_rel = resolved_idx.map(|idx| self.metas[idx].rel.clone());
+                    let key = match &resolved_rel {
+                        Some(rel) => format!("r:{}", rel.to_lowercase()),
+                        None => format!("m:{}", parsed.target.to_lowercase()),
                     };
-                    for (idx, (start, _, name_idx)) in line_mentions.drain() {
-                        if idx == src
-                            || line_targets
-                                .as_ref()
-                                .is_some_and(|targets| targets.contains(&idx))
-                        {
-                            continue;
-                        }
-                        if mention_counts[idx] >= MAX_MENTIONS
-                            || (!code_ranges.is_empty()
-                                && code_ranges
-                                    .iter()
-                                    .any(|&(open, close)| start >= open && start < close))
-                        {
-                            continue;
-                        }
-                        mention_counts[idx] += 1;
-                        graph.mentions[idx].push(Mention {
-                            rel: src_rel.clone(),
-                            title: src_title.clone(),
+                    if outgoing_seen.insert(key) {
+                        outgoing.push(OutgoingLink {
+                            target: parsed.target,
+                            display: parsed.display,
+                            kind: parsed.kind,
+                            resolved: resolved_rel,
                             line: line_no,
-                            snippet: snippet(line, SNIPPET_MAX_CHARS),
-                            matched: trie.name(name_idx).to_string(),
                         });
                     }
+                    if let Some(idx) = resolved_idx {
+                        line_targets.get_or_insert_with(HashSet::new).insert(idx);
+                        if idx != src && backlink_seen.insert(idx) {
+                            backlinks.push((idx, line_no, snippet(line, SNIPPET_MAX_CHARS)));
+                        }
+                    }
+                }
+            }
+
+            // Unlinked mentions: one trie walk per line, then filter.
+            // Borrow the line unless it actually contains uppercase characters,
+            // so the common no-allocation path avoids a String per line.
+            let needs_lower = if line.is_ascii() {
+                line.bytes().any(|b| b.is_ascii_uppercase())
+            } else {
+                line.chars().any(char::is_uppercase)
+            };
+            let lower: Cow<'_, str> = if needs_lower {
+                Cow::Owned(line.to_lowercase())
+            } else {
+                Cow::Borrowed(line)
+            };
+            line_mentions.clear();
+            self.trie.matches_in_line(&lower, &mut line_mentions);
+            if !line_mentions.is_empty() {
+                // Inline-code spans are computed once per line (only when the
+                // line actually has a backtick) instead of rescanning the line
+                // prefix for every match.
+                let code_ranges = if lower.contains('`') {
+                    inline_code_ranges(&lower)
+                } else {
+                    Vec::new()
+                };
+                // HashMap iteration order is random; sort so the emitted order
+                // (and therefore the cap survivors) is reproducible across runs.
+                let mut hits: Vec<(usize, (usize, usize, usize))> =
+                    line_mentions.drain().collect();
+                hits.sort_unstable_by_key(|(target, _)| *target);
+                for (idx, (start, _, name_idx)) in hits {
+                    if idx == src
+                        || line_targets
+                            .as_ref()
+                            .is_some_and(|targets| targets.contains(&idx))
+                    {
+                        continue;
+                    }
+                    if !code_ranges.is_empty()
+                        && code_ranges
+                            .iter()
+                            .any(|&(open, close)| start >= open && start < close)
+                    {
+                        continue;
+                    }
+                    mentions.push((
+                        idx,
+                        line_no,
+                        snippet(line, SNIPPET_MAX_CHARS),
+                        self.trie.name(name_idx).to_string(),
+                    ));
                 }
             }
         }
 
-        for list in &mut graph.backlinks {
-            list.sort_by(|a, b| a.rel.cmp(&b.rel).then(a.line.cmp(&b.line)));
-            list.truncate(MAX_BACKLINKS);
+        NoteScan {
+            idx: src,
+            rel: src_rel,
+            title: src_title,
+            aliases: self.aliases[src].clone(),
+            outgoing,
+            backlinks,
+            mentions,
         }
-        for list in &mut graph.mentions {
-            list.sort_by(|a, b| {
-                a.rel
-                    .cmp(&b.rel)
-                    .then(a.line.cmp(&b.line))
-                    .then(a.matched.cmp(&b.matched))
+    }
+}
+
+/// Merge per-note scans into the final graph: outgoing lists concatenate,
+/// backlinks dedupe per `(target, source)` and mentions honour the per-target
+/// cap in source order, then both are sorted and truncated (the historical
+/// full-build behaviour).
+fn assemble(ctx: &ScanContext, scans: Vec<NoteScan>) -> LinkGraph {
+    let note_count = ctx.metas.len();
+    let mut graph = LinkGraph {
+        notes: ctx.metas.clone(),
+        aliases: ctx.aliases.clone(),
+        outgoing: vec![Vec::new(); note_count],
+        backlinks: vec![Vec::new(); note_count],
+        mentions: vec![Vec::new(); note_count],
+        by_rel: ctx.by_rel.clone(),
+        by_title: ctx.by_title.clone(),
+    };
+
+    let mut backlink_seen: HashSet<(usize, usize)> = HashSet::new();
+    let mut mention_counts: Vec<usize> = vec![0; note_count];
+    for scan in scans {
+        let src = scan.idx;
+        graph.outgoing[src].extend(scan.outgoing);
+        for (target, line, snippet) in scan.backlinks {
+            if backlink_seen.insert((target, src)) {
+                graph.backlinks[target].push(Backlink {
+                    rel: scan.rel.clone(),
+                    title: scan.title.clone(),
+                    line,
+                    snippet,
+                });
+            }
+        }
+        for (target, line, snippet, matched) in scan.mentions {
+            if mention_counts[target] >= MAX_MENTIONS {
+                continue;
+            }
+            mention_counts[target] += 1;
+            graph.mentions[target].push(Mention {
+                rel: scan.rel.clone(),
+                title: scan.title.clone(),
+                line,
+                snippet,
+                matched,
             });
-            list.truncate(MAX_MENTIONS);
         }
-        graph
+    }
+
+    for list in &mut graph.backlinks {
+        list.sort_by(|a, b| a.rel.cmp(&b.rel).then(a.line.cmp(&b.line)));
+        list.truncate(MAX_BACKLINKS);
+    }
+    for list in &mut graph.mentions {
+        list.sort_by(|a, b| {
+            a.rel
+                .cmp(&b.rel)
+                .then(a.line.cmp(&b.line))
+                .then(a.matched.cmp(&b.matched))
+        });
+        list.truncate(MAX_MENTIONS);
+    }
+    graph
+}
+
+impl LinkGraph {
+    /// Index `notes` and their bodies. Body entries are deduped by rel path
+    /// (first wins) and body-only rels are added as synthetic notes, so the
+    /// graph is still usable when the notes list is partial.
+    pub fn build(notes: &[NoteMeta], bodies: &[(String, String)]) -> Self {
+        let (ctx, ordered) = ScanContext::prepare(notes, bodies);
+        let scans: Vec<NoteScan> = ordered
+            .iter()
+            .map(|&(idx, body_idx)| ctx.scan(idx, &bodies[body_idx].1))
+            .collect();
+        assemble(&ctx, scans)
     }
 
     pub fn len(&self) -> usize {
@@ -566,17 +672,23 @@ impl LinkGraph {
     }
 
     fn resolve_target(&self, target: &str) -> Option<usize> {
-        let target = target.trim().trim_start_matches("./");
-        if target.is_empty() {
-            return None;
-        }
-        let lower = target.to_lowercase();
-        let key = lower.strip_suffix(".md").unwrap_or(&lower);
-        self.by_rel
-            .get(key)
-            .or_else(|| self.by_title.get(key))
-            .copied()
+        resolve_in(&self.by_rel, &self.by_title, target)
     }
+}
+
+/// Shared target resolution: vault-relative path first, then note title.
+fn resolve_in(
+    by_rel: &HashMap<String, usize>,
+    by_title: &HashMap<String, usize>,
+    target: &str,
+) -> Option<usize> {
+    let target = target.trim().trim_start_matches("./");
+    if target.is_empty() {
+        return None;
+    }
+    let lower = target.to_lowercase();
+    let key = lower.strip_suffix(".md").unwrap_or(&lower);
+    by_rel.get(key).or_else(|| by_title.get(key)).copied()
 }
 
 /// Merge semantic and keyword related-note candidates.
