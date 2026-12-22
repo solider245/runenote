@@ -10,6 +10,7 @@
 - **持久搜索索引（v23 search-index lane）**：新增 SQLite FTS5 持久派生索引（`app_dir/search-index/<vault-key>/`，增量更新 / 损坏自动重建 / 绝不写 vault），正文搜索与虚拟视图过滤命中走索引，语义与线性扫描逐条一致；微基准见 `docs/PLAN-v23-search-index-2026-12-22.md`。
 - 验收（2026-12-22 14:27，大笔记分块编辑后）：`cargo check --bin runenote --tests` 0 warnings；全量 **1105 passed / 10 ignored**；`scripts/run-acceptance.sh` 全绿（454 秒）；`scripts/guardrails.sh` OK。
 - 验收（2026-12-22 13:2x）：`cargo check --bin runenote --tests` 0 warnings；全量 **1101 passed / 10 ignored**；`scripts/run-acceptance.sh` 全绿（691 秒）；`scripts/guardrails.sh` OK；四条 lane（links-cache / vault-cache / open-fast / search-index）已合入 main，文档见 `docs/PLAN-v23-*.md`。
+- **发布（2026-12-22 16:3x）**：tag `v0.6.0`（commit `96ac538`）；Release run `51008675703` success；assets sha Linux `557ea604…` / mac `08776d07…` / Windows `095ab982…`；`check_release_assets.sh 0.6.0` 全过；R2 `runenote-release` 5 对象同步，`latest.json` 回读 sha `6cb21b62…` 一致。Hub 与三端落机未做（待真机实测）。
 
 ## v0.5.1 — 2026-12-22
 

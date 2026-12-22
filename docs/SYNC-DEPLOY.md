@@ -578,3 +578,9 @@ python3 scripts/deploy/hub-rebuild.py --rollback-from /vol2/1000/runenote-hub/hu
 - omarchy / macmini / P16 / wow 均 **0.5.1**（current=0.5.1 / previous=0.5.0；官方 sha 与 `--version` 通过；配置/图标保留；未强杀 GUI）。
 - wow 新 exe 冒烟 5/5 PASS（`SUMMARY|fail=0`）：version / check-note / layout / mcp-observe / mcp-allow-all。
 - 夜间六 lane：vault-index 修复、sync-status 失败可见性/告警、hub-mirror 干净镜像、ai-leftovers 节流/OR 回退、embed-cli、views-ui；全量 **1070 passed / 8 ignored**；acceptance 全绿（495 秒）。
+
+### 8.19 2026-12-22 16:3x 状态（v0.6.0 性能 100x）
+
+- 发布：tag `v0.6.0`（commit `96ac538`）；Release run `51008675703` success；assets sha Linux `557ea60402e720b6fe1425ae522a99076856754537ee3a6d35cac2f71b514349` / mac `08776d07eab89eb0c7d6016fdca128dbc3e31f1cf4640c376e4b7e3742b02e24` / Windows `095ab982cad7909cc81e43de8205495eac05d45553b15831482429f80ecff42a`；`check_release_assets.sh 0.6.0` 全过；R2 `runenote-release` 5 对象同步，`latest.json` 回读 sha `6cb21b62219931d54be6fbfb3eda91221a45422c9bb1292e0609dcbec03fd09d` 一致。
+- 验证：1105 passed / 10 ignored；check 0 warnings；acceptance 全绿（357 秒）；guardrails OK。
+- 未做：Hub 与 omarchy/macmini/P16/wow 落机、三端更新 E2E（等用户真机实测后再做）。

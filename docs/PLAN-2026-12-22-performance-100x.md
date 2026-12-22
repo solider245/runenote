@@ -34,4 +34,5 @@
   - vault-cache：2000 篇 debug 冷扫 **37ms → 热启动 16–22ms**（目标 <200ms，且恢复列表与扫描逐一相等）；后台 rescan 合并变化，缓存不写 vault。
   - open-fast：455KB 笔记预览首帧 **52.1ms 且 deferred=true**（不再在 UI 线程同步解析大预览），≥256KB 暂停自动预览并提供「渲染预览」；body cache 命中只 stat；后台 2 并发预取正文。**遗留**：455KB 编辑首帧在 debug 下仍 ~65s（TextArea 全量 shaping/layout，属于既有编辑路径，需后续单独做虚拟化/分块）。
 - **验收**：`cargo check --bin runenote --tests` 0 warnings；全量 **1101 passed / 10 ignored**；`scripts/run-acceptance.sh` 全绿（691 秒）；`scripts/guardrails.sh` OK。
-- **未做**：v0.6.0 版本 bump/tag/发布未做；SMB 本地 Syncthing 镜像、AI 流式增量渲染、Vault 切换异步化后续可选。
+- **发布**：v0.6.0 已发布（tag `v0.6.0`，commit `96ac538`，Release run `51008675703`；R2 已同步）。
+- **未做（可选）**：SMB 本地 Syncthing 镜像、AI 流式增量渲染、Vault 切换异步化；Hub 与三端落机待真机实测后处理。
