@@ -5,6 +5,7 @@
 - **搜索丝滑（search-smooth lane）**：后台搜索 worker 独占 SQLite 索引（每 vault generation 只同步一次、查询不阻塞 UI、旧结果按 request id 丢弃、LRU 缓存）；短词（1–2 字）查询改 notes 驱动 + 提前退出；侧栏默认只渲染 30 条（显示更多）；`search:` 时间线日志。详见 `docs/PLAN-v061-search-smooth.md`。
 - **搜索索引后台预热（search-warm lane）**：vault 安装/重扫后在启动任务落定后后台预同步当前 generation（首次 v2 重建也不等输入）；保存/重命名/重扫触发防抖增量回温；worker 内 warm 与查询串行合并（同 generation 只同步一次、查询复用预热、切换 vault 丢弃旧 warm），新增 `search: warm` 日志。详见 `docs/PLAN-v062-search-warm.md`。
 - **启动丝滑（startup-smooth lane）**：`startup:` 时间线日志（首帧/cache load/install/link preload/last-note open/rescan merge/snapshot store）；vault 缓存读取解析、链接图预载、git 状态探测、安装后的 `config.json` 写入与重扫快照序列化全部移出/延后 UI 线程（后台线程 + poll，切换 vault 丢弃过期任务，快照仍只写 `app_dir`）。详见 `docs/PLAN-v061-startup-smooth.md`。
+- **启动 I/O 收尾（startup-io lane）**：GUI shell 首帧前的 AI 对话读取与 vault 安装时的 `views.json` 读取改为后台线程 + poll 安装（headless/同步 setup 不变；切换 vault 丢弃过期结果；读盘期间的新会话不被覆盖），冷扫后的快照写盘也改走串行后台队列；`startup:` 时间线补 ai chats / views / snapshot 行。详见 `docs/PLAN-v062-startup-io.md`。
 - 验收（2026-12-22 18:12）：`cargo check --bin runenote --tests` 0 warnings；全量 **1123 passed / 11 ignored**；`scripts/run-acceptance.sh` 全绿（654 秒）；`scripts/guardrails.sh` OK。
 
 ## v0.6.0 — 2026-12-22「性能 100x」
