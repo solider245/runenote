@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.6.1（未发布）
+## v0.6.1 — 2026-12-22
 
 - **搜索丝滑（search-smooth lane）**：后台搜索 worker 独占 SQLite 索引（每 vault generation 只同步一次、查询不阻塞 UI、旧结果按 request id 丢弃、LRU 缓存）；短词（1–2 字）查询改 notes 驱动 + 提前退出；侧栏默认只渲染 30 条（显示更多）；`search:` 时间线日志。详见 `docs/PLAN-v061-search-smooth.md`。
 - **搜索索引后台预热（search-warm lane）**：vault 安装/重扫后在启动任务落定后后台预同步当前 generation（首次 v2 重建也不等输入）；保存/重命名/重扫触发防抖增量回温；worker 内 warm 与查询串行合并（同 generation 只同步一次、查询复用预热、切换 vault 丢弃旧 warm），新增 `search: warm` 日志。详见 `docs/PLAN-v062-search-warm.md`。

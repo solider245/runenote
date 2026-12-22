@@ -1,9 +1,11 @@
-# RuneNote v0.6.0「性能 100x」
+# RuneNote v0.6.1「搜索与启动丝滑」
 
-- **持久搜索索引**：新增 SQLite FTS5 派生索引（`app_dir/search-index/<vault-key>/`），正文搜索与虚拟视图过滤走索引；增量更新、损坏自动重建、绝不写 vault，语义与线性扫描逐条一致。选择性查询微基准 4.2x。
-- **链接图持久增量缓存**：`app_dir/link-cache/<vault-key>/` 按笔记内容 hash 缓存出链/反链/提及，启动预载、只重算变化笔记；2000 篇 full 1.11s → warm 0.30s。
-- **启动元数据缓存**：扫描快照写入 `app_dir/vault-cache/<vault-key>.json`，启动先秒装缓存、后台重扫合并，不再等 SMB 全扫；2000 篇冷扫 37ms → 热启动 16ms。
-- **打开笔记首帧加速**：先出标签/标题/骨架，不在 UI 线程同步渲染大笔记；≥256KB 暂停自动预览；命中 body cache 只 stat；后台限 2 并发预取。
-- **大笔记分块编辑**：≥128KB 自动按 ~3KB 分块，只把当前块交给 TextArea，带「上一块/下一块/跳块」；455KB 编辑首帧 debug 64.7s → 543ms，release **34.2ms**。
-- **验证**：1105 passed / 10 ignored；check 0 warnings；acceptance 全绿（454 秒）；guardrails OK。
-- **已知限制**：分块模式下 undo 历史按块重置、查找/替换只作用于当前块；常见词搜索在索引路径下可能比线性扫描慢（均受 max_hits 限制）；SMB 本地镜像、AI 流式增量渲染、Vault 切换异步化仍是后续可选项。
+- **搜索后台 worker**：搜索索引同步与查询移出 UI 线程，由独立 worker 独占 SQLite 连接；每个 vault generation 只同步一次，打字防抖后异步查询，旧结果按 request id 丢弃，重复查询走 LRU 缓存，输入不再卡顿。
+- **短词搜索优化**：1–2 字查询改 notes 驱动 + 分段提前退出；3 字以上仍走 FTS。8000 篇合成库 debug 基准 1/2/3 字查询 21.9 / 19.7 / 28.7ms，全部在后台执行。
+- **搜索结果 30 条 + 显示更多**：侧栏默认只渲染前 30 条，避免每帧铺满卡片；`max_hits` 语义与同步 API 不变。
+- **搜索索引后台预热**：vault 安装/重扫后在启动任务落定后后台预同步当前 generation（首次 schema v2 重建也不等输入）；保存/重命名/重扫触发防抖增量回温；worker 内预热与查询串行合并，切换 vault 丢弃旧预热结果。
+- **启动缓存/预载/快照后台化**：vault 缓存读取解析、链接图预载、git 状态探测、安装后的 `config.json` 写入与重扫快照序列化全部移出或延后 UI 线程；8k 快照 encode 75.5ms / decode 36.3ms 不再压启动路径，warm load 18.4ms。
+- **启动 I/O 收尾**：首帧前的 AI 对话读取与 vault 安装时的 `views.json` 读取改为后台线程 + poll 安装（headless/同步 setup 不变；切换 vault 丢弃过期结果；读盘期间的新会话不被覆盖）；冷扫后的快照写盘走串行后台队列。
+- **可观测性**：新增 `search:` / `search: warm` / `startup:` 时间线日志，记录同步、查询、渲染与各启动阶段耗时。
+- **验证**：1131 passed / 11 ignored；check 0 warnings；acceptance 全绿（662 秒）；guardrails OK。
+- **已知限制**：SQLite 统一缓存（link-cache / vault-cache 仍为 JSON）与插件化索引仍暂缓；AI 流式增量渲染、Vault 切换异步化、SMB 本地镜像仍是后续可选项。
