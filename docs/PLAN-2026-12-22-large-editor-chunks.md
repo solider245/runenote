@@ -38,3 +38,5 @@
 - 限制：分块模式下 undo 历史按块重置；查找/替换只作用于当前块（不会跨块匹配）；455KB 单块编辑 release 83ms（未到 100×，但已从 0.8–3s 冻结降到 <100ms）。后续若要进一步降到 ~20ms 可把 chunk 目标降到 2–4KB 或做 Rune TextArea 虚拟化。
 
 - 最终验收（2026-12-22 14:27）：`cargo check --bin runenote --tests` 0 warnings；全量 1105 passed / 10 ignored；`scripts/run-acceptance.sh` 全绿（454 秒）；`scripts/guardrails.sh` OK。
+
+- 3KB 最终验收（2026-12-22 16:03）：`cargo check --bin runenote --tests` 0 warnings；全量 1105 passed / 10 ignored；`scripts/run-acceptance.sh` 全绿（468 秒）；`scripts/guardrails.sh` OK。
