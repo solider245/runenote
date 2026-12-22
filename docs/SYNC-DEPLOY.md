@@ -369,11 +369,14 @@ python3 scripts/deploy/hub-rebuild.py --rollback-from /vol2/1000/runenote-hub/hu
 ### 10.4 手机 / 外网入口
 
 - **LAN/手机可达**：`0.0.0.0:8787` 同时覆盖 mesh、家里 LAN、Tailscale；`/api/*` 要 Bearer token，`/health` 开放（只含篇数/seq/版本）。
-- **外网**：NAS 有 `cloudflared` 二进制但没有任何 tunnel 配置/进程，因此未开放公网。最安全的现成方式是 **Tailscale**
-  （NAS 为 `100.120.8.71`）：手机装 Tailscale 加入同一 tailnet 后访问 `http://100.120.8.71:8787`，客户端再填 token。
-  Cloudflare 公网入口需要额外配置 tunnel + Access，未做（需用户确认）。
-- **限制**：RuneNote 没有手机 App，所以手机端目前只能是浏览器看 `/health` 或自带 HTTP 能力的客户端/脚本；
-  真正的手机客户端是后续工作。
+- **Tailscale（推荐给 RuneNote 客户端同步）**：NAS `tailscaled` 已 active，地址 `100.120.8.71`（MagicDNS `fnos.tail07e83.ts.net`）；实测 `http://100.120.8.71:8787/health` 返回 0.5.1/8128。手机/电脑装 Tailscale 登录同一 tailnet 即可直接连，客户端填 Hub token；RuneNote 同步不需要额外改代码。
+- **Cloudflare Tunnel + Access（浏览器 / 手机外网入口，2026-12-22 已配置）**：
+  - DNS：`hub.565600.xyz` CNAME → `ed82f1d9-121a-437e-a8de-52ca23b8b0f9.cfargotunnel.com`（proxied；record id `6cce63057a13ae0038ed3bd4886b8bb7`）。
+  - 隧道：复用 NAS 现有 tunnel `ed82f1d9-121a-437e-a8de-52ca23b8b0f9`；`~/.cloudflared/config.yml` 增加 `hub.565600.xyz → http://127.0.0.1:8787`（保留原 termix 路由；备份 `config.yml.bak-20261222`）；`cloudflared.service` 已 enable+active（4 条 quic 连接注册）。
+  - Access：app「RuneNote Hub」`80889725-5b90-4c8d-ad94-8c9bbb1a276b`（domain `hub.565600.xyz`，session 24h，policy：Allow `solider245@gmail.com`）；未登录请求 302 到 `solider245.cloudflareaccess.com` 邮箱 OTP，登录后才会到 Hub。
+  - 注意：RuneNote 同步客户端不会发 Cloudflare Access service token 头，所以**客户端同步继续走 Tailscale**；Cloudflare 入口给浏览器/手机/外部 HTTP 客户端用（Hub 是 API，没有网页 UI；`/health` 在 Access 登录后可见）。如需 RuneNote 客户端也走公网域名，需给同步 client 加 Access service token 头支持（后续可选）。
+  - 回滚：`cloudflared.service disable --now` + 恢复 `~/.cloudflared/config.yml.bak-20261222`；删除 DNS `hub.565600.xyz` 与 Access app（ID 上列）。
+- **限制**：RuneNote 没有手机 App，所以手机端目前只能是浏览器/HTTP 客户端；真正的手机客户端是后续工作。
 
 ### 10.5 备份 / 异地备份失败可见性
 

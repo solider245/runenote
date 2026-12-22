@@ -6,7 +6,7 @@ One line each: what / why deferred / date / condition to come back.
 - **UI-free core crate + 平台 feature 矩阵**：把 vault/search/sync/AI 逻辑与 Rune UI 拆开（像 Darkline 的 core/ffi/app），目前单 crate 约 1 万行、桌面三端够用；2026-12-20；等要上 Web/WASM、移动端或要单独 embed 时再拆，拆时加 `cargo tree` 守卫禁止 core 依赖 rune/winit/wgpu。
 - **CLI→MCP 单一 schema + MCP server**：v1 已落地（2026-12-21，`runenote mcp-serve` 8 工具、默认 observe、base_sha 乐观锁、脱敏审计、256KiB/8MiB 限额，见 `docs/mcp-serve.md`）；仍待把 CLI 与 MCP input schema 收敛到同一份定义，并按需扩工具/`UNTRUSTED` 标记。
 - **Obsidian `![[图片.png]]` 真实嵌入解析**：目前 `wikilinks_to_markdown` 会把图片 embed 当普通链接；2026-12-20；等真实库出现指向库内图片/附件的 wiki embed（当前 0 处实际文件嵌入）再补，解析需支持按文件名/相对路径查库内附件。
-- **Hub 重建干净镜像 / 手机外网入口**：已重建干净镜像（2026-12-22，从 NAS `notes/Obsidian` 8128 篇，备份/回滚保留，服务绑 0.0.0.0:8787 token 保护，LAN/手机可达；三端旧 sync-state 已备份并清）；**外网入口未开放**（公网需确认 Tailscale/Cloudflare Tunnel+Access 方案），附件/只读 Web 待定。
+- **Hub 重建干净镜像 / 手机外网入口**：已重建干净镜像（2026-12-22，8128 篇，备份/回滚保留，bind 0.0.0.0:8787，token 保护；三端旧 sync-state 已备份并清）；**Tailscale（100.120.8.71:8787，客户端同步）+ Cloudflare Tunnel+Access（hub.565600.xyz，邮箱 OTP）已配好**；附件/只读 Web 与 RuneNote 客户端 Access service token 支持待定。
 - **Fluent i18n 多语言**：RuneNote 目前只做中文 UI；2026-12-20；等要发英文/多语言版本再做，届时用英文 `.ftl` 单一真源 + guardrail 检查其它 locale 只复用英文 placeables。
 - **tear 风格 model-based seed/replay 测试**：当前 697 个测试覆盖关键路径；2026-12-20；等核心状态机（sync/AI/vault 切换）再出现难复现的序列 bug 时再做，要求失败自动缩到最短并带 replay token。
 - **rune-view 可嵌入 widget**：Darkline 的 `rune-view` 是复杂可滚动 tile 视图范本；2026-12-20；等 RuneNote 需要做独立可嵌入的编辑器/阅读器组件或大 PDF/长文虚拟化时再参考。
