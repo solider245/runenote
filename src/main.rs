@@ -43,6 +43,7 @@ mod templates;
 mod theme;
 mod update;
 mod vault;
+mod vault_cache;
 mod view;
 mod winproc;
 
