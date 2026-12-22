@@ -28,3 +28,13 @@
 ## 主线
 
 合并 → 解决 `state.rs`/`app.rs`/`CHANGELOG.md` 冲突 → main 全量测试 + acceptance + guardrails → 更新文档；不自动发版（v0.6.1 仍待用户真机验证）。
+
+
+## 执行结果（2026-12-22 19:18）
+
+- 两条 lane 已合入 main（search `6dd0af7` / startup `613e023` / 测试竞态修复后续 commit）：
+  - **search-warm**：`Job::Warm` + `SearchWorker::warm()`；vault install/rescan 后等启动任务落定再防抖预热；保存/重命名/重扫 `invalidate_search_sync` 后回温；worker 内同 generation 只同步一次、查询复用进行中的预热、切换 vault 丢弃旧 warm；`search: warm` 日志；lane 新增 4 条测试。
+  - **startup-io**：GUI shell 下 AI 对话（`.runenote/ai-chats.json`）与 views（`.runenote/views.json`）后台读+poll 安装（headless/同步 setup 保持不变；切换 vault 丢弃；读盘期间新会话合并保护）；冷扫快照走 `queue_vault_cache_save` 后台串行写；`startup:` 日志补 ai chats/views/snapshot 行；lane 新增 4 条测试。
+- 修复：`deferred_vault_load_reads_the_cache_off_thread_then_installs` 在 acceptance 中因后台 rescan 太快在同一次 poll 被消费而偶发失败；测试改为只 poll cache-load 任务再断言 rescan 已启动（产品行为不变）。
+- 验收：`cargo check --bin runenote --tests` 0 warnings；全量 **1131 passed / 11 ignored**；`scripts/run-acceptance.sh` 全绿（662 秒）；`scripts/guardrails.sh` OK。
+- 未做：版本 bump / tag / Release / Hub 与三端落机未做（v0.6.1 仍待 wow 真机验证）。
