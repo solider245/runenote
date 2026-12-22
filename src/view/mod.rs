@@ -1638,6 +1638,119 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Micro-benchmark for the last-mile search smoothness work, run manually:
+    /// `cargo test --release bench_search_typing_frames -- --ignored --nocapture`
+    ///
+    /// Types short queries into an 8000-note vault (three repetitions each, answer
+    /// cache cleared) and prints the median peak frame time, median total frame time,
+    /// the peak rebuilt-subtree count from the retained runtime and the synchronous
+    /// query+apply time. Compare the numbers before/after a change (absolute values
+    /// include the test harness; the ratios are what matter).
+    #[test]
+    #[ignore]
+    fn bench_search_typing_frames() {
+        use std::time::{Duration, Instant};
+        let root = std::env::temp_dir()
+            .join(format!("runenote-bench-search-silky-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        for i in 0..8000 {
+            let body = format!(
+                "# 笔记 {i}\n\n这是第 {i} 篇笔记，包含 数据库 备份 紫水晶 项目 中文测试 等内容。\n\
+                 普通行 {i} lorem ipsum dolor sit amet\n\
+                 另一行 今天天气不错 我们在做性能优化 搜索要丝滑\n"
+            );
+            fs::write(vault.join(format!("n{i:04}.md")), body).unwrap();
+        }
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        crate::state::save_config(&app_dir, &Config::default()).unwrap();
+        let state = AppState::setup(app_dir, Some(vault));
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.on_key = Some(crate::app::on_key);
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            s.search.mode = SearchMode::Body;
+            s.search.query.focused = true;
+        });
+        rt.frame(0.0);
+
+        // Settle one query first so the measured ones do not include the index sync.
+        let settle = |rt: &mut Runtime<AppState>| {
+            let mut frames = 0;
+            let deadline = Instant::now() + Duration::from_secs(180);
+            while rt.state.search.pending_at.is_some() || rt.state.search.searching {
+                rt.frame(0.016);
+                frames += 1;
+                assert!(Instant::now() < deadline, "query never settled");
+            }
+            frames
+        };
+        rt.update(|s, _| {
+            s.search.query = rune::TextEdit::new("中");
+            s.schedule_refresh_search();
+        });
+        let warm_frames = settle(&mut rt);
+        println!("warm-up query settled after {warm_frames} frames");
+
+        for q in ["中", "中文", "中文测", "数", "数据", "数据库"] {
+            let mut peaks = Vec::new();
+            let mut totals = Vec::new();
+            let mut rebuilds = Vec::new();
+            for _ in 0..3 {
+                // Clear the answer cache so every repetition really asks the worker.
+                rt.update(|s, _| {
+                    s.search.cache_clear();
+                    s.search.query = rune::TextEdit::new(q);
+                    s.schedule_refresh_search();
+                });
+                let mut total = Duration::ZERO;
+                let mut peak = Duration::ZERO;
+                let mut rebuilt_peak = 0usize;
+                let deadline = Instant::now() + Duration::from_secs(60);
+                loop {
+                    let started = Instant::now();
+                    rt.frame(0.016);
+                    let dt = started.elapsed();
+                    total += dt;
+                    peak = peak.max(dt);
+                    rebuilt_peak = rebuilt_peak.max(rt.frame_damage().rebuilt.len());
+                    if rt.state.search.pending_at.is_none() && !rt.state.search.searching {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "{q:?} never settled");
+                }
+                peaks.push(peak);
+                totals.push(total);
+                rebuilds.push(rebuilt_peak);
+            }
+            peaks.sort();
+            totals.sort();
+            rebuilds.sort();
+            // Query + UI-side apply, measured synchronously (the index is already warm).
+            let started = Instant::now();
+            rt.update(|s, _| s.refresh_search());
+            let sync = started.elapsed();
+            println!(
+                "query {q:?}: peak median {:?} (min {:?} max {:?}) rebuilt median {} total median {:?} sync query+apply {:?} hits {}",
+                peaks[1],
+                peaks[0],
+                peaks[2],
+                rebuilds[1],
+                totals[1],
+                sync,
+                rt.state.search.body_hits.len()
+            );
+        }
+        // Idle frame cost with the result page on screen.
+        let started = Instant::now();
+        rt.frame(0.016);
+        println!("idle frame after results: {:?}", started.elapsed());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // #78: 标签标题本身不超过上限时不加省略号，help 为空。
     #[test]
     fn short_tab_title_keeps_whole_and_no_help() {

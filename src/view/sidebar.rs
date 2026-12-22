@@ -130,6 +130,11 @@ pub fn build(s: &AppState, k: &Kit) -> El {
                 .on_edit(|s: &mut AppState| &mut s.search.query)
                 .on_change(|s: &mut AppState, _| {
                     if s.search.mode == SearchMode::Body {
+                        // The text moved on: an answer still in flight for the previous
+                        // query would only swap in a page the user already left. Drop it
+                        // (the request id check in `poll_search_results` enforces this)
+                        // and let the debounced submit ask for the new query.
+                        s.search.pending_id = None;
                         s.schedule_refresh_search();
                     }
                 })
@@ -195,7 +200,19 @@ pub fn build(s: &AppState, k: &Kit) -> El {
         }
         content = content.child(section_head("文件", "sidebar-files-head", k));
     } else if s.search.mode == SearchMode::Body {
-        content = content.child(section_head("正文搜索", "sidebar-body-head", k));
+        // The in-flight label sits in the fixed-height head instead of above the cards:
+        // inserting/removing it never reflows the result page.
+        let mut head = section_head("正文搜索", "sidebar-body-head", k);
+        if s.search.searching && !s.search.body_hits.is_empty() {
+            head = head.child(
+                text("搜索中…")
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .pl(6.0)
+                    .key("search-pending"),
+            );
+        }
+        content = content.child(head);
     } else {
         content = content.child(section_head("搜索结果", "sidebar-results-head", k));
     }
@@ -658,6 +675,21 @@ fn tree(s: &AppState, k: &Kit, query: &str) -> El {
     list
 }
 
+/// Memo key for the rendered result page: page size, total hit count (the
+/// 「显示更多」 label) and a hash of exactly the hits on screen. Equal keys mean the
+/// page would render identically, so the card subtree can be reused across queries.
+fn result_page_version(s: &AppState) -> (usize, usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for hit in s.search.visible_hits() {
+        hit.rel.hash(&mut hasher);
+        hit.title.hash(&mut hasher);
+        hit.line.hash(&mut hasher);
+        hit.snippet.hash(&mut hasher);
+    }
+    (s.search.visible_limit, s.search.body_hits.len(), hasher.finish())
+}
+
 fn body_results(s: &AppState, k: &Kit, query: &str) -> El {
     let c = &k.c;
     let mut list = col().key("body-results").w_full().gap(4.0);
@@ -692,57 +724,62 @@ fn body_results(s: &AppState, k: &Kit, query: &str) -> El {
             )
             .child(clear_search_button(k));
     }
-    // A newer query is in flight: keep the old hits visible instead of flashing empty.
-    if s.search.searching {
-        list = list.child(
-            text("搜索中…")
-                .font(k.ty.small)
-                .color(c.text_faint)
-                .px(6.0)
-                .key("search-pending"),
-        );
-    }
     // Only one page of cards is built per frame; 「显示更多」 grows the page.
-    let shown = s.search.visible_hits();
-    for (i, hit) in shown.iter().enumerate() {
-        let rel = hit.rel.clone();
-        list = list.child(
-            col()
-                .key(format!("search-hit-{i}"))
-                .role("button")
-                .w_full()
-                .px(8.0)
-                .py(6.0)
-                .gap(2.0)
-                .radius(6.0)
-                .fill(c.layer_01)
-                .hover(c.hover)
-                .on_press({
-                    let rel = rel.clone();
-                    move |s: &mut AppState| s.open_note(&rel)
-                })
-                .on_secondary_press(move |s: &mut AppState, _p, _tx| s.open_note_menu(&rel))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .items_center()
-                        .child(text(hit.title.clone()).font(k.ty.ui_medium).color(c.text_base))
-                        .child(text(format!("L{}", hit.line)).font(k.ty.small).color(c.text_faint)),
-                )
-                .child(text(hit.snippet.clone()).font(k.ty.small).color(c.text_muted)),
-        );
-    }
-    if shown.len() < s.search.body_hits.len() {
-        list = list.child(
-            Button::new(format!("显示更多（{}/{}）", shown.len(), s.search.body_hits.len()))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| s.show_more_search_hits())
-                .build(k)
-                .key("search-show-more"),
-        );
-    }
+    //
+    // The page is memoized on what it actually renders (page size, total, and a hash of
+    // the shown hits): re-running the view because the query text changed, a request is
+    // in flight, or a new answer happens to render the same page reuses the whole card
+    // subtree instead of rebuilding every card. The pending label lives in the section
+    // head, outside this list, so it never shifts the cards.
+    let version = result_page_version(s);
+    list = list.child(rune::memo("body-result-cards", version, || {
+        let shown = s.search.visible_hits();
+        let mut cards = col().key("body-result-cards").w_full().gap(4.0);
+        for (i, hit) in shown.iter().enumerate() {
+            let rel = hit.rel.clone();
+            cards = cards.child(
+                col()
+                    .key(format!("search-hit-{i}"))
+                    .role("button")
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(2.0)
+                    .radius(6.0)
+                    .fill(c.layer_01)
+                    .hover(c.hover)
+                    .on_press({
+                        let rel = rel.clone();
+                        move |s: &mut AppState| s.open_note(&rel)
+                    })
+                    .on_secondary_press(move |s: &mut AppState, _p, _tx| s.open_note_menu(&rel))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .items_center()
+                            .child(text(hit.title.clone()).font(k.ty.ui_medium).color(c.text_base))
+                            .child(
+                                text(format!("L{}", hit.line))
+                                    .font(k.ty.small)
+                                    .color(c.text_faint),
+                            ),
+                    )
+                    .child(text(hit.snippet.clone()).font(k.ty.small).color(c.text_muted)),
+            );
+        }
+        if shown.len() < s.search.body_hits.len() {
+            cards = cards.child(
+                Button::new(format!("显示更多（{}/{}）", shown.len(), s.search.body_hits.len()))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.show_more_search_hits())
+                    .build(k)
+                    .key("search-show-more"),
+            );
+        }
+        cards
+    }));
     list
 }
 
@@ -1065,6 +1102,8 @@ mod tests {
 
     use crate::state::{AppState, Config};
 
+    use super::result_page_version;
+
     /// Render the full shell over a three-note vault. `shell` builds the deferred-scan state
     /// from `setup_shell` (vault not scanned yet) instead of the fully loaded one; `limit`
     /// overrides the file-tree page size before the first frame.
@@ -1155,6 +1194,39 @@ mod tests {
         rt.click("tree-show-more");
         rt.frame(0.0);
         assert_eq!(rt.state.tree_limit, 2 + crate::state::TREE_PAGE_SIZE);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // The result-page memo key must change exactly when the rendered page changes.
+    #[test]
+    fn result_page_memo_key_tracks_only_what_the_page_renders() {
+        let (root, mut rt) = runtime("search-page-version", false, None);
+        rt.update(|s, _| {
+            s.search.mode = crate::state::SearchMode::Body;
+            s.search.query = rune::TextEdit::new("note");
+            s.refresh_search();
+        });
+        assert!(!rt.state.search.body_hits.is_empty(), "query matched the vault");
+        let base = result_page_version(&rt.state);
+        // The same answer renders the same page: reuse is allowed.
+        rt.update(|s, _| s.refresh_search());
+        assert_eq!(result_page_version(&rt.state), base);
+        // A changed snippet, page size or hit total renders differently.
+        rt.update(|s, _| s.search.body_hits[0].snippet.push('x'));
+        assert_ne!(result_page_version(&rt.state), base);
+        let after_snippet = result_page_version(&rt.state);
+        rt.update(|s, _| s.search.visible_limit = 1);
+        assert_ne!(result_page_version(&rt.state), after_snippet);
+        let after_page = result_page_version(&rt.state);
+        rt.update(|s, _| {
+            s.search.body_hits.push(crate::search::SearchHit {
+                rel: "extra.md".into(),
+                title: "extra".into(),
+                line: 1,
+                snippet: "extra".into(),
+            })
+        });
+        assert_ne!(result_page_version(&rt.state), after_page);
         let _ = fs::remove_dir_all(&root);
     }
 

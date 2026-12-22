@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.6.2（未发布）
+
+- **搜索丝滑收口（search-silky lane）**：结果页按「实际渲染内容」memo 化、pending 指示移入固定高度标题、文本变化即丢弃在途旧答案；8000 篇基准每键重建 321→169（搜索子树 157→0）。详见 `docs/PLAN-v062-search-silky.md`。
+
 ## v0.6.1 — 2026-12-22
 
 - **搜索丝滑（search-smooth lane）**：后台搜索 worker 独占 SQLite 索引（每 vault generation 只同步一次、查询不阻塞 UI、旧结果按 request id 丢弃、LRU 缓存）；短词（1–2 字）查询改 notes 驱动 + 提前退出；侧栏默认只渲染 30 条（显示更多）；`search:` 时间线日志。详见 `docs/PLAN-v061-search-smooth.md`。
