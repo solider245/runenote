@@ -7,6 +7,7 @@
 - **打开笔记首帧加速（v23 open-fast lane）**：打开/切换先出一帧标签/标题/预览骨架，不在 UI 线程同步渲染大笔记预览；≥256KB 笔记暂停自动预览并给出「渲染预览」；body cache 命中时 `open_note` 只 stat 不重读整篇；后台限 2 并发预取最近/可见笔记正文。
 - **大笔记分块编辑（2026-12-22）**：草稿 ≥128KB 自动进入分块编辑，按约 8KB/块（优先换行、UTF-8 安全、超长单行按字符边界）只把当前块交给 `TextArea`；编辑区顶部显示块信息与「上一块/下一块」，切块/保存/切模式前把当前块写回整篇草稿，保存仍写完整 Markdown，不迁移磁盘格式；小笔记走旧路径。455KB 预览→编辑首帧 debug 64.7s → 1.56s（~41×），release **83.2ms**；`apply_target`/AI diff/粘贴图片/块内查找均按整篇或当前块映射。详见 `docs/PLAN-2026-12-22-large-editor-chunks.md`。
 - **持久搜索索引（v23 search-index lane）**：新增 SQLite FTS5 持久派生索引（`app_dir/search-index/<vault-key>/`，增量更新 / 损坏自动重建 / 绝不写 vault），正文搜索与虚拟视图过滤命中走索引，语义与线性扫描逐条一致；微基准见 `docs/PLAN-v23-search-index-2026-12-22.md`。
+- 验收（2026-12-22 14:27，大笔记分块编辑后）：`cargo check --bin runenote --tests` 0 warnings；全量 **1105 passed / 10 ignored**；`scripts/run-acceptance.sh` 全绿（454 秒）；`scripts/guardrails.sh` OK。
 - 验收（2026-12-22 13:2x）：`cargo check --bin runenote --tests` 0 warnings；全量 **1101 passed / 10 ignored**；`scripts/run-acceptance.sh` 全绿（691 秒）；`scripts/guardrails.sh` OK；四条 lane（links-cache / vault-cache / open-fast / search-index）已合入 main，文档见 `docs/PLAN-v23-*.md`。
 
 ## v0.5.1 — 2026-12-22

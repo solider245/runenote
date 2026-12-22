@@ -28,3 +28,5 @@
 - 探针（455KB，465,942 bytes）：debug first edit frame **64.67s → 1.56s（~41×）**；release **83.16ms**（preview first frame 3.28ms、next frame 4.02ms、TextEdit::new full 0.36ms）。
 - 测试：新增 3 条状态测试（切分覆盖/UTF-8/超长行、分块编辑写回与保存、小笔记与预览往返保块）+ 1 条 UI 测试（chunk bar 渲染/小笔记不出现）；全量 **1105 passed / 10 ignored**；`cargo check --bin runenote --tests` 0 warnings。
 - 限制：分块模式下 undo 历史按块重置；查找/替换只作用于当前块（不会跨块匹配）；455KB 单块编辑 release 83ms（未到 100×，但已从 0.8–3s 冻结降到 <100ms）。后续若要进一步降到 ~20ms 可把 chunk 目标降到 2–4KB 或做 Rune TextArea 虚拟化。
+
+- 最终验收（2026-12-22 14:27）：`cargo check --bin runenote --tests` 0 warnings；全量 1105 passed / 10 ignored；`scripts/run-acceptance.sh` 全绿（454 秒）；`scripts/guardrails.sh` OK。
