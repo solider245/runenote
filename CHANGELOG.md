@@ -7,6 +7,7 @@
 - **启动丝滑（startup-smooth lane）**：`startup:` 时间线日志（首帧/cache load/install/link preload/last-note open/rescan merge/snapshot store）；vault 缓存读取解析、链接图预载、git 状态探测、安装后的 `config.json` 写入与重扫快照序列化全部移出/延后 UI 线程（后台线程 + poll，切换 vault 丢弃过期任务，快照仍只写 `app_dir`）。详见 `docs/PLAN-v061-startup-smooth.md`。
 - **启动 I/O 收尾（startup-io lane）**：GUI shell 首帧前的 AI 对话读取与 vault 安装时的 `views.json` 读取改为后台线程 + poll 安装（headless/同步 setup 不变；切换 vault 丢弃过期结果；读盘期间的新会话不被覆盖），冷扫后的快照写盘也改走串行后台队列；`startup:` 时间线补 ai chats / views / snapshot 行。详见 `docs/PLAN-v062-startup-io.md`。
 - 验收（2026-12-22 19:18）：`cargo check --bin runenote --tests` 0 warnings；全量 **1131 passed / 11 ignored**；`scripts/run-acceptance.sh` 全绿（662 秒）；`scripts/guardrails.sh` OK（含 iter2，并修复 deferred vault-load 测试的 rescan 竞态）。
+- **发布（2026-12-22 19:5x）**：tag `v0.6.1`（commit `e408d45`）；Release run `51047797496` success；assets sha Linux `13bb859e…` / mac `31837d43…` / Windows `ba6256a3…`；`check_release_assets.sh 0.6.1` 全过；R2 `runenote-release` 5 对象同步，`latest.json` 回读 sha `0fcc240e…` 一致。Hub 与三端落机未做（留给主线后续安排）。
 
 ## v0.6.0 — 2026-12-22「性能 100x」
 

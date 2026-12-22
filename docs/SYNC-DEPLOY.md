@@ -584,3 +584,10 @@ python3 scripts/deploy/hub-rebuild.py --rollback-from /vol2/1000/runenote-hub/hu
 - 发布：tag `v0.6.0`（commit `96ac538`）；Release run `51008675703` success；assets sha Linux `557ea60402e720b6fe1425ae522a99076856754537ee3a6d35cac2f71b514349` / mac `08776d07eab89eb0c7d6016fdca128dbc3e31f1cf4640c376e4b7e3742b02e24` / Windows `095ab982cad7909cc81e43de8205495eac05d45553b15831482429f80ecff42a`；`check_release_assets.sh 0.6.0` 全过；R2 `runenote-release` 5 对象同步，`latest.json` 回读 sha `6cb21b62219931d54be6fbfb3eda91221a45422c9bb1292e0609dcbec03fd09d` 一致。
 - 验证：1105 passed / 10 ignored；check 0 warnings；acceptance 全绿（357 秒）；guardrails OK。
 - 未做：Hub 与 omarchy/macmini/P16/wow 落机、三端更新 E2E（等用户真机实测后再做）。
+
+### 8.20 2026-12-22 19:5x 状态（v0.6.1 搜索与启动丝滑）
+
+- 发布：tag `v0.6.1`（commit `e408d45`）；Release run `51047797496` success；assets sha Linux `13bb859ef6907cc5db2935fc72a3decd8caddf9f06cd9b27adb35dbba4482160` / mac `31837d43785d807d1307a57f6c0dc50afc43494aaee0831ca5005c158e4bdd1b` / Windows `ba6256a3199ac59819b29e380adb40a56abaec3fe28fe2e9b2d8867d964cf833`；`check_release_assets.sh 0.6.1` 全过；R2 `runenote-release` 5 对象同步，`latest.json` 回读 sha `0fcc240eeec31db5c60e298c7e2d98f13a21e783fe327e5e0b6c036abed8a733` 一致。
+- 验证：1131 passed / 11 ignored；check 0 warnings；acceptance 全绿（465 秒，热态）；guardrails OK。
+- 代码内容：搜索后台 worker + 短词优化 + 侧栏 30 条、搜索索引后台预热、启动缓存/预载/快照写盘后台化、AI 对话/views 后台读取安装。
+- 未做：Hub 与 omarchy/macmini/P16/wow 落机、三端更新 E2E（留给主线后续安排）。

@@ -1,8 +1,8 @@
 # RuneNote 总路线（ROADMAP）
 
 本文固化 RuneNote 的产品与技术路线，供 AI 与维护者参考；与 `CHANGELOG.md` 保持一致，以仓库现状为准。
-已发布基线：**v0.6.0**（2026-12-22，tag `v0.6.0`，commit `96ac538`；性能 100x：FTS 搜索索引、链接/启动元数据持久缓存、打开首帧 + 后台预取、大笔记分块编辑；1105 passed / 10 ignored）。
-当前 main：**v0.6.0 已发布**，其上未发布 v0.6.1 候选（搜索后台 worker + 短词优化 + 侧栏 30 条；启动缓存/预载/快照写盘后台化；1131 passed / 11 ignored；acceptance 662 秒；`docs/PLAN-2026-12-22-startup-search-smoothness.md` + `docs/PLAN-2026-12-22-smoothness-iter2.md`）（Release run `51008675703` success；GitHub Release 三端资产 + `latest.json`/`checksums.txt`，`check_release_assets.sh 0.6.0` 全过；R2 `runenote-release` 5 对象已同步）；Hub 与 omarchy/macmini/P16/wow 落机、真机实测待做。
+已发布基线：**v0.6.1**（2026-12-22，tag `v0.6.1`，commit `e408d45`；搜索与启动丝滑：搜索后台 worker + 短词优化 + 侧栏 30 条、索引后台预热、启动缓存/预载/快照/AI 对话/views 移出 UI 线程；1131 passed / 11 ignored）。
+当前 main：**v0.6.1 已发布**（Release run `51047797496` success；GitHub Release 三端资产 + `latest.json`/`checksums.txt`，`check_release_assets.sh 0.6.1` 全过；R2 `runenote-release` 5 对象已同步，`latest.json` sha `0fcc240e…`）；Hub 与 omarchy/macmini/P16/wow 落机、真机实测待主线安排。
 
 ## 总路线
 
