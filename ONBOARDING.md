@@ -75,7 +75,7 @@ runenote doctor --json
 runenote --vault ~/Documents/RuneVault
 ```
 
-首次启动是 v0.5.1 单页引导：
+首次启动是单页引导：
 
 - **已配置 AI** → 主按钮「让 AI 接管当前笔记」：打开 AI 面板、附加当前笔记、预填提示词（不自动发送、不写 vault）。
 - **未配置 AI** → 同一页填 Base URL / API Key / Model，或点「跳过」。

@@ -15,7 +15,7 @@ The `License` column is the verbatim SPDX expression from each crate's `Cargo.to
 
 ## Summary
 
-- Root crate: `runenote 0.5.1`
+- Root crate: `runenote 0.6.0`
 - Third-party crates: **183**
 - Distinct license expressions: 19
 
