@@ -547,6 +547,10 @@ impl Default for UpdateConfig {
 
 /// Default body-search hit cap (`search.max_hits`).
 pub const DEFAULT_SEARCH_MAX_HITS: usize = crate::search::DEFAULT_MAX_HITS;
+/// Sidebar rows rendered per page: the first page is 30 hits, 「显示更多」 adds another.
+pub const SEARCH_PAGE: usize = 30;
+/// Completed queries kept for instant re-answers (LRU, keyed by query + max_hits).
+pub const SEARCH_CACHE_LEN: usize = 8;
 /// Supported upper bound for `search.max_hits`.
 pub const SEARCH_MAX_HITS_LIMIT: usize = crate::search::MAX_HITS_LIMIT;
 
@@ -2298,6 +2302,16 @@ pub struct SearchState {
     /// Debounce marker for body search: `Some(NEG_INFINITY)` = wait for the next poll tick,
     /// otherwise the frame timestamp when the typing burst started.
     pub pending_at: Option<f64>,
+    /// Request id of the background query whose answer the UI still waits for.
+    pub pending_id: Option<u64>,
+    /// A background query is in flight; the sidebar shows 「搜索中…」 but keeps the last hits.
+    pub searching: bool,
+    /// How many hits the sidebar renders ([`SEARCH_PAGE`] per 「显示更多」).
+    pub visible_limit: usize,
+    /// LRU of completed answers: `(query, max_hits, hits)`, newest first.
+    pub cache: Vec<(String, usize, Vec<SearchHit>)>,
+    /// Vault generation the cache belongs to; a rescan/switch drops it.
+    pub cache_generation: u64,
 }
 
 impl Default for SearchState {
@@ -2308,6 +2322,11 @@ impl Default for SearchState {
             body_hits: Vec::new(),
             recent_searches: Vec::new(),
             pending_at: None,
+            pending_id: None,
+            searching: false,
+            visible_limit: SEARCH_PAGE,
+            cache: Vec::new(),
+            cache_generation: 0,
         }
     }
 }
@@ -2323,6 +2342,52 @@ impl SearchState {
         self.recent_searches.retain(|r| r != q);
         self.recent_searches.insert(0, q.to_string());
         self.recent_searches.truncate(SEARCH_RECENT_LEN);
+    }
+
+    /// The sidebar page: at most [`SEARCH_PAGE`] rows (times the pages the user asked for).
+    pub fn visible_hits(&self) -> &[SearchHit] {
+        &self.body_hits[..self.visible_limit.min(self.body_hits.len())]
+    }
+
+    /// 「显示更多」: grow the rendered page.
+    pub fn show_more(&mut self) {
+        self.visible_limit =
+            (self.visible_limit + SEARCH_PAGE).min(self.body_hits.len().max(self.visible_limit));
+    }
+
+    /// Accept a worker answer only when it belongs to the newest request. An older answer
+    /// (the user typed again) is discarded and the previous hits stay on screen.
+    pub fn accept_outcome(&mut self, id: u64, hits: Option<Vec<SearchHit>>) -> bool {
+        if self.pending_id != Some(id) {
+            return false;
+        }
+        self.pending_id = None;
+        self.searching = false;
+        if let Some(hits) = hits {
+            self.body_hits = hits;
+            self.visible_limit = SEARCH_PAGE;
+        }
+        true
+    }
+
+    /// Cached answer for this exact query and hit cap.
+    pub fn cache_get(&self, query: &str, max_hits: usize) -> Option<Vec<SearchHit>> {
+        self.cache
+            .iter()
+            .find(|(q, m, _)| q == query && *m == max_hits)
+            .map(|(_, _, hits)| hits.clone())
+    }
+
+    /// Store an answer, newest first, bounded by [`SEARCH_CACHE_LEN`].
+    pub fn cache_put(&mut self, query: &str, max_hits: usize, hits: Vec<SearchHit>) {
+        self.cache.retain(|(q, m, _)| !(q == query && *m == max_hits));
+        self.cache.insert(0, (query.to_string(), max_hits, hits));
+        self.cache.truncate(SEARCH_CACHE_LEN);
+    }
+
+    /// Drop every cached answer (the vault content changed).
+    pub fn cache_clear(&mut self) {
+        self.cache.clear();
     }
 }
 
@@ -3100,11 +3165,10 @@ pub struct AppState {
     /// Whether background body prefetch runs. Only the real GUI enables it, so headless
     /// tests stay deterministic and fast.
     pub prefetch_enabled: bool,
-    /// Persistent derived full-text search index (`app_dir/search-index/<vault-key>/`).
-    /// Opened lazily by [`AppState::ensure_search_index`]; the vault is its only source.
-    pub search_index: Option<crate::search_index::SearchIndex>,
-    /// Vault key [`AppState::search_index`] was opened for, so a vault switch reopens it.
-    pub search_index_key: Option<String>,
+    /// Background search worker: it owns the persistent derived index
+    /// (`app_dir/search-index/<vault-key>/`) and answers queries off the UI thread.
+    /// Spawned lazily by [`AppState::ensure_search_worker`]; the vault is its only source.
+    pub search_worker: Option<crate::search_worker::SearchWorker>,
     /// Rendered Markdown previews keyed by note/mtime/width/theme/source (#63). Interior
     /// mutability because `view` takes `&AppState` but fills the cache on a miss.
     pub preview_cache: std::cell::RefCell<PreviewCache>,
@@ -3454,8 +3518,7 @@ impl AppState {
             preview_first_paint: std::cell::RefCell::new(None),
             preview_render_large: None,
             prefetch_enabled: false,
-            search_index: None,
-            search_index_key: None,
+            search_worker: None,
             preview_cache: std::cell::RefCell::new(PreviewCache::new()),
             vault_generation: 0,
             right_cache: std::cell::RefCell::new(crate::view::right_panel::RightPanelCache::default()),
@@ -3976,10 +4039,15 @@ impl AppState {
         self.store_vault_cache(snapshot);
     }
 
+    /// Synchronous body-search refresh: Enter / mode switch / tests / AI and every
+    /// vault refresh. Answers through the search worker (same index and semantics as
+    /// before) and falls back to the linear scan only when the index is unavailable.
     pub fn refresh_search(&mut self) {
         self.search.pending_at = None;
-        let q = self.search.query.text.clone();
-        if q.trim().is_empty() || self.search.mode != SearchMode::Body {
+        self.search.pending_id = None;
+        self.search.searching = false;
+        let q = self.search.query.text.trim().to_string();
+        if q.is_empty() || self.search.mode != SearchMode::Body {
             self.search.body_hits.clear();
             return;
         }
@@ -3988,34 +4056,173 @@ impl AppState {
             return;
         }
         let max_hits = self.config.search.effective_max_hits();
-        // Persistent derived index first: it answers without loading every note body.
-        if self.ensure_search_index() {
-            if let (Some(v), Some(idx)) = (self.vault.as_ref(), self.search_index.as_ref()) {
-                if let Ok(hits) = idx.search(&v.notes, None, &q, max_hits) {
-                    self.search.body_hits = hits;
-                    return;
-                }
-            }
+        let started = std::time::Instant::now();
+        if let Some(hits) = self.blocking_body_search(&q, max_hits) {
+            let ms = started.elapsed().as_millis();
+            self.log_search(&format!(
+                "refresh q={:?} hits={} ms={ms}",
+                crate::search_worker::log_query(&q),
+                hits.len()
+            ));
+            self.search.body_hits = hits;
+            self.search.visible_limit = SEARCH_PAGE;
+            return;
         }
         let unreadable = self.ensure_body_cache();
         self.search.body_hits = self.search_bodies(&q, max_hits, &unreadable, None, None);
+        self.search.visible_limit = SEARCH_PAGE;
     }
 
-    /// Open (once per vault) and incrementally sync the persistent search index in
-    /// `app_dir/search-index/<vault-key>/`. Only changed notes are re-read, so a warm
-    /// index costs one metadata pass. Returns `false` when there is no vault or the
-    /// index cannot be opened, in which case callers fall back to the linear scan.
-    fn ensure_search_index(&mut self) -> bool {
-        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return false };
-        let key = vault_index_key(&root);
-        if self.search_index_key.as_deref() != Some(key.as_str()) || self.search_index.is_none() {
-            let dir = search_index_dir(&self.app_dir, &root);
-            self.search_index = crate::search_index::SearchIndex::open(&dir, &root);
-            self.search_index_key = Some(key);
+    /// Start the background search worker once. The worker owns the SQLite index, so
+    /// the UI thread never opens, syncs or queries it directly.
+    fn ensure_search_worker(&mut self) -> bool {
+        if self.search_worker.is_none() {
+            self.search_worker =
+                crate::search_worker::SearchWorker::spawn(self.app_dir.clone());
         }
-        let Some(notes) = self.vault.as_ref().map(|v| &v.notes) else { return false };
-        let Some(idx) = self.search_index.as_mut() else { return false };
-        idx.sync_or_rebuild(notes)
+        self.search_worker.is_some()
+    }
+
+    /// Synchronous query through the worker (used by [`Self::refresh_search`] and the
+    /// saved-view candidate narrowing). `None` = no worker / index, caller falls back.
+    fn blocking_body_search(&mut self, q: &str, max_hits: usize) -> Option<Vec<SearchHit>> {
+        let root = self.vault.as_ref()?.root.clone();
+        let generation = self.vault_generation;
+        if !self.ensure_search_worker() {
+            return None;
+        }
+        let notes = self.vault.as_ref()?.notes.as_slice();
+        self.search_worker.as_mut()?.search_blocking(&root, generation, notes, q, max_hits)
+    }
+
+    /// Async request for the typing path: the sidebar keeps the last hits and the UI
+    /// only polls for the answer. Coalesced by the worker, answered from the LRU cache
+    /// when the query repeats.
+    pub fn submit_search_query(&mut self) {
+        self.search.pending_at = None;
+        let q = self.search.query.text.trim().to_string();
+        if q.is_empty() || self.search.mode != SearchMode::Body {
+            self.search.body_hits.clear();
+            self.search.pending_id = None;
+            self.search.searching = false;
+            return;
+        }
+        let max_hits = self.config.search.effective_max_hits();
+        // A rescan/switch moved the vault: cached answers belong to the old contents.
+        if self.search.cache_generation != self.vault_generation {
+            self.search.cache_clear();
+            self.search.cache_generation = self.vault_generation;
+        }
+        if let Some(hits) = self.search.cache_get(&q, max_hits) {
+            self.search.body_hits = hits;
+            self.search.pending_id = None;
+            self.search.searching = false;
+            self.search.visible_limit = SEARCH_PAGE;
+            return;
+        }
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        let generation = self.vault_generation;
+        if !self.ensure_search_worker() {
+            self.refresh_search();
+            return;
+        }
+        let notes = self.vault.as_ref().map(|v| v.notes.as_slice()).unwrap_or(&[]);
+        let worker = self.search_worker.as_mut().unwrap();
+        let id = worker.submit(&root, generation, notes, q, max_hits);
+        self.search.pending_id = Some(id);
+        self.search.searching = true;
+    }
+
+    /// Collect finished background queries. Only the answer to the newest request is
+    /// applied; older ones are logged and dropped. Returns whether anything changed.
+    pub fn poll_search_results(&mut self) -> bool {
+        let mut outcomes = Vec::new();
+        if let Some(worker) = self.search_worker.as_ref() {
+            while let Some(outcome) = worker.try_recv() {
+                outcomes.push(outcome);
+            }
+        }
+        let mut changed = false;
+        for outcome in outcomes {
+            if outcome.generation != self.vault_generation {
+                self.log_search(&format!(
+                    "drop stale id={} gen={} q={:?} (vault moved to gen {})",
+                    outcome.id,
+                    outcome.generation,
+                    crate::search_worker::log_query(&outcome.query),
+                    self.vault_generation
+                ));
+                if self.search.pending_id == Some(outcome.id) {
+                    self.search.pending_id = None;
+                    self.search.searching = false;
+                    if !self.search.query.text.trim().is_empty() {
+                        self.schedule_refresh_search();
+                    }
+                }
+                continue;
+            }
+            if self.search.pending_id != Some(outcome.id) {
+                self.log_search(&format!(
+                    "drop stale id={} q={:?} latest={:?}",
+                    outcome.id,
+                    crate::search_worker::log_query(&outcome.query),
+                    self.search.pending_id
+                ));
+                continue;
+            }
+            let started = std::time::Instant::now();
+            let hits = outcome.hits;
+            if !self.search.accept_outcome(outcome.id, hits.clone()) {
+                continue;
+            }
+            if let Some(hits) = hits {
+                let max_hits = self.config.search.effective_max_hits();
+                self.search.cache_put(&outcome.query, max_hits, hits);
+            } else {
+                // The worker could not open/answer the index: fall back to the linear
+                // scan once (rare, and the old synchronous behaviour anyway).
+                self.refresh_search();
+                changed = true;
+                continue;
+            }
+            let ms = started.elapsed().as_millis();
+            self.log_search(&format!(
+                "render q={:?} hits={} shown={} ms={ms} query_ms={} sync_ms={}",
+                crate::search_worker::log_query(&outcome.query),
+                self.search.body_hits.len(),
+                self.search.visible_hits().len(),
+                outcome.query_ms,
+                outcome.sync_ms
+            ));
+            changed = true;
+        }
+        changed
+    }
+
+    /// 「显示更多」 in the sidebar.
+    pub fn show_more_search_hits(&mut self) {
+        self.search.show_more();
+    }
+
+    /// The vault content changed without a new generation (a save/rename/AI edit):
+    /// cached answers are stale and the worker must resync on its next query.
+    pub fn invalidate_search_sync(&mut self) {
+        self.search.cache_clear();
+        // An answer computed before the change must not land on screen.
+        self.search.pending_id = None;
+        self.search.searching = false;
+        if let Some(worker) = self.search_worker.as_mut() {
+            worker.invalidate();
+        }
+        if self.search.mode == SearchMode::Body && !self.search.query.text.trim().is_empty() {
+            self.schedule_refresh_search();
+        }
+    }
+
+    fn log_search(&self, msg: &str) {
+        if !crate::app::headless_scene_run() {
+            crate::log::log_line(&self.app_dir, &format!("search: {msg}"));
+        }
     }
 
     /// Body-search the cached vault bodies, borrowing them straight out of [`Self::body_cache`]
@@ -5082,6 +5289,7 @@ impl AppState {
                 tab.recount();
                 let t = tab.id;
                 self.body_cache.remove(&rel);
+                self.invalidate_search_sync();
                 self.preview_cache.borrow_mut().invalidate_rel(&rel);
                 // v0.4.0: a saved note changes the link graph for every note.
                 self.invalidate_links();
@@ -6410,6 +6618,7 @@ impl AppState {
                 }
                 self.body_cache.remove(rel);
                 self.body_cache.remove(&new_rel);
+                self.invalidate_search_sync();
                 self.preview_cache.borrow_mut().invalidate_rel(rel);
                 self.preview_cache.borrow_mut().invalidate_rel(&new_rel);
                 if let Some(pos) = self.recent_notes.iter().position(|r| r == rel) {
@@ -6541,6 +6750,8 @@ impl AppState {
         self.search.query = TextEdit::new("");
         self.search.body_hits.clear();
         self.search.pending_at = None;
+        self.search.pending_id = None;
+        self.search.searching = false;
     }
 
     // --- #82 focus mode / #83 shortcut cheat sheet ----------------------------
@@ -9727,14 +9938,19 @@ impl AppState {
     /// intersection over terms of (title/path contains OR body contains). `None` when the
     /// index is unavailable, so the caller keeps the old full scan.
     fn view_candidate_rels(&mut self, terms: &[String]) -> Option<std::collections::HashSet<String>> {
-        if !self.ensure_search_index() {
+        let root = self.vault.as_ref()?.root.clone();
+        let generation = self.vault_generation;
+        if !self.ensure_search_worker() {
             return None;
         }
-        let v = self.vault.as_ref()?;
-        let idx = self.search_index.as_ref()?;
         let mut candidates: Option<std::collections::HashSet<String>> = None;
         for term in terms {
-            let in_body = idx.notes_matching(term).ok()?;
+            let in_body = {
+                let notes = self.vault.as_ref()?.notes.as_slice();
+                let worker = self.search_worker.as_mut()?;
+                worker.notes_matching_blocking(&root, generation, notes, term)?
+            };
+            let v = self.vault.as_ref()?;
             let set: std::collections::HashSet<String> = v
                 .notes
                 .iter()
@@ -10684,6 +10900,106 @@ mod ui_robust_tests {
         assert_eq!(c.effective_max_hits(), 250);
         c.max_hits = 5000;
         assert_eq!(c.effective_max_hits(), 1000);
+    }
+
+    // --- search-smooth (v0.6.1 lane 1) -----------------------------------------
+
+    fn hit(rel: &str) -> SearchHit {
+        SearchHit {
+            rel: rel.to_string(),
+            title: rel.trim_end_matches(".md").to_string(),
+            line: 1,
+            snippet: rel.to_string(),
+        }
+    }
+
+    #[test]
+    fn stale_async_search_result_is_discarded() {
+        let mut st = SearchState::default();
+        st.pending_id = Some(9);
+        st.searching = true;
+        st.body_hits = vec![hit("old.md")];
+        // An answer for an older request id must not replace what is on screen.
+        assert!(!st.accept_outcome(8, Some(vec![hit("stale.md")])));
+        assert_eq!(st.body_hits[0].rel, "old.md");
+        assert!(st.searching, "still waiting for the newest answer");
+        assert!(st.accept_outcome(9, Some(vec![hit("new.md")])));
+        assert_eq!(st.body_hits[0].rel, "new.md");
+        assert!(!st.searching);
+        assert_eq!(st.pending_id, None);
+    }
+
+    #[test]
+    fn search_cache_is_lru_and_bounded() {
+        let mut st = SearchState::default();
+        for i in 0..(SEARCH_CACHE_LEN + 3) {
+            st.cache_put(&format!("q{i}"), 100, vec![hit(&format!("{i}.md"))]);
+        }
+        assert_eq!(st.cache.len(), SEARCH_CACHE_LEN);
+        assert!(st.cache_get("q0", 100).is_none(), "oldest entry evicted");
+        let newest = format!("q{}", SEARCH_CACHE_LEN + 2);
+        assert!(st.cache_get(&newest, 100).is_some());
+        // The hit cap is part of the key: a different max_hits is a miss.
+        assert!(st.cache_get(&newest, 7).is_none());
+        st.cache_clear();
+        assert!(st.cache_get(&newest, 100).is_none());
+    }
+
+    #[test]
+    fn render_cap_shows_one_page_and_grows_on_demand() {
+        let mut st = SearchState::default();
+        st.body_hits = (0..100).map(|i| hit(&format!("n{i}.md"))).collect();
+        assert_eq!(st.visible_hits().len(), SEARCH_PAGE);
+        st.show_more();
+        assert_eq!(st.visible_hits().len(), SEARCH_PAGE * 2);
+        st.show_more();
+        assert_eq!(st.visible_hits().len(), SEARCH_PAGE * 3);
+        st.show_more();
+        assert_eq!(st.visible_hits().len(), 100, "never past the hits");
+        st.show_more();
+        assert_eq!(st.visible_hits().len(), 100);
+        // New results reset the page.
+        st.pending_id = Some(1);
+        assert!(st.accept_outcome(1, Some(vec![hit("x.md")])));
+        assert_eq!(st.visible_hits().len(), 1);
+    }
+
+    #[test]
+    fn background_search_syncs_once_and_answers_off_the_ui_thread() {
+        let (root, mut s) = state_with_vault("search-async");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "alpha needle\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "beta needle\n").unwrap();
+        s.refresh_vault();
+        s.search.mode = SearchMode::Body;
+        let ask = |s: &mut AppState, q: &str| -> usize {
+            s.search.query = TextEdit::new(q);
+            let started = std::time::Instant::now();
+            s.submit_search_query();
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(500),
+                "submitting {q:?} must not run the query on the UI thread"
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while s.search.searching {
+                assert!(std::time::Instant::now() < deadline, "worker never answered {q:?}");
+                s.poll_search_results();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            s.search.body_hits.len()
+        };
+        assert_eq!(ask(&mut s, "needle"), 2);
+        assert_eq!(ask(&mut s, "alpha"), 1);
+        let stats = s.search_worker.as_ref().unwrap().stats();
+        assert_eq!(stats.syncs(), 1, "one index sync for the whole generation");
+        assert_eq!(stats.queries(), 2);
+        // A repeated query comes from the LRU cache: no third worker request.
+        s.search.query = TextEdit::new("needle");
+        s.submit_search_query();
+        assert!(!s.search.searching, "cache hit answers immediately");
+        assert_eq!(s.search.body_hits.len(), 2);
+        assert_eq!(stats.queries(), 2);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.6.1 (unreleased)
+
+- **搜索丝滑（search-smooth lane）**：后台搜索 worker 独占 SQLite 索引（每 vault generation 只同步一次、查询不阻塞 UI、旧结果按 request id 丢弃、LRU 缓存）；短词（1–2 字）查询改 notes 驱动 + 提前退出；侧栏默认只渲染 30 条（显示更多）；`search:` 时间线日志。详见 `docs/PLAN-v061-search-smooth.md`。
+
 ## v0.6.0 — 2026-12-22「性能 100x」
 
 - **链接图持久增量缓存（links-cache lane，2026-12-22）**：`app_dir/link-cache/<vault-key>/` 按 vault + 笔记 rel + 内容 hash 保存每篇出链/反链/提及贡献（0600 原子写，manifest 索引）；启动预载缓存（不读正文），只重算 mtime 变化的笔记；缓存损坏/旧版本/删除笔记/切换 vault 自动回退全量，输出与 `LinkGraph::build` 等价；2000 篇基准 full 1.11s → warm 0.30s / 单篇变化 0.27s。详见 `docs/PLAN-v23-links-cache-2026-12-22.md`。

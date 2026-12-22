@@ -37,6 +37,7 @@ mod notify;
 mod plugins;
 mod search;
 mod search_index;
+mod search_worker;
 mod skills;
 mod state;
 mod sync;

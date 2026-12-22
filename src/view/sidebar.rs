@@ -671,6 +671,16 @@ fn body_results(s: &AppState, k: &Kit, query: &str) -> El {
         );
     }
     if s.search.body_hits.is_empty() {
+        if s.search.searching {
+            return list.child(
+                text("搜索中…")
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .px(6.0)
+                    .py(6.0)
+                    .key("search-pending"),
+            );
+        }
         return list
             .child(
                 text(format!("“{query}” 没有正文命中"))
@@ -682,7 +692,19 @@ fn body_results(s: &AppState, k: &Kit, query: &str) -> El {
             )
             .child(clear_search_button(k));
     }
-    for (i, hit) in s.search.body_hits.iter().enumerate() {
+    // A newer query is in flight: keep the old hits visible instead of flashing empty.
+    if s.search.searching {
+        list = list.child(
+            text("搜索中…")
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .px(6.0)
+                .key("search-pending"),
+        );
+    }
+    // Only one page of cards is built per frame; 「显示更多」 grows the page.
+    let shown = s.search.visible_hits();
+    for (i, hit) in shown.iter().enumerate() {
         let rel = hit.rel.clone();
         list = list.child(
             col()
@@ -709,6 +731,16 @@ fn body_results(s: &AppState, k: &Kit, query: &str) -> El {
                         .child(text(format!("L{}", hit.line)).font(k.ty.small).color(c.text_faint)),
                 )
                 .child(text(hit.snippet.clone()).font(k.ty.small).color(c.text_muted)),
+        );
+    }
+    if shown.len() < s.search.body_hits.len() {
+        list = list.child(
+            Button::new(format!("显示更多（{}/{}）", shown.len(), s.search.body_hits.len()))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.show_more_search_hits())
+                .build(k)
+                .key("search-show-more"),
         );
     }
     list

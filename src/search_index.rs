@@ -27,7 +27,7 @@ use crate::vault::{self, NoteMeta};
 /// Subdirectory of `app_dir` holding one SQLite index per vault.
 pub const SEARCH_INDEX_DIR: &str = "search-index";
 /// Schema version stored in `PRAGMA user_version`; a mismatch rebuilds the index.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const DB_FILE: &str = "index.sqlite";
 
 const SCHEMA: &str = "\
@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS lines(\
   text TEXT NOT NULL,\
   lower TEXT NOT NULL\
 );\
-CREATE INDEX IF NOT EXISTS lines_note ON lines(note_id);\
+CREATE INDEX IF NOT EXISTS lines_note ON lines(note_id, line_no);\
 CREATE VIRTUAL TABLE IF NOT EXISTS lines_fts USING fts5(\
   lower, content='lines', content_rowid='id', tokenize='trigram case_sensitive 1'\
 );\
@@ -293,18 +293,21 @@ impl SearchIndex {
         allowed_is_all: bool,
         max_hits: usize,
     ) -> rusqlite::Result<Vec<SearchHit>> {
+        // Drive the join from `notes` (in rel order, via its UNIQUE index) and read
+        // `lines` through `lines(note_id, line_no)`: SQLite then emits rows already in
+        // `(rel, line)` order, so with LIMIT it can stop after `max_hits` matches instead
+        // of materialising and sorting every matching line. The FTS index (3+ char
+        // terms) stays a rowid filter on each line. 1-2 char terms cannot use trigram
+        // FTS at all and are verified by `instr` on the stored lowercase text.
         let mut sql = String::from(
-            "SELECT n.rel, l.line_no, l.text, l.lower FROM lines l \
-             JOIN notes n ON n.id=l.note_id",
+            "SELECT n.rel, l.line_no, l.text, l.lower FROM notes n \
+             CROSS JOIN lines l ON l.note_id=n.id",
         );
         let mut args: Vec<String> = Vec::new();
-        if !long.is_empty() {
-            sql.push_str(" JOIN lines_fts ON lines_fts.rowid=l.id");
-        }
         sql.push_str(" WHERE n.len <= ?1");
         args.push(search::MAX_BODY_SEARCH_BYTES.to_string());
         if !long.is_empty() {
-            sql.push_str(" AND lines_fts MATCH ?");
+            sql.push_str(" AND l.id IN (SELECT rowid FROM lines_fts WHERE lines_fts MATCH ?)");
             args.push(fts_and(long));
         }
         for term in short {

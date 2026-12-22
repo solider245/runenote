@@ -460,15 +460,24 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    // 2b. Body search debounce: 150ms after the first keystroke of a burst.
+    // 2b. Body search: 150ms debounce, then a background request; the answer is polled
+    // here while the UI keeps the last hits and stays responsive.
     if let Some(since) = s.search.pending_at {
         if since == f64::NEG_INFINITY {
             s.search.pending_at = Some(t);
             changed = true;
+            tx.wake_after(std::time::Duration::from_millis(150));
         } else if t - since >= 0.15 {
-            s.refresh_search();
+            s.submit_search_query();
             changed = true;
         }
+    }
+    if s.poll_search_results() {
+        changed = true;
+    }
+    if s.search.searching {
+        // Keep polling until the worker answers (cheap: one channel try_recv per frame).
+        tx.wake_after(std::time::Duration::from_millis(16));
     }
 
     // 2c. External modification check after the window regains focus (#76): armed by `on_focus`,
