@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.6.1（未发布）
+
+- **启动丝滑（startup-smooth lane）**：`startup:` 时间线日志（首帧/cache load/install/link preload/last-note open/rescan merge/snapshot store）；vault 缓存读取解析、链接图预载、git 状态探测、安装后的 `config.json` 写入与重扫快照序列化全部移出/延后 UI 线程（后台线程 + poll，切换 vault 丢弃过期任务，快照仍只写 `app_dir`）。详见 `docs/PLAN-v061-startup-smooth.md`。
+
 ## v0.6.0 — 2026-12-22「性能 100x」
 
 - **链接图持久增量缓存（links-cache lane，2026-12-22）**：`app_dir/link-cache/<vault-key>/` 按 vault + 笔记 rel + 内容 hash 保存每篇出链/反链/提及贡献（0600 原子写，manifest 索引）；启动预载缓存（不读正文），只重算 mtime 变化的笔记；缓存损坏/旧版本/删除笔记/切换 vault 自动回退全量，输出与 `LinkGraph::build` 等价；2000 篇基准 full 1.11s → warm 0.30s / 单篇变化 0.27s。详见 `docs/PLAN-v23-links-cache-2026-12-22.md`。

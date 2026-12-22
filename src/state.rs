@@ -1438,6 +1438,9 @@ pub const SAVED_VIEW_RESULT_LIMIT: usize = 200;
 pub const SEMANTIC_RELATED_K: usize = 12;
 /// v0.5: 打开/切换笔记后，`last_note` 落盘前的防抖秒数（窗口关闭时立即落盘）。
 pub const LAST_NOTE_SAVE_DEBOUNCE_SECS: f64 = 1.0;
+/// v0.6.1 startup-smooth: vault 安装后 `config.json` 延迟写入的防抖秒数
+/// （首帧不再同步写盘；关窗时仍立即落盘）。
+pub const CONFIG_SAVE_DELAY_SECS: f64 = 0.25;
 /// v0.5: 打开/切换笔记总耗时超过这个毫秒数才写一行计时日志（不写正文）。
 pub const OPEN_SLOW_MS: u128 = 16;
 /// v0.5: 后台链接图构建每读这么多篇笔记让出一次，减轻 SMB 大库的 I/O 突发。
@@ -2598,6 +2601,33 @@ pub struct BodyPrefetch {
     peak: Arc<AtomicUsize>,
 }
 
+/// Link-graph preload running after a vault install (v0.6.1 startup-smooth).
+/// The install used to read every cached link entry on the UI thread; now the
+/// warm-up runs on a worker and [`AppState::poll_link_preload`] installs its
+/// result only when the vault generation/root/signature still match.
+struct LinkPreloadTask {
+    root: PathBuf,
+    generation: u64,
+    sig: u64,
+    started: std::time::Instant,
+    rx: std::sync::mpsc::Receiver<Option<(crate::links::LinkGraph, crate::links::links_cache::CacheReport)>>,
+}
+
+/// Git state read on a worker thread after a vault install.
+#[derive(Default)]
+struct GitRefreshOutcome {
+    is_repo: bool,
+    last_commit: Option<String>,
+    missing_identity: bool,
+}
+
+struct GitRefreshTask {
+    root: PathBuf,
+    generation: u64,
+    started: std::time::Instant,
+    rx: std::sync::mpsc::Receiver<GitRefreshOutcome>,
+}
+
 #[cfg(test)]
 thread_local! {
     /// `fs::metadata` calls made by `ensure_body_cache` on this thread. Thread-local so
@@ -3140,6 +3170,24 @@ pub struct AppState {
     /// revalidate startup). `None` when no warm install is pending; its generation is
     /// checked against [`Self::vault_generation`] so a switched vault never mixes in.
     pub vault_rescan: Option<crate::vault_cache::Rescan>,
+    /// v0.6.1 startup-smooth: warm-start cache read running on a worker thread.
+    vault_cache_load: Option<crate::vault_cache::CacheLoadTask>,
+    /// v0.6.1 startup-smooth: snapshot write running on a worker thread.
+    vault_cache_save: Option<crate::vault_cache::SaveTask>,
+    /// Snapshot queued behind the running write (keeps writes in order: two atomic
+    /// renames racing could otherwise leave the older snapshot on disk).
+    vault_cache_save_next: Option<(PathBuf, crate::vault_cache::VaultSnapshot)>,
+    /// v0.6.1 startup-smooth: link-graph warm-up after the first interactive frame.
+    link_preload: Option<LinkPreloadTask>,
+    /// v0.6.1 startup-smooth: background git state probe after a vault install.
+    git_refresh: Option<GitRefreshTask>,
+    /// v0.6.1 startup-smooth: debounce marker for a config write an install used to
+    /// do synchronously (`Some(f64::NEG_INFINITY)` arms it, `poll` stamps `t`).
+    config_save_at: Option<f64>,
+    /// Start instant of this shell for the `startup:` timeline log.
+    startup_t0: Option<std::time::Instant>,
+    /// The first-frame line was already written.
+    startup_first_frame: bool,
     /// Start instant of the running scan, for the elapsed-ms log (#61).
     pub scan_started: Option<std::time::Instant>,
     /// Notes + elapsed ms of the last finished scan (#61), shown in the sidebar.
@@ -3472,6 +3520,14 @@ impl AppState {
             vault_pending: None,
             scan_session: None,
             vault_rescan: None,
+            vault_cache_load: None,
+            vault_cache_save: None,
+            vault_cache_save_next: None,
+            link_preload: None,
+            git_refresh: None,
+            config_save_at: None,
+            startup_t0: Some(std::time::Instant::now()),
+            startup_first_frame: false,
             scan_started: None,
             last_scan: None,
             tree_limit: TREE_PAGE_SIZE,
@@ -3620,9 +3676,21 @@ impl AppState {
         vault::cleanup_stale_tmp_files(&root, std::time::SystemTime::now(), vault::TMP_FILE_MAX_AGE);
         // The walk already stat'd every note: reuse it for the fingerprint and the cache
         // instead of walking the vault a second time (expensive on SMB).
+        let snap_at = std::time::Instant::now();
         let snapshot = crate::vault_cache::snapshot(&root, &notes, &dirs, &sizes);
+        let snapshot_ms = snap_at.elapsed().as_millis();
+        let install_at = std::time::Instant::now();
         self.install_scanned_vault(root, notes, dirs, ms, Some(snapshot.signature));
+        self.startup_log(&format!(
+            "install {} ms (cold scan {ms} ms)",
+            install_at.elapsed().as_millis()
+        ));
+        let store_at = std::time::Instant::now();
         self.store_vault_cache(snapshot);
+        self.startup_log(&format!(
+            "snapshot store {} ms ({snapshot_ms} ms to build, cold synchronous)",
+            store_at.elapsed().as_millis()
+        ));
         true
     }
 
@@ -3687,8 +3755,14 @@ impl AppState {
         self.vault = Some(Vault { root: root.clone(), notes, dirs, expanded_dirs: expanded, ..Default::default() });
         self.config.vault_path = Some(root.to_string_lossy().to_string());
         self.push_recent_vault(&root);
-        self.persist_config();
-        self.refresh_git_state();
+        // v0.6.1 startup-smooth: the install no longer writes config.json, shells
+        // out to git or reads the whole link cache on the UI thread.
+        self.schedule_config_save();
+        if self.defer_config_saves {
+            self.start_git_refresh();
+        } else {
+            self.refresh_git_state();
+        }
         self.body_cache.clear();
         self.preview_cache.borrow_mut().clear();
         self.vault_sig = Some(signature.unwrap_or_else(|| scan_signature(&root)));
@@ -3698,13 +3772,18 @@ impl AppState {
         // the vault that was just installed.
         self.clear_links();
         // Warm the links panel from the persisted graph (no body reads when the
-        // cache is fully valid); a stale cache is left for `ensure_links`.
-        self.preload_links_cache();
+        // cache is fully valid); a stale cache is left for `ensure_links`. On the
+        // shell path this happens on a worker after the first frame.
+        if self.defer_config_saves {
+            self.start_link_preload();
+        } else {
+            self.preload_links_cache();
+        }
         self.load_views_for_vault();
         self.reset_embed_index_for_vault();
         self.record_scan(summary);
         if self.tabs.is_empty() {
-            let welcome = {
+            let (welcome, source) = {
                 let v = self.vault.as_ref();
                 let notes = v.map(|v| v.notes.as_slice()).unwrap_or(&[]);
                 // Restore the note that was active when the app last ran, if it still exists.
@@ -3713,12 +3792,21 @@ impl AppState {
                     .last_note
                     .clone()
                     .filter(|rel| notes.iter().any(|n| &n.rel == rel));
-                restored
-                    .or_else(|| vault::resolve_wikilink(notes, "欢迎"))
-                    .or_else(|| v.and_then(|v| v.notes.first().map(|n| n.rel.clone())))
+                if let Some(rel) = restored {
+                    (Some(rel), "last-note")
+                } else if let Some(rel) = vault::resolve_wikilink(notes, "欢迎") {
+                    (Some(rel), "welcome")
+                } else {
+                    (v.and_then(|v| v.notes.first().map(|n| n.rel.clone())), "first-note")
+                }
             };
             if let Some(rel) = welcome {
+                let open_at = std::time::Instant::now();
                 self.open_note(&rel);
+                self.startup_log(&format!(
+                    "open {source} {} ms",
+                    open_at.elapsed().as_millis()
+                ));
             }
         }
     }
@@ -3752,13 +3840,21 @@ impl AppState {
         if v.root != root {
             return false;
         }
+        let merge_at = std::time::Instant::now();
         let diff = crate::vault_cache::diff(&v.notes, &v.dirs, &outcome.notes, &outcome.dirs);
         let ms = outcome.elapsed.as_millis();
-        let snapshot = crate::vault_cache::snapshot(&root, &outcome.notes, &outcome.dirs, &outcome.sizes);
+        // The snapshot (signature hash included) was built on the rescan worker:
+        // this thread never re-serializes the 8k-note list, even for a no-op merge.
+        let snapshot = outcome.snapshot;
+        let snapshot_ms = outcome.snapshot_ms;
         if diff.is_empty() {
             // Cache already matched the disk: adopt the fresh signature and snapshot age.
             self.vault_sig = Some(snapshot.signature);
-            self.store_vault_cache(snapshot);
+            self.queue_vault_cache_save(snapshot);
+            self.startup_log(&format!(
+                "rescan merge {} ms (no changes, snapshot {snapshot_ms} ms)",
+                merge_at.elapsed().as_millis()
+            ));
             crate::log::log_line(
                 &self.app_dir,
                 &format!("vault rescan: no changes ({} notes in {} ms)", outcome.notes.len(), ms),
@@ -3787,7 +3883,299 @@ impl AppState {
             &self.app_dir,
             &format!("vault rescan merged: {} ({} notes in {} ms)", diff.summary(), snapshot.notes.len(), ms),
         );
-        self.store_vault_cache(snapshot);
+        self.queue_vault_cache_save(snapshot);
+        self.startup_log(&format!(
+            "rescan merge {} ms ({} notes, snapshot {snapshot_ms} ms)",
+            merge_at.elapsed().as_millis(),
+            self.vault.as_ref().map(|v| v.notes.len()).unwrap_or(0)
+        ));
+        true
+    }
+
+    /// v0.6.1 startup-smooth: GUI-shell variant of [`Self::begin_vault_load`]. The
+    /// cache read/parse runs on a worker thread; [`Self::poll_vault_cache_load`]
+    /// installs it (or falls back to the budgeted walk) on a later frame.
+    pub fn begin_vault_load_deferred(&mut self, path: &Path) -> Result<(), String> {
+        if !path.exists() {
+            if is_default_vault_path(path) {
+                create_default_vault(path).map_err(|e| e.to_string())?;
+            } else {
+                return Err(format!("vault 不存在: {}", path.display()));
+            }
+        }
+        if !self.defer_config_saves || crate::app::headless_scene_run() {
+            return self.begin_vault_load(path);
+        }
+        self.startup_log("vault open requested");
+        let generation = self.vault_generation;
+        self.vault_cache_load = Some(crate::vault_cache::spawn_load(
+            self.app_dir.clone(),
+            path.to_path_buf(),
+            generation,
+        ));
+        Ok(())
+    }
+
+    /// One poll of the deferred startup work: warm-cache install, rescan merge,
+    /// link preload, git probe, debounced config write and background snapshot
+    /// save. Returns true when something the UI shows changed.
+    pub fn poll_startup_work(&mut self, t: f64) -> bool {
+        let mut changed = false;
+        if self.poll_vault_cache_load() {
+            changed = true;
+        }
+        if self.poll_vault_rescan() {
+            changed = true;
+        }
+        if self.poll_link_preload() {
+            changed = true;
+        }
+        if self.poll_git_refresh() {
+            changed = true;
+        }
+        if self.poll_config_save(t) {
+            changed = true;
+        }
+        if self.poll_vault_cache_save() {
+            changed = true;
+        }
+        changed
+    }
+
+    /// True while any deferred startup task has work left (wake-up scheduling).
+    pub fn startup_work_pending(&self) -> bool {
+        self.vault_cache_load.is_some()
+            || self.vault_rescan.is_some()
+            || self.link_preload.is_some()
+            || self.git_refresh.is_some()
+            || self.vault_cache_save.is_some()
+            || self.vault_cache_save_next.is_some()
+            || self.config_save_at.is_some()
+    }
+
+    /// Log the first frame once (the first poll after `on_ready`).
+    pub fn note_first_frame(&mut self) {
+        if self.startup_first_frame || !crate::state::ui_ready() {
+            return;
+        }
+        self.startup_first_frame = true;
+        self.startup_log("first frame");
+    }
+
+    /// `startup:` timeline line with the elapsed ms since this shell was built.
+    /// Only the GUI shell path logs; headless renders and synchronous setup
+    /// paths never write a log file for it.
+    fn startup_log(&self, stage: &str) {
+        if !self.defer_config_saves || crate::app::headless_scene_run() {
+            return;
+        }
+        let ms = self.startup_t0.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+        crate::log::log_line(&self.app_dir, &format!("startup: {stage} ({ms} ms)"));
+    }
+
+    /// Install the background cache read, or start the budgeted walk on a miss /
+    /// an untrusted cache (the vault is the only source of truth either way).
+    fn poll_vault_cache_load(&mut self) -> bool {
+        let Some(task) = self.vault_cache_load.as_ref() else { return false };
+        let Some(outcome) = task.try_recv() else { return false };
+        let elapsed = task.elapsed().as_millis();
+        let root = task.root.clone();
+        let generation = task.generation;
+        self.vault_cache_load = None;
+        if generation != self.vault_generation {
+            return false;
+        }
+        match outcome {
+            crate::vault_cache::CacheLoad::Hit(snapshot) => {
+                let notes = crate::vault_cache::notes_from_snapshot(&snapshot);
+                let count = notes.len();
+                let dirs = snapshot.dirs.clone();
+                let signature = snapshot.signature;
+                self.startup_log(&format!("cache load {elapsed} ms ({count} notes)"));
+                let install_at = std::time::Instant::now();
+                self.install_scanned_vault(root.clone(), notes, dirs, elapsed, Some(signature));
+                self.startup_log(&format!(
+                    "install {} ms ({count} notes)",
+                    install_at.elapsed().as_millis()
+                ));
+                let generation = self.vault_generation;
+                self.vault_rescan = Some(crate::vault_cache::spawn_rescan(&root, generation));
+                true
+            }
+            crate::vault_cache::CacheLoad::Miss => {
+                self.startup_log(&format!("cache load {elapsed} ms (miss)"));
+                if let Err(e) = self.start_vault_scan(&root) {
+                    self.set_toast(format!("打开 vault 失败: {e}"));
+                }
+                true
+            }
+            crate::vault_cache::CacheLoad::Invalid(why) => {
+                self.startup_log(&format!("cache load {elapsed} ms (invalid)"));
+                crate::log::log_line(&self.app_dir, &format!("vault cache discarded: {why}"));
+                if let Err(e) = self.start_vault_scan(&root) {
+                    self.set_toast(format!("打开 vault 失败: {e}"));
+                }
+                true
+            }
+        }
+    }
+
+    /// Warm the link graph on a worker after install instead of blocking the first
+    /// frame: it reads every cached entry and assembles the graph.
+    fn start_link_preload(&mut self) {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        let raw = self.vault.as_ref().map(|v| v.notes.clone()).unwrap_or_default();
+        let sig = self.vault_sig.unwrap_or_else(|| scan_signature(&root));
+        let dir = link_cache_dir(&self.app_dir, &root);
+        let generation = self.vault_generation;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let walk_root = root.clone();
+        std::thread::spawn(move || {
+            let notes = links_notes_with_fresh_mtimes(&walk_root, &raw);
+            let out = crate::links::links_cache::preload_cached_graph(&notes, &dir, Some(sig));
+            let _ = tx.send(out);
+        });
+        self.link_preload = Some(LinkPreloadTask {
+            root,
+            generation,
+            sig,
+            started: std::time::Instant::now(),
+            rx,
+        });
+    }
+
+    /// Apply a finished background link preload. A switched vault, a newer scan or
+    /// a changed signature discards the result instead of installing it.
+    fn poll_link_preload(&mut self) -> bool {
+        let Some(task) = self.link_preload.as_ref() else { return false };
+        let Some(outcome) = task.rx.try_recv().ok() else { return false };
+        let elapsed = task.started.elapsed().as_millis();
+        let task = self.link_preload.take().expect("checked above");
+        if task.generation != self.vault_generation
+            || self.vault.as_ref().is_none_or(|v| v.root != task.root)
+            || self.vault_sig != Some(task.sig)
+        {
+            self.startup_log(&format!("link preload {elapsed} ms (discarded)"));
+            return false;
+        }
+        match outcome {
+            Some((graph, report)) => {
+                // A background build may have installed a fresher graph meanwhile.
+                if self.link_graph_sig != Some(task.sig) {
+                    self.link_graph = Some(graph);
+                    self.link_graph_sig = Some(task.sig);
+                    self.link_graph_ms = report.load_ms;
+                    self.ui_log(&format!("链接图缓存预载（后台）: ms={}", report.load_ms));
+                }
+                self.startup_log(&format!("link preload {elapsed} ms (warm)"));
+            }
+            None => self.startup_log(&format!("link preload {elapsed} ms (miss)")),
+        }
+        true
+    }
+
+    /// Probe the git state on a worker after install (it shells out to `git`).
+    fn start_git_refresh(&mut self) {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        let generation = self.vault_generation;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe_root = root.clone();
+        std::thread::spawn(move || {
+            let is_repo = crate::git::is_git_repo(&probe_root);
+            let last_commit = if is_repo { crate::git::last_commit_short(&probe_root) } else { None };
+            let missing_identity = is_repo && crate::git::missing_git_identity(&probe_root);
+            let _ = tx.send(GitRefreshOutcome { is_repo, last_commit, missing_identity });
+        });
+        self.git_refresh = Some(GitRefreshTask {
+            root,
+            generation,
+            started: std::time::Instant::now(),
+            rx,
+        });
+    }
+
+    fn poll_git_refresh(&mut self) -> bool {
+        let Some(task) = self.git_refresh.as_ref() else { return false };
+        let Some(outcome) = task.rx.try_recv().ok() else { return false };
+        let elapsed = task.started.elapsed().as_millis();
+        let task = self.git_refresh.take().expect("checked above");
+        if task.generation != self.vault_generation
+            || self.vault.as_ref().is_none_or(|v| v.root != task.root)
+        {
+            return false;
+        }
+        self.git.is_repo = outcome.is_repo;
+        self.git.last_commit = outcome.last_commit;
+        self.git.auto_commit = self.config.git.auto_commit && outcome.is_repo;
+        self.git.missing_identity = outcome.missing_identity;
+        self.startup_log(&format!("git state {elapsed} ms (repo={})", outcome.is_repo));
+        true
+    }
+
+    /// v0.6.1 startup-smooth: write `config.json` from `poll` instead of inside the
+    /// vault install. Close hooks still persist synchronously.
+    fn schedule_config_save(&mut self) {
+        if self.defer_config_saves {
+            self.config_save_at = Some(f64::NEG_INFINITY);
+        } else {
+            self.persist_config();
+        }
+    }
+
+    fn poll_config_save(&mut self, t: f64) -> bool {
+        let Some(since) = self.config_save_at else { return false };
+        if since == f64::NEG_INFINITY {
+            self.config_save_at = Some(t);
+            return false;
+        }
+        if t - since < CONFIG_SAVE_DELAY_SECS {
+            return false;
+        }
+        self.config_save_at = None;
+        let at = std::time::Instant::now();
+        self.persist_config();
+        self.startup_log(&format!("config write {} ms", at.elapsed().as_millis()));
+        true
+    }
+
+    /// Persist a scan snapshot: on the shell path the JSON serialize + atomic
+    /// write runs on a worker, so the UI thread never touches the 8k-note list.
+    fn queue_vault_cache_save(&mut self, snapshot: crate::vault_cache::VaultSnapshot) {
+        if crate::app::headless_scene_run() {
+            return;
+        }
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        if self.defer_config_saves {
+            if self.vault_cache_save.is_some() {
+                // One writer at a time: the next snapshot starts when this one lands.
+                self.vault_cache_save_next = Some((root, snapshot));
+            } else {
+                self.vault_cache_save =
+                    Some(crate::vault_cache::spawn_save(self.app_dir.clone(), root, snapshot));
+            }
+        } else {
+            self.store_vault_cache(snapshot);
+        }
+    }
+
+    fn poll_vault_cache_save(&mut self) -> bool {
+        let Some(task) = self.vault_cache_save.as_ref() else { return false };
+        let Some(outcome) = task.try_recv() else { return false };
+        let elapsed = task.elapsed().as_millis();
+        let notes = task.notes;
+        self.vault_cache_save = None;
+        match outcome {
+            Ok(_) => {
+                self.startup_log(&format!("snapshot store {elapsed} ms ({notes} notes, background)"))
+            }
+            Err(e) => {
+                crate::log::log_line(&self.app_dir, &format!("vault cache write failed: {e}"))
+            }
+        }
+        if let Some((root, snapshot)) = self.vault_cache_save_next.take() {
+            self.vault_cache_save =
+                Some(crate::vault_cache::spawn_save(self.app_dir.clone(), root, snapshot));
+        }
         true
     }
 
@@ -3889,6 +4277,14 @@ impl AppState {
         // Any warm-start rescan belongs to the old vault: its generation check would
         // discard it anyway, but drop it now so it cannot even be polled.
         self.vault_rescan = None;
+        // v0.6.1 startup-smooth: same for the cache read, link preload and git probe.
+        // The snapshot write is left running: it is keyed by the old vault's root and
+        // can only ever write that vault's own derived cache.
+        self.vault_cache_load = None;
+        self.vault_cache_save_next = None;
+        self.link_preload = None;
+        self.git_refresh = None;
+        self.config_save_at = None;
         self.tabs.clear();
         self.active_tab = None;
         self.editor_tab = None;
@@ -3973,7 +4369,7 @@ impl AppState {
         self.invalidate_links();
         self.refresh_backlinks();
         self.record_scan(summary);
-        self.store_vault_cache(snapshot);
+        self.queue_vault_cache_save(snapshot);
     }
 
     pub fn refresh_search(&mut self) {
@@ -10375,7 +10771,11 @@ mod ui_robust_tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(rels(&second), vec!["a.md".to_string(), "c.md".to_string()], "rescan merged the changes");
-        // The merged result is persisted for the next start.
+        // The merged result is persisted for the next start (on a worker).
+        while second.vault_cache_save.is_some() {
+            second.poll_vault_cache_save();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         assert!(matches!(crate::vault_cache::load(&app_dir, &vault_dir), crate::vault_cache::CacheLoad::Hit(_)));
         let _ = fs::remove_dir_all(&root);
     }
@@ -10433,6 +10833,206 @@ mod ui_robust_tests {
         assert_eq!(s.vault.as_ref().unwrap().notes.len(), 1);
         assert_eq!(s.vault.as_ref().unwrap().notes[0].rel, "b.md", "no notes leak from vault A");
         assert!(!s.poll_vault_rescan());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// v0.6.1 startup-smooth: the warm cache is read/parsed on a worker; the UI only
+    /// polls it in and then starts the reconciling rescan.
+    #[test]
+    fn deferred_vault_load_reads_the_cache_off_thread_then_installs() {
+        use crate::vault_cache::CacheLoad;
+        let root = tmp("deferred-load");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        for i in 0..30 {
+            fs::write(vault_dir.join(format!("n{i:02}.md")), format!("# n{i}\n")).unwrap();
+        }
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        // First run fills the cache synchronously.
+        AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone())).flush_pending_vault();
+        assert!(matches!(crate::vault_cache::load(&app_dir, &vault_dir), CacheLoad::Hit(_)));
+
+        let mut s = AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone()));
+        let path = s.vault_pending.clone().unwrap();
+        s.begin_vault_load_deferred(&path).unwrap();
+        assert!(s.vault.is_none(), "the cache read is deferred, not done inline");
+        assert!(s.vault_cache_load.is_some());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.vault.is_none() && std::time::Instant::now() < deadline {
+            s.poll_startup_work(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(s.vault.as_ref().expect("installed by poll").notes.len(), 30);
+        assert!(s.vault_rescan.is_some(), "install starts the reconciling rescan");
+        assert!(s.vault_cache_load.is_none());
+        // The startup timeline is in the log, not just the total.
+        let log = fs::read_to_string(crate::log::log_path(&app_dir)).unwrap_or_default();
+        assert!(log.contains("startup: cache load") && log.contains("startup: install"), "{log}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A corrupt cache on the deferred path falls back to the budgeted walk exactly
+    /// like the blocking path.
+    #[test]
+    fn deferred_vault_load_falls_back_on_a_corrupt_cache() {
+        let root = tmp("deferred-corrupt");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone())).flush_pending_vault();
+        fs::write(crate::vault_cache::cache_path(&app_dir, &vault_dir), b"{broken").unwrap();
+
+        let mut s = AppState::setup_shell(app_dir, Some(vault_dir));
+        let path = s.vault_pending.clone().unwrap();
+        s.begin_vault_load_deferred(&path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.scan_session.is_none() && std::time::Instant::now() < deadline {
+            s.poll_startup_work(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(s.scan_session.is_some(), "an untrusted cache starts the walk");
+        assert!(s.vault_rescan.is_none());
+        while !s.step_vault_scan(usize::MAX) {}
+        assert_eq!(s.vault.as_ref().unwrap().notes.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// v0.6.1 startup-smooth: the link-graph preload is warmed on a worker after
+    /// install; the graph is still available once polled in.
+    #[test]
+    fn link_preload_is_deferred_but_installs_when_polled() {
+        let root = tmp("deferred-preload");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        for i in 0..80 {
+            fs::write(vault_dir.join(format!("n{i:02}.md")), format!("# n{i}\n\nlinks [[n00]]\n")).unwrap();
+        }
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        // Fill the link cache synchronously through the headless path.
+        let mut first = AppState::setup(app_dir.clone(), Some(vault_dir.clone()));
+        assert!(first.ensure_links());
+        drop(first);
+
+        let mut s = AppState::setup_shell(app_dir, Some(vault_dir));
+        let path = s.vault_pending.clone().unwrap();
+        s.begin_vault_load(&path).unwrap();
+        assert!(s.link_preload.is_some(), "preload is queued, not run inline");
+        assert!(s.link_graph.is_none(), "nothing installed on the UI thread");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.link_preload.is_some() && std::time::Instant::now() < deadline {
+            s.poll_startup_work(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(s.link_graph.is_some(), "poll installs the preloaded graph");
+        assert_eq!(s.link_graph_sig, s.vault_sig);
+        assert!(!s.ensure_links(), "the preloaded graph is already fresh");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// v0.6.1 startup-smooth: a vault switch drops the old vault's preload instead of
+    /// letting its graph land in the new vault.
+    #[test]
+    fn vault_switch_discards_the_old_vaults_link_preload() {
+        let root = tmp("switch-preload");
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        for i in 0..40 {
+            fs::write(a.join(format!("a{i:02}.md")), "# A\n\n[[a00]]\n").unwrap();
+            fs::write(b.join(format!("b{i:02}.md")), "# B\n\n[[b00]]\n").unwrap();
+        }
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let mut warm = AppState::setup(app_dir.clone(), Some(a.clone()));
+        warm.ensure_links();
+        drop(warm);
+        // Both vaults have a persisted graph, so a preload for either can hit.
+        let mut warm_b = AppState::setup(app_dir.clone(), Some(b.clone()));
+        warm_b.ensure_links();
+        drop(warm_b);
+
+        let mut s = AppState::setup_shell(app_dir, Some(a.clone()));
+        let path = s.vault_pending.clone().unwrap();
+        s.begin_vault_load(&path).unwrap();
+        assert!(s.link_preload.is_some());
+        s.switch_vault(&b).unwrap();
+        assert_eq!(s.link_preload.as_ref().map(|task| task.root.clone()), Some(b.clone()), "only the new vault's preload remains");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.link_preload.is_some() && std::time::Instant::now() < deadline {
+            s.poll_startup_work(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(s.link_graph_sig, s.vault_sig, "graph belongs to the switched vault");
+        let rels: Vec<String> = s.vault.as_ref().unwrap().notes.iter().map(|n| n.rel.clone()).collect();
+        assert!(rels.iter().all(|r| r.starts_with("b")), "{rels:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// v0.6.1 startup-smooth: an install only arms the config write; `poll` persists it.
+    #[test]
+    fn install_defers_the_config_write_to_poll() {
+        let root = tmp("deferred-config");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone())).flush_pending_vault();
+
+        let mut s = AppState::setup_shell(app_dir, Some(vault_dir));
+        let path = s.vault_pending.clone().unwrap();
+        reset_config_save_count();
+        s.begin_vault_load(&path).unwrap();
+        assert_eq!(config_save_count(), 0, "install must not write config.json inline");
+        assert!(s.config_save_at.is_some(), "write is armed");
+        assert!(!s.poll_config_save(10.0), "first poll stamps the debounce");
+        assert!(!s.poll_config_save(10.1), "still inside the window");
+        assert_eq!(config_save_count(), 0);
+        assert!(s.poll_config_save(10.5), "settled: one write");
+        assert_eq!(config_save_count(), 1);
+        assert!(!s.poll_config_save(20.0));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// v0.6.1 startup-smooth: a rescan's snapshot is serialized on its worker; the UI
+    /// thread only queues the write and polls it.
+    #[test]
+    fn rescan_snapshot_write_runs_in_the_background() {
+        use crate::vault_cache::CacheLoad;
+        let root = tmp("rescan-save");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone())).flush_pending_vault();
+        // Added after the cache was written but before the rescan starts: the walk
+        // always sees it, so the merge path is deterministic.
+        fs::write(vault_dir.join("new.md"), "# New\n").unwrap();
+
+        let mut s = AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone()));
+        let path = s.vault_pending.clone().unwrap();
+        s.begin_vault_load(&path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.vault_rescan.is_some() && std::time::Instant::now() < deadline {
+            s.poll_vault_rescan();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(s.vault_rescan.is_none(), "rescan finished");
+        assert!(s.vault_cache_save.is_some(), "the write was queued, not done inline");
+        while s.vault_cache_save.is_some() {
+            s.poll_vault_cache_save();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let CacheLoad::Hit(snapshot) = crate::vault_cache::load(&app_dir, &vault_dir) else {
+            panic!("merged cache must be valid")
+        };
+        assert!(snapshot.notes.iter().any(|n| n.rel == "new.md"), "merged result persisted");
         let _ = fs::remove_dir_all(&root);
     }
 
