@@ -361,6 +361,71 @@ fn edit_pane(s: &AppState, k: &Kit) -> El {
         .child(area)
 }
 
+/// Placeholder painted while a preview is deferred (v23 open-fast). For a huge note it
+/// explains why nothing rendered yet and offers an explicit 「渲染预览」 action; for the
+/// ordinary one-frame defer it just says the preview is coming.
+fn preview_skeleton(s: &AppState, tab: &crate::state::Tab, k: &Kit, large: bool) -> El {
+    let c = &k.c;
+    let mut card = col()
+        .key("preview")
+        .w_full()
+        .gap(10.0)
+        .px(14.0)
+        .py(16.0)
+        .radius(8.0)
+        .fill(c.layer_02);
+    if large {
+        let kb = tab.draft.len() / 1024;
+        let mut actions = row().gap(8.0).items_center();
+        if !s.preview_full {
+            actions = actions.child(
+                Button::new("渲染预览")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| {
+                        if let Some(rel) = s.active_tab().map(|t| t.note_path.clone()) {
+                            s.request_large_preview(&rel);
+                        }
+                    })
+                    .build(k)
+                    .key("preview-render-large"),
+            );
+        }
+        actions = actions.child(
+            Button::new("编辑")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.set_mode(EditorMode::Edit))
+                .build(k)
+                .key("preview-skeleton-edit"),
+        );
+        card = card
+            .child(
+                text(format!("笔记约 {kb}KB，预览已暂停渲染。"))
+                    .font(k.ty.ui_medium)
+                    .color(c.text_base)
+                    .wrap()
+                    .key("preview-skeleton-title"),
+            )
+            .child(
+                text("直接渲染这么大的 Markdown 会让界面卡住 0.8–3 秒。需要时再点「渲染预览」。")
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .wrap()
+                    .key("preview-skeleton-hint"),
+            )
+            .child(actions);
+    } else {
+        card = card.child(
+            text("正在准备预览…")
+                .font(k.ty.ui)
+                .color(c.text_muted)
+                .key("preview-skeleton-title"),
+        );
+    }
+    card
+}
+
 /// Preview-only center content: rendered Markdown in a centered column capped to the
 /// layout's reading width.
 fn preview_pane(
@@ -376,8 +441,22 @@ fn preview_pane(
     let key = preview_key(s, tab, window_width, dark);
     // Scope the borrow: the match below inserts on a miss.
     let cached = { s.preview_cache.borrow_mut().get(&key, source) };
+    // v23 open-fast: on a miss, decide whether this frame may render at all. The first
+    // frame after an open/switch paints a skeleton and asks for a repaint; huge notes
+    // stay on the skeleton until the user explicitly asks for their preview.
+    let paint = if cached.is_none() {
+        s.preview_paint(tab, source.len())
+    } else {
+        crate::state::PreviewPaint::Render
+    };
     let rendered = match cached {
-        Some(hit) => hit,
+        Some(hit) => Some(hit),
+        None if paint != crate::state::PreviewPaint::Render => {
+            if paint == crate::state::PreviewPaint::Skeleton {
+                s.schedule_preview_repaint();
+            }
+            None
+        }
         None => {
             let md = wikilinks_to_markdown(source);
             // Local images only: the callback resolves inside the vault and decodes
@@ -403,11 +482,13 @@ fn preview_pane(
                 .build(k)
                 .key("preview");
             s.preview_cache.borrow_mut().insert(key, source.to_string(), el.clone());
-            el
+            Some(el)
         }
     };
     let mut body = col().key("preview-body").w_full().gap(12.0);
-    if truncated {
+    if rendered.is_none() {
+        body = body.child(preview_skeleton(s, tab, k, paint == crate::state::PreviewPaint::SkeletonLarge));
+    } else if truncated {
         let notice = preview_truncated_notice(tab.draft.len(), source.len());
         body = body.child(
             row()
@@ -439,7 +520,9 @@ fn preview_pane(
                 ),
         );
     }
-    body = body.child(rendered);
+    if let Some(rendered) = rendered {
+        body = body.child(rendered);
+    }
     col()
         .key("preview-scroll")
         .w_full()
@@ -822,7 +905,13 @@ mod tests {
         rt.frame(0.0);
         rt.update(|s, _| s.open_note("big.md"));
         rt.update(|s, _| s.set_mode(EditorMode::Preview));
+        // v23 open-fast: the first preview frame must paint the skeleton, not parse Markdown.
+        let preview_len = rt.state.preview_cache.borrow().len();
+        let t0 = Instant::now();
         rt.frame(0.0);
+        let t_preview_first = t0.elapsed();
+        let deferred_render = rt.state.preview_cache.borrow().len() == preview_len;
+        assert!(deferred_render, "the 455KB preview must be deferred on the first frame");
 
         let draft = rt.state.active_tab().unwrap().draft.clone();
         let t0 = Instant::now();
@@ -846,7 +935,7 @@ mod tests {
         rt.frame(0.0);
         let t_next_frame = t0.elapsed();
         eprintln!(
-            "455KB probe ({} bytes): TextEdit::new {t_new:?}, set_mode {t_set_mode:?}, view build {t_build:?}, first edit frame {t_first_frame:?}, next frame {t_next_frame:?}",
+            "455KB probe ({} bytes): preview first frame (deferred={deferred_render}) {t_preview_first:?}, TextEdit::new {t_new:?}, set_mode {t_set_mode:?}, view build {t_build:?}, first edit frame {t_first_frame:?}, next frame {t_next_frame:?}",
             draft.len()
         );
         let _ = fs::remove_dir_all(&root);
