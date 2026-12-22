@@ -3,6 +3,7 @@
 ## v0.6.2（未发布）
 
 - **搜索丝滑收口（search-silky lane）**：结果页按「实际渲染内容」memo 化、pending 指示移入固定高度标题、文本变化即丢弃在途旧答案；8000 篇基准每键重建 321→169（搜索子树 157→0）。详见 `docs/PLAN-v062-search-silky.md`。
+- **测试构建通道（不走正式 Release）**：新增 `.github/workflows/test-build.yml`，推送 `test-build` 分支或手动触发即可出三端（Linux x64 / macOS arm64 / Windows x64）测试包；复用正式 release 的构建矩阵与守卫，但只上传 GitHub Actions artifact（`test-build-<platform>-<short-sha>`，含 commit sha，保留 14 天），不 bump 版本、不打 tag、不建 GitHub Release、不写 R2 / `latest.json`。配套 `scripts/fetch-test-build.sh`（按 run id / commit / 平台下载）与 `docs/SYNC-DEPLOY.md` 第 11 节。正式发布流程不变。
 
 ## v0.6.1 — 2026-12-22
 

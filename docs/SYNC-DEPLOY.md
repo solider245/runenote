@@ -392,6 +392,80 @@ python3 scripts/deploy/hub-rebuild.py --rollback-from /vol2/1000/runenote-hub/hu
 
 ---
 
+## 11. 测试构建通道（不走正式 Release）2026-12-22
+
+用途：多端真机测试想要三平台二进制时，走 git/CI 出一个**测试包**，不 bump 版本、不打 tag、不发正式 Release、不写 R2、不动 `latest.json`。
+
+工作流：`.github/workflows/test-build.yml`。构建矩阵和守卫与 `release.yml` 的 `build` job 一致（Linux x64 / macOS arm64 / Windows x64，含 Windows GUI subsystem 与 linux glibc ≤ 2.35 守卫），但**没有 `publish` job**：只上传 GitHub Actions artifact。
+
+### 11.1 触发
+
+- **推 `test-build` 分支**：任何推送到 GitHub 上 `test-build` 分支的 commit 都会触发（`push.branches: [test-build]`）。日常用法：在本地分支改完直接 `git push github HEAD:test-build`，不需要合并到 main。
+- **手动**：GitHub → Actions → `test-build` → Run workflow（`workflow_dispatch`），可选择分支。
+- 同一 ref 的旧 run 会被新 run 取消（`concurrency.cancel-in-progress`）。
+
+### 11.2 等待
+
+```bash
+gh run list -w test-build.yml -L 5            # 找 run id / 状态
+gh run watch <run-id>                        # 跟到结束
+```
+
+三端并行构建，正常几分钟；失败时 `gh run view <run-id> --log-failed` 看日志。
+
+### 11.3 下载
+
+artifact 名格式：`test-build-<platform>-<short-sha>`，例如 `test-build-linux-x64-88f70cb`。
+
+仓库自带脚本（不存任何 token，复用 `gh` 登录）：
+
+```bash
+scripts/fetch-test-build.sh                  # 最新成功 run，三端全下
+scripts/fetch-test-build.sh --platform linux-x64
+scripts/fetch-test-build.sh --sha 88f70cb     # 按 commit 取
+scripts/fetch-test-build.sh --run <run-id> --out /tmp/rn
+scripts/fetch-test-build.sh --list           # 先看最近 run
+```
+
+手工等价命令：
+
+```bash
+gh run download <run-id> -n test-build-linux-x64-88f70cb -D out/linux
+```
+
+### 11.4 解压 / 运行
+
+`gh run download` 会**自动解压** artifact zip 到目标目录；从网页 UI 下载的 zip 需要自己 `unzip`。每个 artifact 内含二进制 + `BUILD-INFO.txt`（platform / commit / ref / run_id / cargo_version / built_at）。
+
+GitHub Actions 不保留可执行位（上传后变 644），Unix 端要补一下：
+
+```bash
+chmod +x out/linux/runenote
+./out/linux/runenote --version
+```
+
+Windows 直接用 `runenote.exe`；macOS arm64 二进制在 Intel runner 上交叉编译，真机跑之前如遇 Gatekeeper 提示需手动放行（未签名）。
+
+### 11.5 与正式 Release 的区别
+
+| | 测试构建（test-build） | 正式 Release（release.yml） |
+|---|---|---|
+| 触发 | push `test-build` 分支 / 手动 | push `v*` tag / 手动 |
+| 版本号 / tag | 不改、不打 | 改 `Cargo.toml` 并打 tag |
+| GitHub Release | 不创建 | 创建/更新 |
+| R2 / `latest.json` | 不写 | `sync_r2.sh` 同步 |
+| 产物 | Actions artifact（原始二进制） | dist（含 `checksums.txt`、`latest.json`） |
+| 更新器可见 | 否（客户端不会自动更新到它） | 是 |
+
+### 11.6 保留期 / 清理
+
+- artifact `retention-days: 14`，过期由 GitHub 自动清理；仓库默认 artifact 配额也适用。
+- 手动提前清理：`gh api -X DELETE repos/<owner>/<repo>/actions/artifacts/<artifact-id>`（`gh api repos/<owner>/<repo>/actions/artifacts --jq '.artifacts[] | [.id,.name] | @tsv'` 查 id）。
+- 不需要了可删远端分支：`git push github --delete test-build`（会停止后续 push 触发；已生成的 run/artifact 仍按保留期清理）。
+- 测试包是临时物，不做长期归档；要留版本请走正式 Release。
+
+---
+
 ## 相关文档
 
 - `docs/serve-hub.md` — `runenote serve` 协议、API、客户端 Hub 模式、冲突策略（本文的技术基础）

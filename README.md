@@ -105,6 +105,10 @@ Claude Code / Codex / opencode 会自动读取 `AGENTS.md`；也可以直接粘�
 发布：改 Cargo.toml 的 version → 推送 tag `vX.Y.Z`（或在 Actions 手动跑 release workflow），
 流水线会自动构建三平台二进制 + checksums.txt + latest.json。先用 `cargo run -- --vault fixtures/vault`
 或 `cargo test` 本地验，别直接烧发布。
+
+只想多端测试、不发布：推 `test-build` 分支（或手动跑 `test-build` workflow），产物是带 commit sha 的
+Actions artifact，不动版本号 / tag / Release / R2；下载用 `scripts/fetch-test-build.sh`，
+细节见 `docs/SYNC-DEPLOY.md` 第 11 节。
 ```
 
 其它可用的「一键」入口：
