@@ -8715,10 +8715,10 @@ impl AppState {
                     .map(|d| d.as_nanos())
                     .unwrap_or(0);
                 let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                let (_, body) = crate::vault::split_frontmatter(&content);
+                let (frontmatter, body) = crate::vault::split_frontmatter(&content);
                 body_cache.insert(
                     rel.to_string(),
-                    BodyCacheEntry { mtime_ns, len, body: body.clone() },
+                    BodyCacheEntry { mtime_ns, len, frontmatter, body: body.clone() },
                 );
                 Some(body)
             };
