@@ -280,8 +280,12 @@ pub fn diff(
 pub struct RescanOutcome {
     pub notes: Vec<NoteMeta>,
     pub dirs: Vec<String>,
-    pub sizes: BTreeMap<String, u64>,
     pub elapsed: Duration,
+    /// Snapshot built on the worker thread, so the UI thread never re-serializes
+    /// (or re-hashes) the 8k-note list just to persist it.
+    pub snapshot: VaultSnapshot,
+    /// Time spent building [`Self::snapshot`] (signature hash included).
+    pub snapshot_ms: u128,
 }
 
 /// A background full walk started after a warm cache install. Holds the
@@ -311,16 +315,95 @@ pub fn spawn_rescan(root: &Path, generation: u64) -> Rescan {
     std::thread::spawn(move || {
         let started = Instant::now();
         let (notes, dirs, sizes) = vault::scan_with_sizes(&walk_root);
+        let elapsed = started.elapsed();
+        let snapshot_started = Instant::now();
+        let snapshot = snapshot(&walk_root, &notes, &dirs, &sizes);
+        let snapshot_ms = snapshot_started.elapsed().as_millis();
         let _ = tx.send(RescanOutcome {
             notes,
             dirs,
-            sizes,
-            elapsed: started.elapsed(),
+            elapsed,
+            snapshot,
+            snapshot_ms,
         });
     });
     Rescan {
         root: root.to_path_buf(),
         generation,
+        rx,
+    }
+}
+
+/// A cache read running on a background thread (v0.6.1 startup-smooth): parsing and
+/// validating an 8k-note snapshot must not happen on the UI thread before the first
+/// interactive frame. Holds the vault generation it belongs to so a switched vault
+/// discards the result instead of installing it.
+pub struct CacheLoadTask {
+    pub root: PathBuf,
+    pub generation: u64,
+    started: Instant,
+    rx: Receiver<CacheLoad>,
+}
+
+impl CacheLoadTask {
+    /// The finished read, if the worker already sent it.
+    pub fn try_recv(&self) -> Option<CacheLoad> {
+        self.rx.try_recv().ok()
+    }
+
+    /// Time since the read was spawned (queue + read + parse).
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+/// Spawn [`load`] off the UI thread for `root`. The thread is detached: dropping the
+/// task (vault switch) simply discards its result.
+pub fn spawn_load(app_dir: PathBuf, root: PathBuf, generation: u64) -> CacheLoadTask {
+    let (tx, rx) = mpsc::channel();
+    let load_root = root.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(load(&app_dir, &load_root));
+    });
+    CacheLoadTask {
+        root,
+        generation,
+        started: Instant::now(),
+        rx,
+    }
+}
+
+/// A snapshot write running on a background thread. Serializing and writing the
+/// snapshot of a large vault used to run on the UI thread after every rescan.
+pub struct SaveTask {
+    /// Notes in the snapshot, for the timing log.
+    pub notes: usize,
+    started: Instant,
+    rx: Receiver<std::io::Result<PathBuf>>,
+}
+
+impl SaveTask {
+    /// The write result, if the worker already finished.
+    pub fn try_recv(&self) -> Option<std::io::Result<PathBuf>> {
+        self.rx.try_recv().ok()
+    }
+
+    /// Time since the write was spawned.
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+/// Serialize + write `snapshot` off the UI thread (atomic, 0600 as in [`save`]).
+pub fn spawn_save(app_dir: PathBuf, root: PathBuf, snapshot: VaultSnapshot) -> SaveTask {
+    let notes = snapshot.notes.len();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(save(&app_dir, &root, &snapshot));
+    });
+    SaveTask {
+        notes,
+        started: Instant::now(),
         rx,
     }
 }
@@ -484,5 +567,105 @@ mod tests {
             "warm read should stay in the same ballpark as the cold walk: {warm:?} vs {cold:?}"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// v0.6.1 startup-smooth: the background read returns the same validated snapshot as
+    /// the blocking one, and its generation is carried for the vault-switch check.
+    #[test]
+    fn spawn_load_matches_the_blocking_load() {
+        let root = tmp("spawn-load");
+        build_vault(&root, 40);
+        let (notes, dirs, sizes) = vault::scan_with_sizes(&root);
+        let app_dir = root.join(".app");
+        save(&app_dir, &root, &snapshot(&root, &notes, &dirs, &sizes)).unwrap();
+
+        let task = spawn_load(app_dir.clone(), root.clone(), 7);
+        assert_eq!(task.generation, 7);
+        assert_eq!(task.root, root);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut got = None;
+        while Instant::now() < deadline {
+            if let Some(res) = task.try_recv() {
+                got = Some(res);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let CacheLoad::Hit(snapshot) = got.expect("background read finishes") else {
+            panic!("expected a hit")
+        };
+        let CacheLoad::Hit(blocking) = load(&app_dir, &root) else {
+            panic!("blocking read must hit too")
+        };
+        assert_eq!(snapshot, blocking);
+        assert!(task.elapsed() > Duration::ZERO);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// v0.6.1 startup-smooth: queueing a snapshot write returns immediately and the file
+    /// lands from the worker, so the UI thread never serializes the JSON.
+    #[test]
+    fn spawn_save_writes_in_the_background() {
+        let root = tmp("spawn-save");
+        build_vault(&root, 120);
+        let (notes, dirs, sizes) = vault::scan_with_sizes(&root);
+        let snap = snapshot(&root, &notes, &dirs, &sizes);
+        let notes_len = snap.notes.len();
+        let app_dir = root.join(".app");
+
+        let queued = Instant::now();
+        let task = spawn_save(app_dir.clone(), root.clone(), snap.clone());
+        let queue_ms = queued.elapsed();
+        assert_eq!(task.notes, notes_len);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut result = None;
+        while Instant::now() < deadline {
+            if let Some(res) = task.try_recv() {
+                result = Some(res);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        result.expect("worker reports back").unwrap();
+        let CacheLoad::Hit(saved) = load(&app_dir, &root) else {
+            panic!("the worker's write must be a valid cache")
+        };
+        assert_eq!(saved, snap);
+        eprintln!("vault-cache spawn_save: queued in {queue_ms:?}, {notes_len} notes");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 8k-note JSON encode/decode cost (the part that used to run on the UI thread).
+    #[test]
+    fn snapshot_serialization_of_8k_notes_is_measured() {
+        let notes: Vec<CachedNote> = (0..8000)
+            .map(|i| CachedNote {
+                rel: format!("some/nested/folder/note-{i:05}.md"),
+                mtime: 1_700_000_000_000_000_000 + i as u64,
+                size: 1024 + i as u64,
+            })
+            .collect();
+        let dirs: Vec<String> = (0..300).map(|i| format!("some/nested/folder-{i}")).collect();
+        let snap = VaultSnapshot {
+            version: CACHE_VERSION,
+            vault_key: "0123456789abcdef".to_string(),
+            saved_at: 1,
+            signature: 42,
+            notes,
+            dirs,
+        };
+        let enc = Instant::now();
+        let bytes = serde_json::to_vec(&snap).unwrap();
+        let encode = enc.elapsed();
+        let dec = Instant::now();
+        let back: VaultSnapshot = serde_json::from_slice(&bytes).unwrap();
+        let decode = dec.elapsed();
+        assert_eq!(back.notes.len(), 8000);
+        eprintln!(
+            "vault-cache 8k: json {} bytes, encode {encode:?}, decode {decode:?}",
+            bytes.len()
+        );
+        assert!(encode + decode < Duration::from_secs(2), "8k encode+decode {encode:?}+{decode:?}");
     }
 }

@@ -341,6 +341,9 @@ fn scene_plugins(s: &mut AppState) {
 pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
 
+    // 0a. Startup timeline: the first poll after `on_ready` is the first frame.
+    s.note_first_frame();
+
     // 0. Flush a queued clipboard copy (commands and preview link clicks).
     if let Some(text) = s.clipboard_copy.take() {
         tx.copy(text);
@@ -396,31 +399,29 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     // 0b. Deferred vault scan (#71, #69). Frame one paints the shell; the walk then runs in
     // budgeted slices here once the window is up (`on_ready`) or after a short fallback delay,
     // so a huge vault never blocks a frame and the sidebar can show 「扫描中… 已 N 个文件」.
-    if s.vault_pending.is_some() || s.scan_session.is_some() || s.vault_rescan.is_some() {
+    if s.vault_pending.is_some() || s.scan_session.is_some() || s.startup_work_pending() {
         if crate::state::ui_ready() || t >= 0.15 {
             if let Some(path) = s.vault_pending.take() {
-                // Warm cache: installs instantly and starts a background rescan; cold:
-                // starts the usual budgeted walk.
-                match s.begin_vault_load(&path) {
-                    Ok(()) => {
-                        startup_sync_kick(s);
-                        changed = true;
-                    }
+                // Warm cache: the read/parse runs on a worker and installs on a later
+                // frame; cold: the usual budgeted walk.
+                match s.begin_vault_load_deferred(&path) {
+                    Ok(()) => changed = true,
                     Err(e) => s.set_toast(format!("打开 vault 失败: {e}")),
                 }
+            }
+            if s.poll_startup_work(t) {
+                startup_sync_kick(s);
+                changed = true;
             }
             if s.step_vault_scan(crate::state::SCAN_ENTRIES_PER_FRAME) {
                 startup_sync_kick(s);
                 changed = true;
             }
-            if s.poll_vault_rescan() {
-                changed = true;
-            }
             if s.scan_session.is_some() {
                 // More entries remain: keep frames coming until the walk finishes.
                 tx.wake_after(std::time::Duration::from_millis(16));
-            } else if s.vault_rescan.is_some() {
-                // The background walk owns its own thread: poll it without forcing repaints.
+            } else if s.startup_work_pending() {
+                // Background tasks own their threads: poll them without forcing repaints.
                 tx.wake_after(std::time::Duration::from_millis(100));
             }
         } else {
