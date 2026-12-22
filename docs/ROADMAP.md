@@ -2,7 +2,7 @@
 
 本文固化 RuneNote 的产品与技术路线，供 AI 与维护者参考；与 `CHANGELOG.md` 保持一致，以仓库现状为准。
 已发布基线：**v0.5.1**（2026-12-22，tag `94283aa`，commit `7ceb100`；单页引导 + ONBOARDING/setup/doctor + vault 索引修复 + 同步失败可见性/告警 + 多笔记检索回退 + embed-index CLI + 视图表单 + Hub 干净镜像；1070 passed / 8 ignored）。
-当前 main：**v0.5.1 已发布并落机**（Release run `50896220920`；Hub 0.5.1 + 8128 篇干净镜像；omarchy/macmini/P16/wow 均 0.5.1；wow 冒烟 5/5 PASS；acceptance 495 秒）。
+当前 main：**v0.5.1 已发布并落机**（Release run `50896220920`；Hub 0.5.1 + 8128 篇干净镜像；omarchy/macmini/P16/wow 均 0.5.1；wow 冒烟 5/5 PASS；acceptance 495 秒）；其上**未发布性能工作**（2026-12-22：FTS 搜索索引、链接/元数据持久缓存、打开首帧/后台预取；1101 passed / 10 ignored；acceptance 691 秒；计划 `docs/PLAN-2026-12-22-performance-100x.md`）。
 
 ## 总路线
 

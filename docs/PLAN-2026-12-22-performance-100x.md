@@ -23,3 +23,15 @@
 - 不改现有用户数据和真实 vault；测试用临时目录；不打印 key。
 - 不引入网络请求；新增依赖仅 `search-index` lane 可改 `Cargo.toml`/`Cargo.lock`（需 `cargo check` 全平台友好，优先 `rusqlite` `bundled`）。
 - 不 commit、不推远端；完成后回传：改了什么 / 基准或测试数字 / 遗留与合并点。
+
+
+## 执行结果（2026-12-22 13:2x）
+
+- 四条 lane 全部合入 main：`links 5b18528`、`vault 827fb84`、`open 1ec325f`、`search db0378e`；主线解决 `state.rs`/`CHANGELOG` 冲突并补 `BodyCacheEntry.frontmatter` 初始化（`9e49b4e`）；放宽一条负载敏感的 `preview_key_hash` 计时断言（5× 阈值）。
+- **实测**（debug/合成库，见各 lane 文档）：
+  - search-index：2k 篇 release 微基准选择性查询 **4.2×**、两词 AND **1.9×**、常见词 **0.14×**（线性扫描凑满 max_hits 就停，本来就快）；索引主要价值在冷启动免读全库正文 + 选择性查询；SQLite FTS5（rusqlite bundled）`app_dir/search-index/<vault-key>/`，增量/损坏重建/语义逐条差分一致，不写 vault。
+  - links-cache：2000 篇 debug full **1.108s → warm 299ms / 单篇变化 272ms**；输出与 `build_link_graph` 等价；缓存损坏/删除/vault 切换回退全量。
+  - vault-cache：2000 篇 debug 冷扫 **37ms → 热启动 16–22ms**（目标 <200ms，且恢复列表与扫描逐一相等）；后台 rescan 合并变化，缓存不写 vault。
+  - open-fast：455KB 笔记预览首帧 **52.1ms 且 deferred=true**（不再在 UI 线程同步解析大预览），≥256KB 暂停自动预览并提供「渲染预览」；body cache 命中只 stat；后台 2 并发预取正文。**遗留**：455KB 编辑首帧在 debug 下仍 ~65s（TextArea 全量 shaping/layout，属于既有编辑路径，需后续单独做虚拟化/分块）。
+- **验收**：`cargo check --bin runenote --tests` 0 warnings；全量 **1101 passed / 10 ignored**；`scripts/run-acceptance.sh` 全绿（691 秒）；`scripts/guardrails.sh` OK。
+- **未做**：v0.6.0 版本 bump/tag/发布未做；SMB 本地 Syncthing 镜像、AI 流式增量渲染、Vault 切换异步化后续可选。
