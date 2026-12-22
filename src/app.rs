@@ -476,6 +476,16 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     if s.poll_search_results() {
         changed = true;
     }
+    // 2b2. Search index warm-up: debounced background pre-sync after an install,
+    // rescan or save, so the first keystroke finds the index ready. Never blocks.
+    if s.search.warm_at.is_some() {
+        if s.poll_search_warm(t) {
+            changed = true;
+        }
+        if s.search.warm_at.is_some() {
+            tx.wake_after(std::time::Duration::from_millis(50));
+        }
+    }
     if s.search.searching {
         // Keep polling until the worker answers (cheap: one channel try_recv per frame).
         tx.wake_after(std::time::Duration::from_millis(16));

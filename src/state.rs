@@ -553,6 +553,9 @@ pub const SEARCH_PAGE: usize = 30;
 pub const SEARCH_CACHE_LEN: usize = 8;
 /// Supported upper bound for `search.max_hits`.
 pub const SEARCH_MAX_HITS_LIMIT: usize = crate::search::MAX_HITS_LIMIT;
+/// Debounce before the background search-index warm-up runs: absorbs a burst of saves,
+/// short enough that the index is hot again before the next keystroke.
+pub const SEARCH_WARM_DEBOUNCE_SECS: f64 = 0.3;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -2315,6 +2318,10 @@ pub struct SearchState {
     pub cache: Vec<(String, usize, Vec<SearchHit>)>,
     /// Vault generation the cache belongs to; a rescan/switch drops it.
     pub cache_generation: u64,
+    /// Debounce marker for the background index warm-up: `Some(NEG_INFINITY)` = restart
+    /// the countdown on the next poll, otherwise the frame timestamp of the last
+    /// install/rescan/save that asked for a warm.
+    pub warm_at: Option<f64>,
 }
 
 impl Default for SearchState {
@@ -2330,6 +2337,7 @@ impl Default for SearchState {
             visible_limit: SEARCH_PAGE,
             cache: Vec::new(),
             cache_generation: 0,
+            warm_at: None,
         }
     }
 }
@@ -3830,6 +3838,9 @@ impl AppState {
         self.preview_cache.borrow_mut().clear();
         self.vault_sig = Some(signature.unwrap_or_else(|| scan_signature(&root)));
         self.refresh_search();
+        // v0.6.1 search-warm: pre-sync the index in the background once startup settles,
+        // so the first keystroke (and the first v2 schema rebuild) does not wait for it.
+        self.schedule_search_warm();
         self.tree_limit = TREE_PAGE_SIZE;
         // v0.4.0: the link graph, the saved views and the embedding index all belong to
         // the vault that was just installed.
@@ -3934,6 +3945,7 @@ impl AppState {
         self.vault_generation = self.vault_generation.wrapping_add(1);
         self.vault_sig = Some(snapshot.signature);
         self.refresh_search();
+        self.schedule_search_warm();
         if self.git.is_repo {
             self.git.last_commit = crate::git::last_commit_short(&root);
         }
@@ -4423,6 +4435,7 @@ impl AppState {
         }
         self.vault_generation = self.vault_generation.wrapping_add(1);
         self.refresh_search();
+        self.schedule_search_warm();
         if self.git.is_repo {
             self.git.last_commit = crate::git::last_commit_short(&root);
         }
@@ -4610,6 +4623,9 @@ impl AppState {
         if let Some(worker) = self.search_worker.as_mut() {
             worker.invalidate();
         }
+        // Keep the index hot after the change: debounced background re-sync instead of
+        // paying for it on the next keystroke.
+        self.schedule_search_warm();
         if self.search.mode == SearchMode::Body && !self.search.query.text.trim().is_empty() {
             self.schedule_refresh_search();
         }
@@ -4735,6 +4751,52 @@ impl AppState {
     pub fn schedule_refresh_search(&mut self) {
         if self.search.pending_at.is_none() {
             self.search.pending_at = Some(f64::NEG_INFINITY);
+        }
+    }
+
+    /// Ask for a background search-index warm-up after an install, rescan or save.
+    /// Restarts the debounce, so a burst of saves warms the index once at the end.
+    /// Queued only: nothing is read or written on the caller's thread.
+    pub fn schedule_search_warm(&mut self) {
+        if crate::app::headless_scene_run() {
+            return;
+        }
+        self.search.warm_at = Some(f64::NEG_INFINITY);
+    }
+
+    /// One poll of the warm-up debounce: once the deferred startup work has settled and
+    /// the debounce elapsed, queue a warm request for the current generation. Returns
+    /// whether anything changed. Never blocks on the index.
+    pub fn poll_search_warm(&mut self, t: f64) -> bool {
+        let Some(since) = self.search.warm_at else { return false };
+        if since == f64::NEG_INFINITY {
+            self.search.warm_at = Some(t);
+            return true;
+        }
+        // Let the startup scan/rescan/cache work land first: the warm is extra I/O and
+        // must not compete with the install the user is already waiting on.
+        if self.startup_work_pending() {
+            return false;
+        }
+        if t - since < SEARCH_WARM_DEBOUNCE_SECS {
+            return false;
+        }
+        self.search.warm_at = None;
+        self.submit_search_warm();
+        true
+    }
+
+    /// Queue the worker to pre-sync the index for the current vault generation. Cheap
+    /// (a channel push); the worker merges it with queries and discards it on a switch.
+    pub fn submit_search_warm(&mut self) {
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        let generation = self.vault_generation;
+        if !self.ensure_search_worker() {
+            return;
+        }
+        let notes = self.vault.as_ref().map(|v| v.notes.as_slice()).unwrap_or(&[]);
+        if let Some(worker) = self.search_worker.as_mut() {
+            worker.warm(&root, generation, notes);
         }
     }
 
@@ -11599,6 +11661,53 @@ mod ui_robust_tests {
         assert!(!s.search.searching, "cache hit answers immediately");
         assert_eq!(s.search.body_hits.len(), 2);
         assert_eq!(stats.queries(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_warm_runs_before_the_first_query_and_after_a_save() {
+        let (root, mut s) = state_with_vault("search-warm");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("a.md"), "alpha needle\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "beta needle\n").unwrap();
+        s.refresh_vault();
+        s.search.mode = SearchMode::Body;
+        assert!(s.search.warm_at.is_some(), "install/rescan schedules a warm-up");
+
+        // The poll only queues the warm on the worker: it must not sync on the UI thread.
+        let started = std::time::Instant::now();
+        assert!(s.poll_search_warm(0.0), "the first poll starts the debounce");
+        assert!(s.poll_search_warm(SEARCH_WARM_DEBOUNCE_SECS + 0.01), "the warm is queued");
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        let stats = s.search_worker.as_ref().unwrap().stats();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while stats.syncs() == 0 {
+            assert!(std::time::Instant::now() < deadline, "warm never synced");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(stats.syncs(), 1);
+
+        // The first query reuses the warm sync instead of syncing again.
+        s.search.query = TextEdit::new("needle");
+        s.submit_search_query();
+        while s.search.searching {
+            assert!(std::time::Instant::now() < deadline, "query never answered");
+            s.poll_search_results();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(s.search.body_hits.len(), 2);
+        assert_eq!(stats.syncs(), 1, "query after the warm does not sync again");
+
+        // A save (same generation, new content) invalidates and re-warms the index.
+        s.invalidate_search_sync();
+        assert!(s.search.warm_at.is_some(), "save schedules a re-warm");
+        assert!(s.poll_search_warm(1.0));
+        assert!(s.poll_search_warm(1.0 + SEARCH_WARM_DEBOUNCE_SECS + 0.01));
+        while stats.syncs() < 2 {
+            assert!(std::time::Instant::now() < deadline, "save never re-warmed");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(stats.syncs(), 2);
         let _ = fs::remove_dir_all(&root);
     }
 

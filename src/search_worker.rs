@@ -165,6 +165,12 @@ pub struct Outcome {
 }
 
 enum Job {
+    /// Pre-sync the index for a generation without a query (install/rescan/save).
+    Warm {
+        generation: u64,
+        root: PathBuf,
+        notes: Arc<Vec<NoteMeta>>,
+    },
     Query {
         id: u64,
         query: String,
@@ -192,19 +198,60 @@ enum Job {
 struct Queue {
     jobs: Mutex<VecDeque<Job>>,
     cv: Condvar,
+    /// Newest vault generation submitted. A queued warm for another generation is
+    /// from a vault the UI already left and is discarded instead of syncing it.
+    generation: AtomicU64,
 }
 
 impl Queue {
+    fn new() -> Self {
+        Self {
+            jobs: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            generation: AtomicU64::new(0),
+        }
+    }
+
     fn push(&self, job: Job) {
-        self.jobs.lock().unwrap().push_back(job);
+        let mut jobs = self.jobs.lock().unwrap();
+        match &job {
+            Job::Query { generation, .. }
+            | Job::NotesMatching { generation, .. }
+            | Job::Warm { generation, .. } => self.note_generation(&mut jobs, *generation),
+            Job::Invalidate | Job::Shutdown => {}
+        }
+        jobs.push_back(job);
         self.cv.notify_one();
+    }
+
+    /// Record the generation of the job about to be queued and drop queued warm jobs
+    /// that belong to an older vault. A warm for the same generation stays: a query
+    /// queued behind it waits for the pre-sync instead of repeating it.
+    fn note_generation(&self, jobs: &mut VecDeque<Job>, generation: u64) {
+        self.generation.store(generation, Ordering::Relaxed);
+        jobs.retain(|j| !matches!(j, Job::Warm { generation: g, .. } if *g != generation));
     }
 
     /// Queue an async query, dropping any async query that has not started yet: the
     /// newest keystroke wins. Blocking requests are never dropped.
     fn push_async_query(&self, job: Job) {
         let mut jobs = self.jobs.lock().unwrap();
+        if let Job::Query { generation, .. } = &job {
+            self.note_generation(&mut jobs, *generation);
+        }
         jobs.retain(|j| !matches!(j, Job::Query { reply: None, .. }));
+        jobs.push_back(job);
+        self.cv.notify_one();
+    }
+
+    /// Queue a background warm request. Only the newest one matters: every queued
+    /// warm is replaced (a save may keep the generation but carry fresher notes).
+    fn push_warm(&self, job: Job) {
+        let mut jobs = self.jobs.lock().unwrap();
+        if let Job::Warm { generation, .. } = &job {
+            self.note_generation(&mut jobs, *generation);
+        }
+        jobs.retain(|j| !matches!(j, Job::Warm { .. }));
         jobs.push_back(job);
         self.cv.notify_one();
     }
@@ -226,7 +273,7 @@ pub struct SearchWorker {
 impl SearchWorker {
     /// Start the worker thread. `None` when the thread cannot be spawned.
     pub fn spawn(app_dir: PathBuf) -> Option<Self> {
-        let queue = Arc::new(Queue { jobs: Mutex::new(VecDeque::new()), cv: Condvar::new() });
+        let queue = Arc::new(Queue::new());
         let (tx, rx) = mpsc::channel();
         let stats = WorkerStats::default();
         let thread_queue = Arc::clone(&queue);
@@ -287,6 +334,18 @@ impl SearchWorker {
             reply: None,
         });
         id
+    }
+
+    /// Queue a background warm-up: sync the index for `generation` without a query so
+    /// the first keystroke finds it ready. Cheap and non-blocking; later warms replace
+    /// earlier queued ones and a query for the same generation reuses the sync.
+    pub fn warm(&mut self, root: &Path, generation: u64, notes: &[NoteMeta]) {
+        let notes = self.notes(generation, notes);
+        self.queue.push_warm(Job::Warm {
+            generation,
+            root: root.to_path_buf(),
+            notes,
+        });
     }
 
     /// Non-blocking poll of finished async queries.
@@ -375,6 +434,37 @@ fn run(queue: Arc<Queue>, outcomes: Sender<Outcome>, stats: WorkerStats, app_dir
         match job {
             Job::Shutdown => break,
             Job::Invalidate => engine.invalidate(),
+            Job::Warm {
+                generation,
+                root,
+                notes,
+            } => {
+                let current = queue.generation.load(Ordering::Relaxed);
+                if current != generation {
+                    log_search(
+                        &app_dir,
+                        &format!(
+                            "warm gen={generation} notes={} discarded (vault moved to gen {current})",
+                            notes.len()
+                        ),
+                    );
+                    continue;
+                }
+                let started = Instant::now();
+                let before = engine.sync_runs();
+                let ok = engine.ensure_synced(&app_dir, &root, generation, &notes, false);
+                let ms = started.elapsed().as_millis();
+                if engine.sync_runs() > before {
+                    stats.add_sync();
+                }
+                log_search(
+                    &app_dir,
+                    &format!(
+                        "warm gen={generation} notes={} ms={ms} ok={ok}",
+                        notes.len()
+                    ),
+                );
+            }
             Job::Query { id, query, max_hits, generation, root, notes, force_sync, reply } => {
                 let sync_started = Instant::now();
                 let before = engine.sync_runs();
@@ -542,6 +632,126 @@ mod tests {
         let _ = fs::remove_dir_all(&app);
     }
 
+    fn wait_syncs(stats: &WorkerStats, want: u64) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while stats.syncs() < want {
+            assert!(
+                Instant::now() < deadline,
+                "worker did not reach {want} syncs"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn warm_syncs_the_index_before_the_first_query() {
+        let root = tmp("warm");
+        let app = tmp("warm-app");
+        fs::write(root.join("a.md"), "alpha needle\n").unwrap();
+        let notes = scan(&root);
+        let mut worker = SearchWorker::spawn(app.clone()).unwrap();
+        let stats = worker.stats();
+
+        let started = Instant::now();
+        worker.warm(&root, 1, &notes);
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "warm must only queue, not sync on the caller"
+        );
+        wait_syncs(&stats, 1);
+
+        let id = worker.submit(&root, 1, &notes, "needle".to_string(), 100);
+        let out = wait_outcome(&worker, id);
+        assert_eq!(out.hits.unwrap().len(), 1);
+        assert_eq!(stats.syncs(), 1, "the first query reuses the warm sync");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&app);
+    }
+
+    #[test]
+    fn invalidate_then_warm_resyncs_for_a_save() {
+        let root = tmp("rewarm");
+        let app = tmp("rewarm-app");
+        fs::write(root.join("a.md"), "alpha\n").unwrap();
+        let notes = scan(&root);
+        let mut worker = SearchWorker::spawn(app.clone()).unwrap();
+        let stats = worker.stats();
+
+        worker.warm(&root, 1, &notes);
+        wait_syncs(&stats, 1);
+        // A save keeps the generation but changes content: invalidate + debounced warm.
+        worker.invalidate();
+        worker.warm(&root, 1, &notes);
+        wait_syncs(&stats, 2);
+
+        let id = worker.submit(&root, 1, &notes, "alpha".to_string(), 100);
+        let out = wait_outcome(&worker, id);
+        assert_eq!(out.hits.unwrap().len(), 1);
+        assert_eq!(
+            stats.syncs(),
+            2,
+            "query after the re-warm does not sync again"
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&app);
+    }
+
+    #[test]
+    fn queued_warms_coalesce_and_a_newer_generation_discards_the_old_one() {
+        let queue = Queue::new();
+        let root = PathBuf::from("/tmp/root");
+        let notes = Arc::new(Vec::new());
+        let warm = |generation: u64| Job::Warm {
+            generation,
+            root: root.clone(),
+            notes: Arc::clone(&notes),
+        };
+        queue.push_warm(warm(1));
+        queue.push_warm(warm(1));
+        assert_eq!(
+            queue.jobs.lock().unwrap().len(),
+            1,
+            "only the newest warm is kept"
+        );
+        // A vault switch (new generation) replaces the queued warm outright.
+        queue.push_warm(warm(2));
+        {
+            let jobs = queue.jobs.lock().unwrap();
+            assert_eq!(jobs.len(), 1);
+            match &jobs[0] {
+                Job::Warm { generation, .. } => assert_eq!(*generation, 2),
+                _ => panic!("expected a warm"),
+            }
+        }
+        // A query for the same generation keeps the warm queued in front of it:
+        // the query waits for the pre-sync instead of repeating it.
+        queue.push_async_query(Job::Query {
+            id: 1,
+            query: "q".into(),
+            max_hits: 100,
+            generation: 2,
+            root: root.clone(),
+            notes: Arc::clone(&notes),
+            force_sync: false,
+            reply: None,
+        });
+        assert_eq!(queue.jobs.lock().unwrap().len(), 2);
+        // A query for another generation (vault switch) drops the stale warm.
+        queue.push_async_query(Job::Query {
+            id: 2,
+            query: "q".into(),
+            max_hits: 100,
+            generation: 3,
+            root,
+            notes,
+            force_sync: false,
+            reply: None,
+        });
+        let jobs = queue.jobs.lock().unwrap();
+        assert_eq!(jobs.len(), 1, "stale warm dropped, newest query kept");
+        assert!(matches!(&jobs[0], Job::Query { id: 2, .. }));
+    }
+
     #[test]
     fn worker_blocking_query_keeps_sync_semantics() {
         let root = tmp("blocking");
@@ -559,7 +769,7 @@ mod tests {
 
     #[test]
     fn queued_async_queries_coalesce_to_the_latest() {
-        let queue = Queue { jobs: Mutex::new(VecDeque::new()), cv: Condvar::new() };
+        let queue = Queue::new();
         let root = PathBuf::from("/tmp/root");
         let notes = Arc::new(Vec::new());
         for id in [1u64, 2] {
