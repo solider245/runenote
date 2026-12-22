@@ -1,5 +1,9 @@
 # Changelog
 
+## 未发布（Unreleased）
+
+- **测试构建通道（不走正式 Release）**：新增 `.github/workflows/test-build.yml`，推送 `test-build` 分支或手动触发即可出三端（Linux x64 / macOS arm64 / Windows x64）测试包；复用正式 release 的构建矩阵与守卫，但只上传 GitHub Actions artifact（`test-build-<platform>-<short-sha>`，含 commit sha，保留 14 天），不 bump 版本、不打 tag、不建 GitHub Release、不写 R2 / `latest.json`。配套 `scripts/fetch-test-build.sh`（按 run id / commit / 平台下载）与 `docs/SYNC-DEPLOY.md` 第 11 节。正式发布流程不变。
+
 ## v0.6.1 — 2026-12-22
 
 - **搜索丝滑（search-smooth lane）**：后台搜索 worker 独占 SQLite 索引（每 vault generation 只同步一次、查询不阻塞 UI、旧结果按 request id 丢弃、LRU 缓存）；短词（1–2 字）查询改 notes 驱动 + 提前退出；侧栏默认只渲染 30 条（显示更多）；`search:` 时间线日志。详见 `docs/PLAN-v061-search-smooth.md`。

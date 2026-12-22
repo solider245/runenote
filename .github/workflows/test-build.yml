@@ -1,0 +1,148 @@
+name: test-build
+
+# Multi-platform test builds that never touch a Release, a tag, R2 or the
+# version number. Same matrix and guards as release.yml, but the only output is
+# a GitHub Actions artifact named test-build-<platform>-<short-sha>.
+
+on:
+  push:
+    branches:
+      - test-build
+  workflow_dispatch:
+
+# One run per ref is enough; a new push supersedes an in-flight test build.
+concurrency:
+  group: test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Keep this matrix in sync with release.yml. The Linux runner stays
+          # pinned to Ubuntu 22.04 (glibc 2.35) so a test build proves the same
+          # glibc ceiling the release asset will have.
+          - os: ubuntu-22.04
+            platform: linux-x64
+            bin: target/release/runenote
+            target: ""
+          - os: macos-15-intel
+            platform: macos-arm64
+            bin: target/aarch64-apple-darwin/release/runenote
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            platform: windows-x64
+            bin: target/release/runenote.exe
+            target: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compute short SHA
+        id: meta
+        shell: bash
+        run: echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Add cross-build target
+        if: matrix.target != ''
+        run: rustup target add ${{ matrix.target }}
+      - name: Build release binary
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release --bin runenote --target "${{ matrix.target }}"
+          else
+            cargo build --release --bin runenote
+          fi
+      # Same guards as release.yml: a test build should fail for the same
+      # reasons a release build would.
+      - name: Guard Windows GUI subsystem (= 2)
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
+        run: |
+          $bin = "${{ matrix.bin }}"
+          if (-not (Test-Path -LiteralPath $bin)) { throw "missing $bin" }
+          $bytes = [IO.File]::ReadAllBytes($bin)
+          if ($bytes.Length -lt 128) { throw "$bin is too small to be a PE" }
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $opt = $pe + 24
+          $magic = [BitConverter]::ToUInt16($bytes, $opt)
+          $subsystem = [BitConverter]::ToUInt16($bytes, $opt + 68)
+          Write-Host ("PE magic=0x{0:X} subsystem={1} (need 2 = WINDOWS_GUI)" -f $magic, $subsystem)
+          if ($magic -ne 0x20B -and $magic -ne 0x10B) { throw "unexpected optional-header magic 0x$('{0:X}' -f $magic)" }
+          if ($subsystem -ne 2) { throw "runenote.exe must be WINDOWS_GUI (subsystem 2), got $subsystem; keep the windows_subsystem attribute" }
+      - name: Guard linux-x64 glibc ceiling (<= 2.35)
+        if: matrix.platform == 'linux-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="${{ matrix.bin }}"
+          LIMIT="2.35"
+          VERSIONS="$(readelf --version-info "$BIN" | awk '
+            /Version needs section/ { needs = 1; next }
+            /Version (definition|symbols) section/ { needs = 0 }
+            needs && /Name: GLIBC_/ {
+              v = ""
+              for (i = 1; i <= NF; i++) if ($i ~ /^GLIBC_/) v = $i
+              sub(/^GLIBC_/, "", v)
+              if (v ~ /^[0-9]+(\.[0-9]+)*$/) print v
+              else if (v != "PRIVATE") print "ABI:" v
+            }')"
+          if printf '%s\n' "$VERSIONS" | grep -q '^ABI:'; then
+            echo "::error::$BIN needs a non-numeric glibc version ($(printf '%s\n' "$VERSIONS" | grep '^ABI:' | tr '\n' ' ')) — newer than $LIMIT"
+            exit 1
+          fi
+          MAX="$(printf '%s\n' "$VERSIONS" | grep -E '^[0-9]+(\.[0-9]+)*$' | sort -Vu | tail -n1 || true)"
+          if [ -z "$MAX" ]; then
+            echo "::error::could not extract a GLIBC requirement from $BIN"
+            exit 1
+          fi
+          echo "glibc requirement (max): GLIBC_$MAX; allowed ceiling: $LIMIT (ubuntu-22.04)"
+          HIGHEST="$(printf '%s\n%s\n' "$MAX" "$LIMIT" | sort -V | tail -n1)"
+          if [ "$HIGHEST" != "$LIMIT" ]; then
+            echo "::error::$BIN requires GLIBC_$MAX > $LIMIT and will not run on Debian 12+/Ubuntu 22.04; keep the ubuntu-22.04 runner."
+            exit 1
+          fi
+      - name: Stage artifact (binary + build info)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-test
+          cp "${{ matrix.bin }}" dist-test/
+          VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          {
+            echo "platform=${{ matrix.platform }}"
+            echo "commit=${GITHUB_SHA}"
+            echo "ref=${GITHUB_REF}"
+            echo "run_id=${GITHUB_RUN_ID}"
+            echo "cargo_version=${VERSION}"
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > dist-test/BUILD-INFO.txt
+          cat dist-test/BUILD-INFO.txt
+      - name: Upload test-build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-build-${{ matrix.platform }}-${{ steps.meta.outputs.short_sha }}
+          path: dist-test
+          if-no-files-found: error
+          # Test builds are disposable; don't keep them as long as a release.
+          retention-days: 14
+      - name: Summary
+        shell: bash
+        run: |
+          {
+            echo "### test-build ${{ matrix.platform }}"
+            echo ""
+            echo "- commit: \`${GITHUB_SHA}\`"
+            echo "- artifact: \`test-build-${{ matrix.platform }}-${{ steps.meta.outputs.short_sha }}\`"
+            echo "- download: \`gh run download ${GITHUB_RUN_ID} -n test-build-${{ matrix.platform }}-${{ steps.meta.outputs.short_sha }}\`"
+            echo "- no Release / tag / R2 / version bump"
+          } >> "$GITHUB_STEP_SUMMARY"
