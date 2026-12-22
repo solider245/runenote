@@ -141,6 +141,15 @@ pub fn scan(root: &Path) -> (Vec<NoteMeta>, Vec<String>) {
     session.finish()
 }
 
+/// Same walk as [`scan`] plus each note's file size, for the persistent metadata cache:
+/// the (rel, mtime, size) triples let a warm start rebuild `state::scan_signature` without
+/// touching the vault again.
+pub fn scan_with_sizes(root: &Path) -> (Vec<NoteMeta>, Vec<String>, BTreeMap<String, u64>) {
+    let mut session = ScanSession::new(root);
+    while !session.step(SCAN_STEP) {}
+    session.finish_with_sizes()
+}
+
 /// Incremental vault walk (#69): the same rules as [`scan`] (hidden/build dirs skipped,
 /// symlinks followed only inside the vault, cycles cut) but advanced in budgeted steps, so a
 /// huge vault never blocks a frame and the UI can show how many files were found so far.
@@ -154,6 +163,9 @@ pub struct ScanSession {
     current: Option<fs::ReadDir>,
     visited: BTreeSet<PathBuf>,
     notes: Vec<NoteMeta>,
+    /// File size per note rel, collected from the same metadata as `notes` (the cache
+    /// snapshot needs it; plain [`Self::finish`] drops it).
+    sizes: Vec<(String, u64)>,
     dirs: Vec<String>,
 }
 
@@ -169,6 +181,7 @@ impl ScanSession {
             current: None,
             visited,
             notes: Vec::new(),
+            sizes: Vec::new(),
             dirs: Vec::new(),
         }
     }
@@ -230,13 +243,13 @@ impl ScanSession {
             if target.is_dir() {
                 self.descend(&path, canon);
             } else if target.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
-                push_note(&self.root, &path, &target, &mut self.notes);
+                push_note(&self.root, &path, &target, &mut self.notes, &mut self.sizes);
             }
         } else if meta.is_dir() {
             let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             self.descend(&path, canon);
         } else if path.extension().and_then(|s| s.to_str()) == Some("md") {
-            push_note(&self.root, &path, &meta, &mut self.notes);
+            push_note(&self.root, &path, &meta, &mut self.notes, &mut self.sizes);
         }
     }
 
@@ -256,11 +269,19 @@ impl ScanSession {
     }
 
     /// Sorted notes and directories, exactly like [`scan`].
-    pub fn finish(mut self) -> (Vec<NoteMeta>, Vec<String>) {
+    pub fn finish(self) -> (Vec<NoteMeta>, Vec<String>) {
+        let (notes, dirs, _sizes) = self.finish_with_sizes();
+        (notes, dirs)
+    }
+
+    /// [`Self::finish`] plus the per-note file sizes collected during the walk.
+    pub fn finish_with_sizes(mut self) -> (Vec<NoteMeta>, Vec<String>, BTreeMap<String, u64>) {
         self.notes.sort_by(|a, b| a.rel.cmp(&b.rel));
         self.dirs.sort();
         self.dirs.dedup();
-        (self.notes, self.dirs)
+        self.sizes.sort_by(|a, b| a.0.cmp(&b.0));
+        self.sizes.dedup_by(|a, b| a.0 == b.0);
+        (self.notes, self.dirs, self.sizes.into_iter().collect())
     }
 }
 
@@ -272,12 +293,17 @@ fn mtime_nanos(meta: &fs::Metadata) -> u128 {
         .unwrap_or(0)
 }
 
-fn push_note(root: &Path, path: &Path, meta: &fs::Metadata, notes: &mut Vec<NoteMeta>) {
+fn push_note(
+    root: &Path,
+    path: &Path,
+    meta: &fs::Metadata,
+    notes: &mut Vec<NoteMeta>,
+    sizes: &mut Vec<(String, u64)>,
+) {
     if let Ok(rel) = path.strip_prefix(root) {
-        notes.push(NoteMeta::from_rel_mtime(
-            &rel.to_string_lossy().replace('\\', "/"),
-            mtime_nanos(meta),
-        ));
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        notes.push(NoteMeta::from_rel_mtime(&rel, mtime_nanos(meta)));
+        sizes.push((rel, meta.len()));
     }
 }
 

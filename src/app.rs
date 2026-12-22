@@ -396,20 +396,32 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     // 0b. Deferred vault scan (#71, #69). Frame one paints the shell; the walk then runs in
     // budgeted slices here once the window is up (`on_ready`) or after a short fallback delay,
     // so a huge vault never blocks a frame and the sidebar can show 「扫描中… 已 N 个文件」.
-    if s.vault_pending.is_some() || s.scan_session.is_some() {
+    if s.vault_pending.is_some() || s.scan_session.is_some() || s.vault_rescan.is_some() {
         if crate::state::ui_ready() || t >= 0.15 {
             if let Some(path) = s.vault_pending.take() {
-                if let Err(e) = s.start_vault_scan(&path) {
-                    s.set_toast(format!("打开 vault 失败: {e}"));
+                // Warm cache: installs instantly and starts a background rescan; cold:
+                // starts the usual budgeted walk.
+                match s.begin_vault_load(&path) {
+                    Ok(()) => {
+                        startup_sync_kick(s);
+                        changed = true;
+                    }
+                    Err(e) => s.set_toast(format!("打开 vault 失败: {e}")),
                 }
             }
             if s.step_vault_scan(crate::state::SCAN_ENTRIES_PER_FRAME) {
                 startup_sync_kick(s);
+                changed = true;
             }
-            changed = true;
+            if s.poll_vault_rescan() {
+                changed = true;
+            }
             if s.scan_session.is_some() {
                 // More entries remain: keep frames coming until the walk finishes.
                 tx.wake_after(std::time::Duration::from_millis(16));
+            } else if s.vault_rescan.is_some() {
+                // The background walk owns its own thread: poll it without forcing repaints.
+                tx.wake_after(std::time::Duration::from_millis(100));
             }
         } else {
             tx.wake_after(std::time::Duration::from_millis(60));

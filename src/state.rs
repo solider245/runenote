@@ -2951,6 +2951,10 @@ pub struct AppState {
     pub vault_pending: Option<PathBuf>,
     /// Incremental first-screen scan in progress (#69); `Some` until the walk finishes.
     pub scan_session: Option<vault::ScanSession>,
+    /// Background rescan reconciling a warm cache install with the disk (stale-while-
+    /// revalidate startup). `None` when no warm install is pending; its generation is
+    /// checked against [`Self::vault_generation`] so a switched vault never mixes in.
+    pub vault_rescan: Option<crate::vault_cache::Rescan>,
     /// Start instant of the running scan, for the elapsed-ms log (#61).
     pub scan_started: Option<std::time::Instant>,
     /// Notes + elapsed ms of the last finished scan (#61), shown in the sidebar.
@@ -3271,6 +3275,7 @@ impl AppState {
             tree_sort: TreeSort::Name,
             vault_pending: None,
             scan_session: None,
+            vault_rescan: None,
             scan_started: None,
             last_scan: None,
             tree_limit: TREE_PAGE_SIZE,
@@ -3413,10 +3418,68 @@ impl AppState {
         }
         let session = self.scan_session.take().expect("scan session checked above");
         let root = session.root().to_path_buf();
-        let (notes, dirs) = session.finish();
+        let (notes, dirs, sizes) = session.finish_with_sizes();
         let ms = self.scan_started.take().map(|t| t.elapsed().as_millis()).unwrap_or(0);
         // #66: remove abandoned atomic-write temp files from earlier crashes.
         vault::cleanup_stale_tmp_files(&root, std::time::SystemTime::now(), vault::TMP_FILE_MAX_AGE);
+        // The walk already stat'd every note: reuse it for the fingerprint and the cache
+        // instead of walking the vault a second time (expensive on SMB).
+        let snapshot = crate::vault_cache::snapshot(&root, &notes, &dirs, &sizes);
+        self.install_scanned_vault(root, notes, dirs, ms, Some(snapshot.signature));
+        self.store_vault_cache(snapshot);
+        true
+    }
+
+    /// Startup vault load with stale-while-revalidate: a valid metadata cache is
+    /// installed immediately (the UI never waits for a slow full walk) and the vault is
+    /// reconciled by a background rescan; without a usable cache this starts the normal
+    /// budgeted scan. The vault stays the only source of truth either way.
+    pub fn begin_vault_load(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if !path.exists() {
+            if is_default_vault_path(path) {
+                create_default_vault(path).map_err(|e| e.to_string())?;
+            } else {
+                return Err(format!("vault 不存在: {}", path.display()));
+            }
+        }
+        // Headless renders keep the deterministic synchronous walk (scenes must not depend
+        // on leftover cache files).
+        if crate::app::headless_scene_run() {
+            return self.start_vault_scan(path);
+        }
+        let load_started = std::time::Instant::now();
+        match crate::vault_cache::load(&self.app_dir, path) {
+            crate::vault_cache::CacheLoad::Hit(snapshot) => {
+                let ms = load_started.elapsed().as_millis();
+                let notes = crate::vault_cache::notes_from_snapshot(&snapshot);
+                let dirs = snapshot.dirs.clone();
+                crate::log::log_line(
+                    &self.app_dir,
+                    &format!("vault cache hit: {} notes in {} ms ({})", notes.len(), ms, path.display()),
+                );
+                self.install_scanned_vault(path.to_path_buf(), notes, dirs, ms, Some(snapshot.signature));
+                let generation = self.vault_generation;
+                self.vault_rescan = Some(crate::vault_cache::spawn_rescan(path, generation));
+                Ok(())
+            }
+            crate::vault_cache::CacheLoad::Miss => self.start_vault_scan(path),
+            crate::vault_cache::CacheLoad::Invalid(why) => {
+                crate::log::log_line(&self.app_dir, &format!("vault cache discarded: {why}"));
+                self.start_vault_scan(path)
+            }
+        }
+    }
+
+    /// Install a finished walk (or a cache snapshot) as the open vault. `signature` is the
+    /// `scan_signature` fingerprint of the same contents when the caller already has it.
+    fn install_scanned_vault(
+        &mut self,
+        root: PathBuf,
+        notes: Vec<NoteMeta>,
+        dirs: Vec<String>,
+        ms: u128,
+        signature: Option<u64>,
+    ) {
         let mut expanded = BTreeSet::new();
         for d in &dirs {
             if !d.contains('/') {
@@ -3432,7 +3495,7 @@ impl AppState {
         self.refresh_git_state();
         self.body_cache.clear();
         self.preview_cache.borrow_mut().clear();
-        self.vault_sig = Some(scan_signature(&root));
+        self.vault_sig = Some(signature.unwrap_or_else(|| scan_signature(&root)));
         self.refresh_search();
         self.tree_limit = TREE_PAGE_SIZE;
         // v0.4.0: the link graph, the saved views and the embedding index all belong to
@@ -3462,6 +3525,73 @@ impl AppState {
                 self.open_note(&rel);
             }
         }
+    }
+
+    /// Persist a scan snapshot under `app_dir/vault-cache/` (never in the vault). A failed
+    /// write only costs the next start its warm path, so it is logged, not surfaced.
+    fn store_vault_cache(&self, snapshot: crate::vault_cache::VaultSnapshot) {
+        if crate::app::headless_scene_run() {
+            return;
+        }
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        if let Err(e) = crate::vault_cache::save(&self.app_dir, &root, &snapshot) {
+            crate::log::log_line(&self.app_dir, &format!("vault cache write failed: {e}"));
+        }
+    }
+
+    /// Poll the background rescan started by [`Self::begin_vault_load`]. When it finished,
+    /// merge the result into the installed vault (added/removed/renamed notes, changed
+    /// mtimes) and refresh the derived UI state. Returns true when the vault was updated.
+    pub fn poll_vault_rescan(&mut self) -> bool {
+        let Some(task) = self.vault_rescan.as_ref() else { return false };
+        let Some(outcome) = task.try_recv() else { return false };
+        let root = task.root.clone();
+        let generation = task.generation;
+        self.vault_rescan = None;
+        // A switch/refresh/other install since the task started means this result is stale.
+        if generation != self.vault_generation {
+            return false;
+        }
+        let Some(v) = self.vault.as_ref() else { return false };
+        if v.root != root {
+            return false;
+        }
+        let diff = crate::vault_cache::diff(&v.notes, &v.dirs, &outcome.notes, &outcome.dirs);
+        let ms = outcome.elapsed.as_millis();
+        let snapshot = crate::vault_cache::snapshot(&root, &outcome.notes, &outcome.dirs, &outcome.sizes);
+        if diff.is_empty() {
+            // Cache already matched the disk: adopt the fresh signature and snapshot age.
+            self.vault_sig = Some(snapshot.signature);
+            self.store_vault_cache(snapshot);
+            crate::log::log_line(
+                &self.app_dir,
+                &format!("vault rescan: no changes ({} notes in {} ms)", outcome.notes.len(), ms),
+            );
+            return false;
+        }
+        // #70: keep valid cached bodies, drop entries for notes that disappeared.
+        retain_existing_bodies(&mut self.body_cache, &outcome.notes);
+        // #63: a rescan can change any note's mtime/content; drop rendered previews.
+        self.preview_cache.borrow_mut().clear();
+        if let Some(v) = &mut self.vault {
+            v.set_contents(outcome.notes, outcome.dirs);
+        }
+        self.vault_generation = self.vault_generation.wrapping_add(1);
+        self.vault_sig = Some(snapshot.signature);
+        self.refresh_search();
+        if self.git.is_repo {
+            self.git.last_commit = crate::git::last_commit_short(&root);
+        }
+        // Any rescan can change a note body: the cached link graph is dropped and rebuilt
+        // lazily, and visible backlinks are recomputed.
+        self.invalidate_links();
+        self.refresh_backlinks();
+        self.record_scan(ScanSummary { notes: snapshot.notes.len(), ms });
+        crate::log::log_line(
+            &self.app_dir,
+            &format!("vault rescan merged: {} ({} notes in {} ms)", diff.summary(), snapshot.notes.len(), ms),
+        );
+        self.store_vault_cache(snapshot);
         true
     }
 
@@ -3560,6 +3690,9 @@ impl AppState {
         self.vault = None;
         self.vault_generation = self.vault_generation.wrapping_add(1);
         self.vault_pending = None;
+        // Any warm-start rescan belongs to the old vault: its generation check would
+        // discard it anyway, but drop it now so it cannot even be polled.
+        self.vault_rescan = None;
         self.tabs.clear();
         self.active_tab = None;
         self.editor_tab = None;
@@ -3615,8 +3748,10 @@ impl AppState {
     pub fn refresh_vault(&mut self) {
         let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
         let started = std::time::Instant::now();
-        let (notes, dirs) = vault::scan(&root);
+        let (notes, dirs, sizes) = vault::scan_with_sizes(&root);
         let summary = ScanSummary { notes: notes.len(), ms: started.elapsed().as_millis() };
+        // One walk gives both the fingerprint and the snapshot: no second pass over SMB.
+        let snapshot = crate::vault_cache::snapshot(&root, &notes, &dirs, &sizes);
         vault::cleanup_stale_tmp_files(&root, std::time::SystemTime::now(), vault::TMP_FILE_MAX_AGE);
         // #70: keep valid cached bodies, drop entries for notes that disappeared.
         retain_existing_bodies(&mut self.body_cache, &notes);
@@ -3632,12 +3767,13 @@ impl AppState {
         if self.git.is_repo {
             self.git.last_commit = crate::git::last_commit_short(&root);
         }
-        self.vault_sig = Some(scan_signature(&root));
+        self.vault_sig = Some(snapshot.signature);
         // v0.4.0: any rescan can change a note body, so the cached link graph is dropped
         // and rebuilt lazily the next time the links panel asks for it.
         self.invalidate_links();
         self.refresh_backlinks();
         self.record_scan(summary);
+        self.store_vault_cache(snapshot);
     }
 
     pub fn refresh_search(&mut self) {
@@ -9444,6 +9580,107 @@ mod ui_robust_tests {
         assert_eq!(summary.notes, 3);
         let log = fs::read_to_string(crate::log::log_path(&app_dir)).unwrap();
         assert!(log.contains(&format!("scan 3 notes in {} ms", summary.ms)), "{log}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Lane 3: a warm start installs the cached metadata immediately (no scan session)
+    // and the background rescan then reconciles external adds/removes.
+    #[test]
+    fn warm_vault_cache_installs_immediately_then_rescan_merges_changes() {
+        let root = tmp("warm-cache");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        fs::write(vault_dir.join("b.md"), "# B\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+
+        // First run: the cold scan also fills the cache.
+        let mut first = AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone()));
+        first.flush_pending_vault();
+        assert!(
+            matches!(crate::vault_cache::load(&app_dir, &vault_dir), crate::vault_cache::CacheLoad::Hit(_)),
+            "a finished scan persists the snapshot"
+        );
+
+        // Between runs b.md disappears and c.md appears.
+        fs::remove_file(vault_dir.join("b.md")).unwrap();
+        fs::write(vault_dir.join("c.md"), "# C\n").unwrap();
+
+        let mut second = AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone()));
+        let path = second.vault_pending.clone().unwrap();
+        second.begin_vault_load(&path).unwrap();
+        assert!(second.scan_session.is_none(), "warm start never blocks on a walk");
+        assert!(second.vault_rescan.is_some(), "a reconciling rescan runs in the background");
+        let rels = |s: &AppState| -> Vec<String> {
+            s.vault.as_ref().unwrap().notes.iter().map(|n| n.rel.clone()).collect()
+        };
+        assert_eq!(rels(&second), vec!["a.md".to_string(), "b.md".to_string()], "stale cache paints first");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while second.vault_rescan.is_some() && std::time::Instant::now() < deadline {
+            second.poll_vault_rescan();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(rels(&second), vec!["a.md".to_string(), "c.md".to_string()], "rescan merged the changes");
+        // The merged result is persisted for the next start.
+        assert!(matches!(crate::vault_cache::load(&app_dir, &vault_dir), crate::vault_cache::CacheLoad::Hit(_)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_vault_cache_falls_back_to_the_full_scan() {
+        let root = tmp("corrupt-cache");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let mut first = AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone()));
+        first.flush_pending_vault();
+        let cache = crate::vault_cache::cache_path(&app_dir, &vault_dir);
+        fs::write(&cache, b"{broken").unwrap();
+
+        let mut second = AppState::setup_shell(app_dir, Some(vault_dir));
+        let path = second.vault_pending.clone().unwrap();
+        second.begin_vault_load(&path).unwrap();
+        assert!(second.scan_session.is_some(), "an untrusted cache is ignored");
+        assert!(second.vault_rescan.is_none());
+        while !second.step_vault_scan(usize::MAX) {}
+        assert_eq!(second.vault.as_ref().unwrap().notes.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vault_switch_discards_the_old_vaults_rescan_and_its_cache() {
+        let root = tmp("switch-rescan");
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("a.md"), "# A\n").unwrap();
+        fs::write(b.join("b.md"), "# B\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+
+        // Warm the cache for vault A.
+        let mut first = AppState::setup_shell(app_dir.clone(), Some(a.clone()));
+        first.flush_pending_vault();
+        use crate::vault_cache::CacheLoad;
+        assert!(matches!(crate::vault_cache::load(&app_dir, &a), CacheLoad::Hit(_)));
+        assert!(matches!(crate::vault_cache::load(&app_dir, &b), CacheLoad::Miss | CacheLoad::Invalid(_)));
+
+        let mut s = AppState::setup_shell(app_dir, Some(a.clone()));
+        let path = s.vault_pending.clone().unwrap();
+        s.begin_vault_load(&path).unwrap();
+        assert!(s.vault_rescan.is_some());
+        s.switch_vault(&b).unwrap();
+        assert!(s.vault_rescan.is_none(), "the old rescan is dropped on switch");
+        assert_eq!(s.vault.as_ref().unwrap().root, b, "the new vault is installed");
+        assert_eq!(s.vault.as_ref().unwrap().notes.len(), 1);
+        assert_eq!(s.vault.as_ref().unwrap().notes[0].rel, "b.md", "no notes leak from vault A");
+        assert!(!s.poll_vault_rescan());
         let _ = fs::remove_dir_all(&root);
     }
 
