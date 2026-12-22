@@ -1602,8 +1602,9 @@ impl Tab {
 /// shape/lay out the whole document on one frame.
 pub const LARGE_EDITOR_MIN_BYTES: usize = 128 * 1024;
 /// Target byte size of one editor chunk (line-aware; a single huge line is split on a
-/// UTF-8 char boundary instead of staying one giant chunk).
-pub const EDITOR_CHUNK_TARGET_BYTES: usize = 8 * 1024;
+/// UTF-8 char boundary instead of staying one giant chunk). Smaller chunks keep the
+/// first edit frame in the 20–40ms range; larger notes just have more chunks.
+pub const EDITOR_CHUNK_TARGET_BYTES: usize = 3 * 1024;
 
 /// Which slice of a large note's draft is currently loaded into `AppState::editor`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2948,6 +2949,11 @@ pub struct AppState {
     pub editor_chunk: Option<EditorChunk>,
     /// Remember each tab's current chunk offset across preview ↔ edit mode switches.
     pub editor_chunk_anchors: std::collections::HashMap<u64, usize>,
+    /// One-based chunk number typed in the chunk bar's 「跳转」 box.
+    pub editor_chunk_jump: TextEdit,
+    /// The jump box is collapsed to a 「跳块」 button until clicked, so the first edit
+    /// frame doesn't pay for a TextInput layout it doesn't need yet.
+    pub editor_chunk_jump_open: bool,
     pub last_edit_time: Option<f64>,
     pub left_width: f32,
     pub right_width: f32,
@@ -3354,6 +3360,8 @@ impl AppState {
             editor_tab: None,
             editor_chunk: None,
             editor_chunk_anchors: std::collections::HashMap::new(),
+            editor_chunk_jump: TextEdit::new(""),
+            editor_chunk_jump_open: false,
             last_edit_time: None,
             left_width,
             right_width,
@@ -3886,6 +3894,8 @@ impl AppState {
         self.editor_tab = None;
         self.editor_chunk = None;
         self.editor_chunk_anchors.clear();
+        self.editor_chunk_jump = TextEdit::new("");
+        self.editor_chunk_jump_open = false;
         self.editor = TextEdit::new("");
         self.last_edit_time = None;
         self.recent_notes.clear();
@@ -4567,6 +4577,7 @@ impl AppState {
         self.editor_tab = Some(tab_id);
         self.editor_chunk = Some(Self::editor_chunk_meta(tab_id, draft, start, end));
         self.editor_chunk_anchors.insert(tab_id, start);
+        self.editor_chunk_jump_open = false;
         self.last_edit_time = None;
         if self.find.open {
             // Find/replace is chunk-local in chunked mode; old match offsets belong to the
@@ -4635,6 +4646,46 @@ impl AppState {
         self.editor.anchor = end;
         self.editor.focus = end;
         self.editor.focused = true;
+        true
+    }
+
+    /// Jump to a one-based chunk number (after flushing edits to the current chunk).
+    pub fn editor_chunk_goto(&mut self, one_based: usize) -> bool {
+        if self.editor_chunk.is_none() || one_based == 0 {
+            return false;
+        }
+        self.flush_editor_to_tab();
+        let Some(chunk) = self.editor_chunk.clone() else { return false };
+        let Some((tab_id, draft)) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == chunk.tab_id)
+            .map(|t| (t.id, t.draft.clone()))
+        else {
+            return false;
+        };
+        let chunks = split_editor_chunks(&draft, EDITOR_CHUNK_TARGET_BYTES);
+        let Some(&(start, end)) = chunks.get(one_based - 1) else {
+            return false;
+        };
+        self.install_editor_chunk(tab_id, &draft, start, end);
+        self.editor.focused = true;
+        true
+    }
+
+    /// Read the chunk-bar jump box, jump if valid, and clear it on success.
+    pub fn editor_chunk_jump_from_input(&mut self) -> bool {
+        let raw = self.editor_chunk_jump.text.trim().to_string();
+        let Ok(target) = raw.parse::<usize>() else {
+            self.set_toast("请输入块号（1 起的数字）");
+            return false;
+        };
+        let total = self.editor_chunk.as_ref().map(|c| c.total).unwrap_or(0);
+        if !self.editor_chunk_goto(target) {
+            self.set_toast(format!("块号超出范围（1–{total}）"));
+            return false;
+        }
+        self.editor_chunk_jump = TextEdit::new("");
         true
     }
 
@@ -15577,6 +15628,17 @@ mod onboarding_state_tests {
         let tab = s.active_tab().unwrap();
         assert_eq!(tab.full_text(), saved);
         assert!(!tab.dirty);
+
+        // Jump box: 1-based block number; out-of-range is rejected with a toast.
+        let chunks = split_editor_chunks(&s.active_tab().unwrap().draft, EDITOR_CHUNK_TARGET_BYTES);
+        s.editor_chunk_jump = TextEdit::new("3");
+        assert!(s.editor_chunk_jump_from_input());
+        let third = s.editor_chunk.clone().unwrap();
+        assert_eq!(third.start, chunks[2].0);
+        assert!(s.editor_chunk_jump.text.is_empty());
+        s.editor_chunk_jump = TextEdit::new("9999");
+        assert!(!s.editor_chunk_jump_from_input());
+        assert!(s.toast.as_deref().unwrap_or("").contains("超出范围"));
         let _ = fs::remove_dir_all(&root);
     }
 

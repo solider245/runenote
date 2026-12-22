@@ -22,7 +22,15 @@
 - 验收：`cargo check --bin runenote --tests` 0 warnings；全量测试；`scripts/run-acceptance.sh` 全绿；guardrails OK。
 - 回滚：本改动只在 `src/state.rs`、`src/view/editor.rs` 和测试相关；不涉及磁盘数据迁移。
 
-## 结果（2026-12-22）
+## 结果（2026-12-22，最终 3KB 块）
+
+- 第二轮压测：块目标 8KB → 3KB（156 块，455KB），并新增跳块输入（默认折叠成「跳块」按钮，避免 TextInput 首帧开销）。
+- 探针（455KB，465,942 bytes）：debug first edit frame **64.67s → 543.5ms（~119×）**；release **34.19ms**（目标 20–40ms；preview first frame 3.42ms、next frame 2.50ms、TextEdit::new full 0.36ms）。
+- 测试：新增/更新 3 条状态测试 + 1 条 UI 测试（含跳块展开/折叠断言）；全量 **1105 passed / 10 ignored**；`cargo check --bin runenote --tests` 0 warnings。
+
+## 第一轮结果（8KB 块，已被 3KB 取代）
+
+
 
 - 实现：`src/state.rs` 新增 `LARGE_EDITOR_MIN_BYTES=128KB` / `EDITOR_CHUNK_TARGET_BYTES=8KB`、`EditorChunk`、`split_editor_chunks` / `editor_chunk_backward`、分块加载/写回/上下块/锚点；`flush_editor_to_tab` 按块替换回整篇；AI `apply_target`/确认应用/跨笔记应用与粘贴图片均适配分块；`find_poll` 在分块模式下只搜当前块；`src/view/editor.rs` 增加 chunk bar（上一块/下一块 + 块/行/大小信息）。
 - 探针（455KB，465,942 bytes）：debug first edit frame **64.67s → 1.56s（~41×）**；release **83.16ms**（preview first frame 3.28ms、next frame 4.02ms、TextEdit::new full 0.36ms）。

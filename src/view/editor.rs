@@ -361,6 +361,46 @@ fn editor_chunk_bar(s: &AppState, chunk: &crate::state::EditorChunk, k: &Kit) ->
             .color(c.text_muted)
             .key("editor-chunk-info"),
         )
+        .child(
+            if s.editor_chunk_jump_open {
+                row()
+                    .items_center()
+                    .gap(4.0)
+                    .child(
+                        TextInput::new(&s.editor_chunk_jump)
+                            .placeholder("块号")
+                            .width(Some(60.0))
+                            .on_edit(|s: &mut AppState| &mut s.editor_chunk_jump)
+                            .on_submit(|s: &mut AppState, _: &mut rune::Tx| {
+                                s.editor_chunk_jump_from_input();
+                            })
+                            .build(k)
+                            .key("editor-chunk-jump-input"),
+                    )
+                    .child(
+                        Button::new("跳转")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut AppState| {
+                                s.editor_chunk_jump_from_input();
+                            })
+                            .build(k)
+                            .key("editor-chunk-jump-btn"),
+                    )
+                    .key("editor-chunk-jump-open")
+            } else {
+                Button::new("跳块")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| {
+                        s.editor_chunk_jump_open = true;
+                        s.editor_chunk_jump = rune::TextEdit::new("");
+                        s.editor_chunk_jump.focused = true;
+                    })
+                    .build(k)
+                    .key("editor-chunk-jump-toggle")
+            },
+        )
         .child(next);
     bar
 }
@@ -1121,6 +1161,12 @@ mod tests {
         assert!(rt.find("editor-chunk-prev").is_some());
         assert!(rt.find("editor-chunk-next").is_some());
         assert!(rt.find("editor-chunk-info").is_some());
+        assert!(rt.find("editor-chunk-jump-toggle").is_some());
+        assert!(rt.find("editor-chunk-jump-input").is_none(), "jump input stays collapsed");
+        rt.update(|s, _| s.editor_chunk_jump_open = true);
+        rt.frame(0.0);
+        assert!(rt.find("editor-chunk-jump-input").is_some());
+        assert!(rt.find("editor-chunk-jump-btn").is_some());
         rt.update(|s, _| s.open_note("small.md"));
         rt.update(|s, _| s.set_mode(EditorMode::Edit));
         rt.frame(0.0);
