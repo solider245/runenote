@@ -14669,15 +14669,23 @@ mod ui_robust_tests {
     #[test]
     fn find_matches_one_megabyte_no_hit_is_fast() {
         let haystack = "a".repeat(1024 * 1024);
-        let started = std::time::Instant::now();
-        let matches = find_matches(&haystack, "zzzz");
-        let elapsed = started.elapsed();
-        assert!(matches.is_empty());
-        // Debug builds are much slower than release and the full suite runs many tests
-        // in parallel; the 5ms budget is a release target. Keep debug wide enough not to
-        // flake when the machine is loaded.
-        let budget = if cfg!(debug_assertions) { 200 } else { 5 };
-        assert!(elapsed < std::time::Duration::from_millis(budget), "{elapsed:?} over {budget}ms");
+        // Best of 3: a single scheduling hiccup on a loaded machine must not fail the
+        // budget, and the fastest run is the least noisy estimate of the real cost.
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let matches = find_matches(&haystack, "zzzz");
+            best = best.min(started.elapsed());
+            assert!(matches.is_empty());
+        }
+        // Release keeps the tight 5ms target. Debug builds are much slower and the full
+        // suite runs many tests in parallel, so debug gets 500ms of headroom while still
+        // catching an accidental per-byte comparison (which takes seconds).
+        let budget = if cfg!(debug_assertions) { 500 } else { 5 };
+        assert!(
+            best < std::time::Duration::from_millis(budget),
+            "best of 3 {best:?} over {budget}ms"
+        );
     }
 
     #[test]

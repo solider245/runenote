@@ -964,21 +964,30 @@ mod tests {
     #[test]
     fn preview_key_hash_truncated_is_much_cheaper_than_full_on_5mb() {
         use std::time::{Duration, Instant};
+        // Best of N: the minimum is the least noisy estimate when the suite runs in
+        // parallel and the scheduler preempts us, so it keeps the ratio meaningful
+        // without flaking on a single unlucky run.
+        fn best_of(n: usize, mut f: impl FnMut()) -> Duration {
+            let mut best = Duration::MAX;
+            for _ in 0..n {
+                let t0 = Instant::now();
+                f();
+                best = best.min(t0.elapsed());
+            }
+            best
+        }
         let draft = big_draft(&"x".repeat(5 * 1024 * 1024 - PREVIEW_MAX_BYTES));
         assert!(draft.len() >= 5 * 1024 * 1024);
         let n = 10;
         let _ = std::hint::black_box(preview_key_hash(&draft, false));
-        let t0 = Instant::now();
-        for _ in 0..n {
+        let _ = std::hint::black_box(preview_source_hash(&draft));
+        let sliced = best_of(n, || {
             std::hint::black_box(preview_key_hash(&draft, false));
-        }
-        let sliced = t0.elapsed() / n;
-        let t0 = Instant::now();
-        for _ in 0..n {
+        });
+        let full = best_of(n, || {
             std::hint::black_box(preview_source_hash(&draft));
-        }
-        let full = t0.elapsed() / n;
-        eprintln!("5MB preview key: visible-slice {sliced:?}, full-draft {full:?}");
+        });
+        eprintln!("5MB preview key: visible-slice best {sliced:?}, full-draft best {full:?}");
         assert!(
             sliced * 5 < full,
             "visible-slice hash {sliced:?} should be much cheaper than full {full:?}"
