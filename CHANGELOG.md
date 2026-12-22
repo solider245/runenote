@@ -4,6 +4,7 @@
 
 - **搜索丝滑（search-smooth lane）**：后台搜索 worker 独占 SQLite 索引（每 vault generation 只同步一次、查询不阻塞 UI、旧结果按 request id 丢弃、LRU 缓存）；短词（1–2 字）查询改 notes 驱动 + 提前退出；侧栏默认只渲染 30 条（显示更多）；`search:` 时间线日志。详见 `docs/PLAN-v061-search-smooth.md`。
 - **启动丝滑（startup-smooth lane）**：`startup:` 时间线日志（首帧/cache load/install/link preload/last-note open/rescan merge/snapshot store）；vault 缓存读取解析、链接图预载、git 状态探测、安装后的 `config.json` 写入与重扫快照序列化全部移出/延后 UI 线程（后台线程 + poll，切换 vault 丢弃过期任务，快照仍只写 `app_dir`）。详见 `docs/PLAN-v061-startup-smooth.md`。
+- 验收（2026-12-22 18:12）：`cargo check --bin runenote --tests` 0 warnings；全量 **1123 passed / 11 ignored**；`scripts/run-acceptance.sh` 全绿（654 秒）；`scripts/guardrails.sh` OK。
 
 ## v0.6.0 — 2026-12-22「性能 100x」
 

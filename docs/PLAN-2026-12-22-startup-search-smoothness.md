@@ -43,3 +43,12 @@
 - 把 link-cache / vault-cache JSON 统一迁进 SQLite（先解决 UI 线程阻塞；SQLite 已直接集成在 core 搜索）。
 - 插件化数据库/索引（明确否决：核心热路径不做插件）。
 - AI 流式增量渲染、Vault 切换异步化、SMB 本地镜像。
+
+
+## 执行结果（2026-12-22 18:12）
+
+- 两条 lane 已合入 main（`cf8fd5f` / `c436613` / 合并 `d9e128e`）：
+  - **search-smooth**：后台 `search_worker` 独占 SQLite 连接；每 vault generation 只同步一次索引，打字防抖后异步查询/旧结果按 request id 丢弃/LRU 缓存；查询 SQL 改 notes 驱动 + `lines(note_id,line_no)` 索引，schema v2 自动重建；侧栏默认渲染 30 条 + 「显示更多」；8000 篇合成库 debug 基准 1/2/3 字查询 21.9/19.7/28.7ms（全在后台，UI 不等）；`search:` 时间线日志。
+  - **startup-smooth**：`startup:` 时间线日志；缓存读取解析、link preload、git 探测、延迟 config 写入、rescan 后 snapshot 序列化全部移出 UI 线程（8k 快照 encode 75.5ms / decode 36.3ms 不再压启动路径；spawn_save 174µs 返回）；warm load 18.4ms。
+- 验收：`cargo check --bin runenote --tests` 0 warnings；全量 **1123 passed / 11 ignored**；`scripts/run-acceptance.sh` 全绿（654 秒）；`scripts/guardrails.sh` OK。
+- 未做：v0.6.1 版本 bump/tag/发布/Hub 与三端落机未做；SQLite 统一缓存与插件化仍按计划暂缓。
