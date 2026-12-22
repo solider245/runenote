@@ -1404,7 +1404,7 @@ mod tests {
 // Application state
 // ---------------------------------------------------------------------------
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1444,6 +1444,23 @@ pub const OPEN_SLOW_MS: u128 = 16;
 pub const LINKS_BUILD_YIELD_EVERY: usize = 128;
 /// v0.5: 每次让出的时长；8126 篇 ≈ 63 次 ≈ 126ms，远小于整轮 46s。
 pub const LINKS_BUILD_YIELD_MS: u64 = 2;
+
+/// v23 open-fast: the first preview paint after an open/switch is deferred once (a
+/// skeleton frame plus a repaint request) when the visible source is at least this big.
+/// Below it the Markdown render is cheap enough that a skeleton would only flicker.
+pub const PREVIEW_FIRST_PAINT_DEFER_BYTES: usize = 16 * 1024;
+/// v23 open-fast: notes at or above this size never auto-render their preview. They show
+/// a loading skeleton with an explicit 「渲染预览」 action instead, so switching to a
+/// 455 KB note cannot freeze the UI for 0.8–3 s.
+pub const PREVIEW_LARGE_BYTES: usize = 256 * 1024;
+/// v23 open-fast: how many recently opened notes are prefetched into the body cache.
+pub const PREFETCH_RECENT_NOTES: usize = 8;
+/// v23 open-fast: neighbours of the active note prefetched from the scanned list.
+pub const PREFETCH_VISIBLE_RADIUS: usize = 6;
+/// v23 open-fast: hard cap on prefetch reads per scheduling round.
+pub const PREFETCH_BATCH: usize = 12;
+/// v23 open-fast: prefetch worker threads (never more than this reading at once).
+pub const PREFETCH_MAX_THREADS: usize = 2;
 
 /// Set by the `on_ready` hook once the first frame is on screen, so `poll` knows it may run the
 /// deferred vault scan (#71). Headless/test runs never set it and fall back to a short delay.
@@ -2437,7 +2454,53 @@ pub fn find_replace_all(haystack: &str, needle: &str, replacement: &str) -> (Str
 pub struct BodyCacheEntry {
     pub mtime_ns: u128,
     pub len: u64,
+    /// Frontmatter exactly as `vault::split_frontmatter` returned it (empty when the
+    /// note has none). Kept so opening a note can rebuild its tab without touching disk.
+    pub frontmatter: String,
     pub body: String,
+}
+
+/// What the preview pane should paint for the active note this frame (v23 open-fast).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewPaint {
+    /// Render the Markdown now.
+    Render,
+    /// One skeleton frame: a repaint was requested and the render follows next frame.
+    Skeleton,
+    /// The note is ≥ [`PREVIEW_LARGE_BYTES`]: keep the skeleton until the user asks to
+    /// render (「渲染预览」) instead of freezing the UI.
+    SkeletonLarge,
+}
+
+/// One background body read: the vault root and the note rel path.
+#[derive(Clone, Debug)]
+struct PrefetchTask {
+    root: PathBuf,
+    rel: String,
+}
+
+/// A finished background read, merged into [`AppState::body_cache`] on the next drain.
+struct PrefetchResult {
+    rel: String,
+    mtime_ns: u128,
+    len: u64,
+    frontmatter: String,
+    body: String,
+}
+
+/// Shared handles of the background body prefetcher (v23 open-fast).
+///
+/// Worker threads read recently opened / visible notes off the UI thread and push the
+/// results here; [`AppState::drain_body_prefetch`] merges them into the body cache on the
+/// next open/search. The slot reservation in each worker keeps the read concurrency at
+/// [`PREFETCH_MAX_THREADS`] even when a stale worker has not exited yet.
+#[derive(Default)]
+pub struct BodyPrefetch {
+    queue: Arc<Mutex<VecDeque<PrefetchTask>>>,
+    queued: Arc<Mutex<HashSet<String>>>,
+    results: Arc<Mutex<Vec<PrefetchResult>>>,
+    active: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
 }
 
 #[cfg(test)]
@@ -2920,6 +2983,19 @@ pub struct AppState {
     pub move_note_target: Option<String>,
     /// Parsed note bodies keyed by rel path, invalidated by (mtime, size) or explicit clears.
     pub body_cache: std::collections::HashMap<String, BodyCacheEntry>,
+    /// Background body prefetch shared with its worker threads (v23 open-fast).
+    pub body_prefetch: BodyPrefetch,
+    /// Runtime waker for scheduling a follow-up frame; installed next to the image cache.
+    /// Headless runs and tests keep `None`.
+    pub repaint_waker: Option<rune::Waker>,
+    /// Tab id whose first preview paint should be a skeleton (set on every open/switch).
+    /// Interior mutability because `view` takes `&AppState` but consumes the marker.
+    pub preview_first_paint: std::cell::RefCell<Option<u64>>,
+    /// Note rel the user explicitly asked to render despite being ≥ [`PREVIEW_LARGE_BYTES`].
+    pub preview_render_large: Option<String>,
+    /// Whether background body prefetch runs. Only the real GUI enables it, so headless
+    /// tests stay deterministic and fast.
+    pub prefetch_enabled: bool,
     /// Rendered Markdown previews keyed by note/mtime/width/theme/source (#63). Interior
     /// mutability because `view` takes `&AppState` but fills the cache on a miss.
     pub preview_cache: std::cell::RefCell<PreviewCache>,
@@ -3260,6 +3336,11 @@ impl AppState {
             move_note_open: false,
             move_note_target: None,
             body_cache: std::collections::HashMap::new(),
+            body_prefetch: BodyPrefetch::default(),
+            repaint_waker: None,
+            preview_first_paint: std::cell::RefCell::new(None),
+            preview_render_large: None,
+            prefetch_enabled: false,
             preview_cache: std::cell::RefCell::new(PreviewCache::new()),
             vault_generation: 0,
             right_cache: std::cell::RefCell::new(crate::view::right_panel::RightPanelCache::default()),
@@ -3929,6 +4010,7 @@ impl AppState {
     /// (see [`BODY_CACHE_RECENT_NS`]), because a file written seconds ago can change
     /// again before the next scan.
     fn ensure_body_cache(&mut self) -> std::collections::HashSet<String> {
+        self.drain_body_prefetch();
         let mut unreadable = std::collections::HashSet::new();
         let Some(v) = self.vault.as_mut() else { return unreadable };
         let root = v.root.clone();
@@ -3963,10 +4045,10 @@ impl AppState {
             }
             match vault::read_note(&root, rel) {
                 Ok(c) => {
-                    // `split_frontmatter` already returns an owned body; taking it avoids
+                    // `split_frontmatter` already returns owned parts; taking them avoids
                     // the second full copy the old `.1.to_string()` made.
-                    let (_, body) = vault::split_frontmatter(&c);
-                    cache.insert(rel.to_string(), BodyCacheEntry { mtime_ns, len, body });
+                    let (frontmatter, body) = vault::split_frontmatter(&c);
+                    cache.insert(rel.to_string(), BodyCacheEntry { mtime_ns, len, frontmatter, body });
                     note.mtime = mtime_ns;
                 }
                 Err(_) => {
@@ -3994,6 +4076,143 @@ impl AppState {
             .filter(|n| !unreadable.contains(&n.rel))
             .filter_map(|n| cache.get(n.rel.as_str()).map(|e| (n.rel.clone(), e.body.clone())))
             .collect()
+    }
+
+    /// Body-cache hit for opening `rel`: one `stat` (cheap even on SMB) validates the
+    /// entry against mtime + size, so the whole note never has to be read again.
+    fn cached_body_for_open(&self, root: &Path, rel: &str) -> Option<(String, String)> {
+        let entry = self.body_cache.get(rel)?;
+        let meta = fs::metadata(root.join(rel)).ok()?;
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        if meta.len() != entry.len || mtime_ns != entry.mtime_ns {
+            return None;
+        }
+        Some((entry.frontmatter.clone(), entry.body.clone()))
+    }
+
+    /// Queue background reads for the recently opened notes and the notes around the
+    /// active one so the next open is a cache hit. Limit: [`PREFETCH_MAX_THREADS`]
+    /// concurrent reads, [`PREFETCH_BATCH`] tasks per round. Never blocks the caller.
+    fn prefetch_recent_bodies(&mut self) {
+        if !self.prefetch_enabled {
+            return;
+        }
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        let mut candidates: Vec<String> =
+            self.recent_notes.iter().take(PREFETCH_RECENT_NOTES).cloned().collect();
+        if let Some(tab) = self.active_tab() {
+            let rel = tab.note_path.clone();
+            if let Some(v) = &self.vault {
+                if let Ok(i) = v.notes.binary_search_by(|n| n.rel.as_str().cmp(rel.as_str())) {
+                    let lo = i.saturating_sub(PREFETCH_VISIBLE_RADIUS);
+                    let hi = (i + PREFETCH_VISIBLE_RADIUS + 1).min(v.notes.len());
+                    candidates.extend(v.notes[lo..hi].iter().map(|n| n.rel.clone()));
+                }
+            }
+        }
+        let cached: HashSet<&str> = self.body_cache.keys().map(String::as_str).collect();
+        let mut added = 0;
+        {
+            let mut queued = self.body_prefetch.queued.lock().unwrap();
+            let mut queue = self.body_prefetch.queue.lock().unwrap();
+            for rel in candidates {
+                if added >= PREFETCH_BATCH {
+                    break;
+                }
+                if cached.contains(rel.as_str()) || queued.contains(&rel) {
+                    continue;
+                }
+                queued.insert(rel.clone());
+                queue.push_back(PrefetchTask { root: root.clone(), rel });
+                added += 1;
+            }
+        }
+        if added == 0 {
+            return;
+        }
+        for _ in 0..PREFETCH_MAX_THREADS {
+            let queue = Arc::clone(&self.body_prefetch.queue);
+            let queued = Arc::clone(&self.body_prefetch.queued);
+            let results = Arc::clone(&self.body_prefetch.results);
+            let active = Arc::clone(&self.body_prefetch.active);
+            let peak = Arc::clone(&self.body_prefetch.peak);
+            let waker = self.repaint_waker.clone();
+            std::thread::spawn(move || loop {
+                // Reserve a slot *before* taking work: the cap stays strict even when a
+                // previous round's worker has not exited yet.
+                let mut cur = active.load(Ordering::SeqCst);
+                loop {
+                    if cur >= PREFETCH_MAX_THREADS {
+                        return;
+                    }
+                    match active.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                        Ok(_) => break,
+                        Err(v) => cur = v,
+                    }
+                }
+                let task = queue.lock().unwrap().pop_front();
+                let Some(task) = task else {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                };
+                peak.fetch_max(cur + 1, Ordering::SeqCst);
+                if let Ok(content) = vault::read_note(&task.root, &task.rel) {
+                    let meta = fs::metadata(task.root.join(&task.rel)).ok();
+                    let mtime_ns = meta
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let (frontmatter, body) = vault::split_frontmatter(&content);
+                    results.lock().unwrap().push(PrefetchResult {
+                        rel: task.rel.clone(),
+                        mtime_ns,
+                        len,
+                        frontmatter,
+                        body,
+                    });
+                }
+                queued.lock().unwrap().remove(&task.rel);
+                active.fetch_sub(1, Ordering::SeqCst);
+                if let Some(w) = &waker {
+                    w();
+                }
+            });
+        }
+    }
+
+    /// Merge finished prefetch reads into [`Self::body_cache`]; returns how many landed.
+    fn drain_body_prefetch(&mut self) -> usize {
+        let results: Vec<PrefetchResult> = {
+            let mut r = self.body_prefetch.results.lock().unwrap();
+            std::mem::take(&mut *r)
+        };
+        let mut landed = 0;
+        for res in results {
+            match self.body_cache.get(&res.rel) {
+                Some(e) if e.mtime_ns >= res.mtime_ns => {}
+                _ => {
+                    self.body_cache.insert(
+                        res.rel,
+                        BodyCacheEntry {
+                            mtime_ns: res.mtime_ns,
+                            len: res.len,
+                            frontmatter: res.frontmatter,
+                            body: res.body,
+                        },
+                    );
+                    landed += 1;
+                }
+            }
+        }
+        landed
     }
 
     pub fn flush_editor_to_tab(&mut self) {
@@ -4094,12 +4313,17 @@ impl AppState {
         let find_was_open = self.find.open;
         self.find.reset();
         self.preview_full = false;
+        // v23 open-fast: every open/switch starts with one skeleton preview frame so the
+        // tab/header/cached text paint immediately even for a huge note.
+        self.preview_render_large = None;
+        *self.preview_first_paint.borrow_mut() = None;
         let Some(idx) = self.active_tab else {
             self.editor = TextEdit::new("");
             self.editor_tab = None;
             return;
         };
         let Some(tab) = self.tabs.get(idx) else { return };
+        *self.preview_first_paint.borrow_mut() = Some(tab.id);
         let mut edit = TextEdit::new(&tab.draft);
         let end = edit.text.len();
         edit.anchor = end;
@@ -4156,6 +4380,7 @@ impl AppState {
             self.load_editor_for_active();
             let editor_ms = editor_at.elapsed().as_millis();
             self.register_recent_note(rel);
+            self.prefetch_recent_bodies();
             let config_at = std::time::Instant::now();
             self.remember_last_note();
             let config_ms = config_at.elapsed().as_millis();
@@ -4163,11 +4388,19 @@ impl AppState {
             return;
         }
         let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return };
+        // v23 open-fast: merge any background reads that already finished, then try the
+        // body cache before touching disk (one `stat` instead of a full SMB read).
+        self.drain_body_prefetch();
         let read_at = std::time::Instant::now();
-        let content = vault::read_note(&root, rel).unwrap_or_default();
+        let (fm, body) = match self.cached_body_for_open(&root, rel) {
+            Some(pair) => pair,
+            None => {
+                let content = vault::read_note(&root, rel).unwrap_or_default();
+                vault::split_frontmatter(&content)
+            }
+        };
         read_ms = read_at.elapsed().as_millis();
         let tab_at = std::time::Instant::now();
-        let (fm, body) = vault::split_frontmatter(&content);
         let title = Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or(rel).to_string();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -4181,10 +4414,49 @@ impl AppState {
         self.load_editor_for_active();
         let editor_ms = editor_at.elapsed().as_millis();
         self.register_recent_note(rel);
+        self.prefetch_recent_bodies();
         let config_at = std::time::Instant::now();
         self.remember_last_note();
         let config_ms = config_at.elapsed().as_millis();
         self.log_open_timing("open_note", rel, read_ms, tab_ms, editor_ms, config_ms, started.elapsed().as_millis());
+    }
+
+    /// Decide what the preview pane paints for `tab` this frame (v23 open-fast).
+    ///
+    /// A cache miss right after an open/switch gets one skeleton frame plus a repaint
+    /// request when the visible source is big enough to matter; notes at or above
+    /// [`PREVIEW_LARGE_BYTES`] stay on the skeleton until the user asks to render.
+    /// Consumes the one-shot marker, so the next frame renders.
+    pub fn preview_paint(&self, tab: &Tab, source_len: usize) -> PreviewPaint {
+        let large = tab.draft.len() >= PREVIEW_LARGE_BYTES
+            && !self.preview_full
+            && self.preview_render_large.as_deref() != Some(tab.note_path.as_str());
+        if large {
+            return PreviewPaint::SkeletonLarge;
+        }
+        let mut first = self.preview_first_paint.borrow_mut();
+        if first.as_ref() == Some(&tab.id) {
+            *first = None;
+            // Only defer when a repaint can actually follow: headless scene renders have no
+            // waker and must still produce a complete preview in their single frame.
+            if source_len >= PREVIEW_FIRST_PAINT_DEFER_BYTES && self.repaint_waker.is_some() {
+                return PreviewPaint::Skeleton;
+            }
+        }
+        PreviewPaint::Render
+    }
+
+    /// Ask the runtime for one more frame (no-op when no waker is installed, e.g. tests).
+    pub fn schedule_preview_repaint(&self) {
+        if let Some(waker) = &self.repaint_waker {
+            waker();
+        }
+    }
+
+    /// 「渲染预览」 on a large note: the user accepts the render cost for this note.
+    pub fn request_large_preview(&mut self, rel: &str) {
+        self.preview_render_large = Some(rel.to_string());
+        *self.preview_first_paint.borrow_mut() = None;
     }
 
     /// v0.5: write one structured timing line for a slow open/switch. The note text and the
@@ -4562,6 +4834,9 @@ impl AppState {
     /// Install the runtime waker on the preview image cache (`AppSpec::setup`). Headless
     /// runs and tests keep the no-op waker installed by `setup_inner`.
     pub fn install_image_waker(&mut self, waker: rune::Waker) {
+        // The same waker drives the deferred preview frame and the prefetch completions.
+        self.repaint_waker = Some(Arc::clone(&waker));
+        self.prefetch_enabled = true;
         self.image_cache = std::rc::Rc::new(rune::ImageCache::new(waker));
     }
 
@@ -11726,6 +12001,91 @@ mod ui_robust_tests {
         assert_eq!(s.ai.sources.len(), 1, "{:?}", s.ai.sources);
         assert_eq!(s.ai.sources[0].rel, "c.md");
         assert!(s.ai.sources[0].snippet.contains("只有缓存里才有的词"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v23 open-fast：body_cache 命中时 open_note 只 stat 不重读整篇。
+    #[test]
+    fn open_note_serves_a_validated_cached_body_without_rereading_disk() {
+        let (root, mut s) = state_with_vault("open-fast-body-cache");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        fs::write(vault_dir.join("c.md"), "# C\n\n磁盘上的正文\n").unwrap();
+        s.refresh_vault();
+        // Fill the cache from disk (search path), then pretend the cached copy differs.
+        s.cached_bodies();
+        assert!(s.body_cache.contains_key("c.md"));
+        s.body_cache.get_mut("c.md").unwrap().body = "只有缓存里才有的正文\n".into();
+        s.open_note("c.md");
+        assert_eq!(s.active_tab().unwrap().draft, "只有缓存里才有的正文\n", "served from cache");
+
+        // A stale mtime no longer validates: the file is read again.
+        fs::write(vault_dir.join("d.md"), "# D\n\n磁盘上的正文 D\n").unwrap();
+        s.refresh_vault();
+        s.cached_bodies();
+        assert!(s.body_cache.contains_key("d.md"));
+        s.body_cache.get_mut("d.md").unwrap().mtime_ns =
+            s.body_cache["d.md"].mtime_ns.wrapping_add(1);
+        s.open_note("d.md");
+        assert!(s.active_tab().unwrap().draft.contains("磁盘上的正文 D"), "stale cache falls back to disk");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v23 open-fast：打开后首帧先出骨架，大笔记保持加载态直到用户显式要求渲染。
+    #[test]
+    fn preview_paint_defers_the_first_frame_and_keeps_large_notes_loading() {
+        let (root, mut s) = state_with_vault("open-fast-paint");
+        // A repaint waker is what makes the one-frame defer worthwhile (headless has none).
+        s.repaint_waker = Some(Arc::new(|| {}));
+        s.open_note("a.md");
+        let tab = s.active_tab().unwrap().clone();
+        // Below the defer threshold: nothing to wait for.
+        assert_eq!(s.preview_paint(&tab, 1024), PreviewPaint::Render);
+        // A big source defers exactly one frame, then renders.
+        *s.preview_first_paint.borrow_mut() = Some(tab.id);
+        assert_eq!(s.preview_paint(&tab, 64 * 1024), PreviewPaint::Skeleton);
+        assert_eq!(s.preview_paint(&tab, 64 * 1024), PreviewPaint::Render);
+
+        // ≥ 256KB: the skeleton stays until 「渲染预览」 (or 查看全文).
+        let mut big = tab.clone();
+        big.draft = "x".repeat(PREVIEW_LARGE_BYTES);
+        *s.preview_first_paint.borrow_mut() = Some(big.id);
+        assert_eq!(s.preview_paint(&big, PREVIEW_LARGE_BYTES), PreviewPaint::SkeletonLarge);
+        assert_eq!(s.preview_paint(&big, PREVIEW_LARGE_BYTES), PreviewPaint::SkeletonLarge);
+        s.request_large_preview(&big.note_path);
+        assert_eq!(s.preview_paint(&big, PREVIEW_LARGE_BYTES), PreviewPaint::Render);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v23 open-fast：后台预取把最近笔记读进 body_cache，并发不超过上限。
+    #[test]
+    fn prefetch_reads_recent_notes_into_the_body_cache_with_bounded_concurrency() {
+        let (root, mut s) = state_with_vault("open-fast-prefetch");
+        let vault_dir = s.vault.as_ref().unwrap().root.clone();
+        for i in 0..6 {
+            fs::write(vault_dir.join(format!("p{i}.md")), format!("# P{i}\n\nprefetch body {i}\n")).unwrap();
+        }
+        s.refresh_vault();
+        s.body_cache.clear();
+        s.prefetch_enabled = true;
+        s.open_note("p0.md");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let idle = s.body_prefetch.active.load(Ordering::SeqCst) == 0
+                && s.body_prefetch.queue.lock().unwrap().is_empty();
+            if idle {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "prefetch did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let landed = s.drain_body_prefetch();
+        assert!(landed >= 2, "prefetched {landed} notes");
+        assert!(s.body_cache.contains_key("p0.md"));
+        assert!(
+            s.body_prefetch.peak.load(Ordering::SeqCst) <= PREFETCH_MAX_THREADS,
+            "peak {} exceeds the cap",
+            s.body_prefetch.peak.load(Ordering::SeqCst)
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -3,10 +3,10 @@
 ## 未发布
 
 - **链接图持久增量缓存（links-cache lane，2026-12-22）**：`app_dir/link-cache/<vault-key>/` 按 vault + 笔记 rel + 内容 hash 保存每篇出链/反链/提及贡献（0600 原子写，manifest 索引）；启动预载缓存（不读正文），只重算 mtime 变化的笔记；缓存损坏/旧版本/删除笔记/切换 vault 自动回退全量，输出与 `LinkGraph::build` 等价；2000 篇基准 full 1.11s → warm 0.30s / 单篇变化 0.27s。详见 `docs/PLAN-v23-links-cache-2026-12-22.md`。
+- **启动元数据缓存 + stale-while-revalidate（v23 vault-cache lane）**：扫描快照（notes/dirs + mtime/size/签名）存入 `app_dir/vault-cache/<vault-key>.json`（0600 原子写、绝不写 vault）；启动先秒装缓存让 UI 不等 SMB 全扫，后台线程重扫后按新增/删除/重命名/修改合并并刷新状态；损坏、旧版本、vault 不匹配一律回退全扫，切换 vault 丢弃旧重扫；2000 篇基准 冷扫 37ms vs 热启动 16ms（验收 <200ms）。详见 `docs/PLAN-v23-vault-cache-2026-12-22.md`。
+- **打开笔记首帧加速（v23 open-fast lane）**：打开/切换先出一帧标签/标题/预览骨架，不在 UI 线程同步渲染大笔记预览；≥256KB 笔记暂停自动预览并给出「渲染预览」；body cache 命中时 `open_note` 只 stat 不重读整篇；后台限 2 并发预取最近/可见笔记正文。
 
 ## v0.5.1 — 2026-12-22
-
-- **启动元数据缓存 + stale-while-revalidate（v23 vault-cache lane）**：扫描快照（notes/dirs + mtime/size/签名）存入 `app_dir/vault-cache/<vault-key>.json`（0600 原子写、绝不写 vault）；启动先秒装缓存让 UI 不等 SMB 全扫，后台线程重扫后按新增/删除/重命名/修改合并并刷新状态；损坏、旧版本、vault 不匹配一律回退全扫，切换 vault 丢弃旧重扫；2000 篇基准 冷扫 37ms vs 热启动 16ms（验收 <200ms）。详见 `docs/PLAN-v23-vault-cache-2026-12-22.md`。
 
 - **首次引导砍成单页**：去掉步骤条与 Vault / 「开始」两步。AI 已配置时主按钮是「让 AI 接管当前笔记」：关闭引导并标记完成 → 打开右侧 AI 面板、勾选附加当前笔记、预填可编辑提示词并聚焦输入框；**不自动发送、不写 vault**。没有打开的笔记时先打开欢迎/最近一篇（空库则新建 `欢迎.md`）再接管。
 - **未配置 AI 时同页填写**：Base URL / API Key / Model + 「保存并让 AI 接管」（Base URL 或模型为空显示内联错误，不关引导）+「跳过」。保存写入 `config.json` 后直接接管，不再要求先配 AI 再点下一步。

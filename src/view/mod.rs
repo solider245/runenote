@@ -735,6 +735,50 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // v23 open-fast: the first preview frame after an open paints a skeleton (no Markdown
+    // parse) and the next frame renders; ≥256KB notes stay on the loading skeleton.
+    #[test]
+    fn first_preview_frame_after_open_is_a_skeleton_then_renders() {
+        let (root, mut rt) = runtime("preview-first-frame");
+        let vault_dir = rt.state.vault.as_ref().unwrap().root.clone();
+        let medium = format!("# 中篇\n\n{}", "正文段落，带 **强调** 和 `代码`。\n".repeat(500));
+        assert!(medium.len() > crate::state::PREVIEW_FIRST_PAINT_DEFER_BYTES);
+        fs::write(vault_dir.join("medium.md"), &medium).unwrap();
+        rt.update(|s, _| {
+            // The one-frame defer only happens when a repaint can follow.
+            s.repaint_waker = Some(std::sync::Arc::new(|| {}));
+            s.refresh_vault();
+            s.open_note("medium.md");
+        });
+        let cached_len = rt.state.preview_cache.borrow().len();
+        rt.frame(0.0);
+        assert!(rt.find("preview-skeleton-title").is_some(), "skeleton paints first");
+        assert_eq!(rt.state.preview_cache.borrow().len(), cached_len, "no Markdown parse on the first frame");
+
+        // Any later frame settles the deferred render.
+        rt.update(|s, _| s.last_saved_at = Some("t".into()));
+        rt.frame(0.0);
+        assert!(rt.find("preview-skeleton-title").is_none());
+        assert!(rt.state.preview_cache.borrow().len() > cached_len, "the next frame renders");
+
+        // ≥256KB: no auto render, the loading card offers the explicit action.
+        let huge = format!("# 超长\n\n{}", "很长的正文。\n".repeat(15_000));
+        assert!(huge.len() >= crate::state::PREVIEW_LARGE_BYTES);
+        fs::write(vault_dir.join("huge.md"), &huge).unwrap();
+        rt.update(|s, _| {
+            s.refresh_vault();
+            s.open_note("huge.md");
+        });
+        rt.frame(0.0);
+        assert!(rt.find("preview-render-large").is_some(), "large note shows the loading action");
+        let cached_len = rt.state.preview_cache.borrow().len();
+        rt.update(|s, _| s.last_saved_at = Some("t2".into()));
+        rt.frame(0.0);
+        assert!(rt.find("preview-render-large").is_some(), "still deferred on later frames");
+        assert_eq!(rt.state.preview_cache.borrow().len(), cached_len, "no parse until asked");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // #44: ⌘O 空查询列最近笔记（最新在前），无最近时回退全部笔记；回车选中索引与共享列表对齐。
     #[test]
     fn quick_open_empty_query_lists_recent_notes_and_enter_opens() {
