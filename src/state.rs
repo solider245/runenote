@@ -2693,6 +2693,25 @@ struct GitRefreshTask {
     rx: std::sync::mpsc::Receiver<GitRefreshOutcome>,
 }
 
+/// Per-note AI conversations read on a worker after the shell is built (v0.6.1
+/// startup-io): the vault store may live on SMB, so parsing it must not delay frame one.
+/// `epoch` guards against installing a read that was started before a vault switch or a
+/// synchronous adopt replaced the in-memory map.
+struct AiChatsLoadTask {
+    root: PathBuf,
+    epoch: u64,
+    started: std::time::Instant,
+    rx: std::sync::mpsc::Receiver<BTreeMap<String, Vec<AiMessage>>>,
+}
+
+/// Saved views read on a worker after a vault install (v0.6.1 startup-io).
+struct ViewsLoadTask {
+    root: PathBuf,
+    generation: u64,
+    started: std::time::Instant,
+    rx: std::sync::mpsc::Receiver<std::io::Result<crate::views::ViewsStore>>,
+}
+
 #[cfg(test)]
 thread_local! {
     /// `fs::metadata` calls made by `ensure_body_cache` on this thread. Thread-local so
@@ -3241,6 +3260,13 @@ pub struct AppState {
     /// Snapshot queued behind the running write (keeps writes in order: two atomic
     /// renames racing could otherwise leave the older snapshot on disk).
     vault_cache_save_next: Option<(PathBuf, crate::vault_cache::VaultSnapshot)>,
+    /// v0.6.1 startup-io: AI conversation store read running on a worker thread.
+    ai_chats_load: Option<AiChatsLoadTask>,
+    /// Epoch of the in-memory chat map. Bumped whenever a vault is adopted or the map is
+    /// replaced, so a read started earlier is discarded instead of installed.
+    ai_chats_epoch: u64,
+    /// v0.6.1 startup-io: `views.json` read running on a worker thread.
+    views_load: Option<ViewsLoadTask>,
     /// v0.6.1 startup-smooth: link-graph warm-up after the first interactive frame.
     link_preload: Option<LinkPreloadTask>,
     /// v0.6.1 startup-smooth: background git state probe after a vault install.
@@ -3586,6 +3612,9 @@ impl AppState {
             vault_cache_load: None,
             vault_cache_save: None,
             vault_cache_save_next: None,
+            ai_chats_load: None,
+            ai_chats_epoch: 0,
+            views_load: None,
             link_preload: None,
             git_refresh: None,
             config_save_at: None,
@@ -3648,8 +3677,15 @@ impl AppState {
         // this vault has no store yet. Bind the no-note conversation now so it is restored
         // even when the vault is empty.
         s.ai_chats_root = Some(vault_path.clone());
-        s.ai_chats = load_ai_chats_with_legacy_migration(&vault_path, &s.app_dir);
-        s.sync_ai_chat_to_active();
+        if defer_vault {
+            // v0.6.1 startup-io: the SMB read is deferred; `poll_ai_chats_load` merges it
+            // in without clobbering conversations created meanwhile.
+            s.start_ai_chats_load(&vault_path);
+        } else {
+            // Headless / synchronous setup keeps the deterministic inline read.
+            s.ai_chats = load_ai_chats_with_legacy_migration(&vault_path, &s.app_dir);
+            s.sync_ai_chat_to_active();
+        }
         // v0.3.8: 当前 vault 保证在最近列表里（旧 config.json 可能从没记过它）。
         s.remember_vault(&vault_path);
         if defer_vault {
@@ -3748,11 +3784,11 @@ impl AppState {
             "install {} ms (cold scan {ms} ms)",
             install_at.elapsed().as_millis()
         ));
-        let store_at = std::time::Instant::now();
-        self.store_vault_cache(snapshot);
+        // v0.6.1 startup-io: the 8k-note JSON encode + write runs on a worker (same
+        // ordered writer as the warm path), never on the UI thread after a cold walk.
+        self.queue_vault_cache_save(snapshot);
         self.startup_log(&format!(
-            "snapshot store {} ms ({snapshot_ms} ms to build, cold synchronous)",
-            store_at.elapsed().as_millis()
+            "snapshot store queued ({snapshot_ms} ms to build, cold scan)"
         ));
         true
     }
@@ -3987,6 +4023,12 @@ impl AppState {
         if self.poll_vault_cache_load() {
             changed = true;
         }
+        if self.poll_ai_chats_load() {
+            changed = true;
+        }
+        if self.poll_views_load() {
+            changed = true;
+        }
         if self.poll_vault_rescan() {
             changed = true;
         }
@@ -4008,6 +4050,8 @@ impl AppState {
     /// True while any deferred startup task has work left (wake-up scheduling).
     pub fn startup_work_pending(&self) -> bool {
         self.vault_cache_load.is_some()
+            || self.ai_chats_load.is_some()
+            || self.views_load.is_some()
             || self.vault_rescan.is_some()
             || self.link_preload.is_some()
             || self.git_refresh.is_some()
@@ -4081,6 +4125,130 @@ impl AppState {
                 true
             }
         }
+    }
+
+    /// Read the vault's per-note conversations on a worker (v0.6.1 startup-io). The
+    /// epoch is bumped first so any older in-flight read is discarded on arrival.
+    fn start_ai_chats_load(&mut self, root: &Path) {
+        self.ai_chats_epoch = self.ai_chats_epoch.wrapping_add(1);
+        let epoch = self.ai_chats_epoch;
+        let root = root.to_path_buf();
+        let app_dir = self.app_dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let read_root = root.clone();
+        std::thread::spawn(move || {
+            let chats = load_ai_chats_with_legacy_migration(&read_root, &app_dir);
+            let _ = tx.send(chats);
+        });
+        self.ai_chats_load = Some(AiChatsLoadTask {
+            root,
+            epoch,
+            started: std::time::Instant::now(),
+            rx,
+        });
+    }
+
+    /// Install a finished background chat read. Disk history is merged *under* what is
+    /// already in memory, so a conversation the user started while the read was in
+    /// flight is never overwritten (and is persisted instead).
+    fn poll_ai_chats_load(&mut self) -> bool {
+        let Some(task) = self.ai_chats_load.as_ref() else { return false };
+        let Some(loaded) = task.rx.try_recv().ok() else { return false };
+        let elapsed = task.started.elapsed().as_millis();
+        let task = self.ai_chats_load.take().expect("checked above");
+        if task.epoch != self.ai_chats_epoch
+            || self.ai_chats_root.as_deref() != Some(task.root.as_path())
+        {
+            self.startup_log(&format!("ai chats load {elapsed} ms (discarded)"));
+            return false;
+        }
+        let had_memory = !self.ai_chats.is_empty();
+        let mut installed = 0usize;
+        let mut merged = 0usize;
+        for (key, mut disk) in loaded {
+            match self.ai_chats.get_mut(&key) {
+                None => {
+                    self.ai_chats.insert(key, disk);
+                    installed += 1;
+                }
+                Some(memory) => {
+                    merged += 1;
+                    if memory.is_empty() {
+                        *memory = disk;
+                    } else if !disk.is_empty() {
+                        // Keep the restored history in front of the new messages.
+                        disk.extend(memory.iter().cloned());
+                        *memory = disk;
+                    }
+                }
+            }
+        }
+        if self.ai.task.is_none() && !self.ai.streaming && self.ai.messages.is_empty() {
+            let next =
+                self.active_note_rel().unwrap_or_else(|| AI_CHAT_UNBOUND_KEY.to_string());
+            self.bind_ai_chat(next);
+        } else if merged > 0 {
+            // The bound conversation gained history: keep the UI and the map in step.
+            if let Some(key) = self.ai_chat_key.clone() {
+                if let Some(messages) = self.ai_chats.get(&key) {
+                    self.ai.messages = messages.clone();
+                }
+            }
+        }
+        if had_memory {
+            // Changes made during the read were held back from disk; write the merged map.
+            let root = self.ai_chats_io_root();
+            if let Err(e) = save_ai_chats(&root, &self.ai_chats) {
+                crate::log::log_line(&self.app_dir, &format!("ai chats merge save failed: {e}"));
+            }
+        }
+        self.startup_log(&format!(
+            "ai chats load {elapsed} ms ({installed} installed, {merged} merged)"
+        ));
+        true
+    }
+
+    /// Read `views.json` on a worker after a vault install (v0.6.1 startup-io).
+    fn start_views_load(&mut self, root: &Path) {
+        let generation = self.vault_generation;
+        let root = root.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let read_root = root.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::views::ViewsStore::load(&read_root));
+        });
+        self.views_load = Some(ViewsLoadTask {
+            root,
+            generation,
+            started: std::time::Instant::now(),
+            rx,
+        });
+    }
+
+    /// Install a finished background views read; a switched vault or a newer install
+    /// discards it (the empty store then comes from the new vault's own read).
+    fn poll_views_load(&mut self) -> bool {
+        let Some(task) = self.views_load.as_ref() else { return false };
+        let Some(outcome) = task.rx.try_recv().ok() else { return false };
+        let elapsed = task.started.elapsed().as_millis();
+        let task = self.views_load.take().expect("checked above");
+        if task.generation != self.vault_generation
+            || self.vault.as_ref().is_none_or(|v| v.root != task.root)
+        {
+            self.startup_log(&format!("views load {elapsed} ms (discarded)"));
+            return false;
+        }
+        let store = match outcome {
+            Ok(store) => store,
+            Err(e) => {
+                crate::log::log_line(&self.app_dir, &format!("views load failed: {e}"));
+                crate::views::ViewsStore::new(&task.root)
+            }
+        };
+        let count = store.views().len();
+        self.views_store = Some(store);
+        self.startup_log(&format!("views load {elapsed} ms ({count} views)"));
+        true
     }
 
     /// Warm the link graph on a worker after install instead of blocking the first
@@ -4345,6 +4513,8 @@ impl AppState {
         // can only ever write that vault's own derived cache.
         self.vault_cache_load = None;
         self.vault_cache_save_next = None;
+        self.ai_chats_load = None;
+        self.views_load = None;
         self.link_preload = None;
         self.git_refresh = None;
         self.config_save_at = None;
@@ -5028,6 +5198,10 @@ impl AppState {
     /// Load `vault_root`'s conversations and bind the UI to the active note. The previous
     /// map must already be flushed: this replaces it without writing anything.
     fn adopt_ai_chats_for_vault(&mut self, vault_root: &Path) {
+        // A pending background read belongs to the vault being left: bump the epoch so
+        // its result is discarded, and drop it now so it is not even polled.
+        self.ai_chats_epoch = self.ai_chats_epoch.wrapping_add(1);
+        self.ai_chats_load = None;
         self.ai_chats_root = Some(vault_root.to_path_buf());
         self.ai_chats = load_ai_chats(vault_root);
         let next = self.active_note_rel().unwrap_or_else(|| AI_CHAT_UNBOUND_KEY.to_string());
@@ -5069,6 +5243,11 @@ impl AppState {
             return;
         }
         self.ai_chats.insert(key, messages);
+        if self.ai_chats_load.is_some() {
+            // The initial vault read is still in flight; writing now would persist a
+            // partial map over the store. `poll_ai_chats_load` merges and saves instead.
+            return;
+        }
         let root = self.ai_chats_io_root();
         let _ = save_ai_chats(&root, &self.ai_chats);
     }
@@ -10253,6 +10432,13 @@ impl AppState {
             self.views_store = None;
             return;
         };
+        if self.defer_config_saves && !crate::app::headless_scene_run() {
+            // v0.6.1 startup-io: the SMB read runs on a worker; `poll_views_load`
+            // installs it (empty on a missing/corrupt file, as the inline path).
+            self.views_store = None;
+            self.start_views_load(&root);
+            return;
+        }
         let store = crate::views::ViewsStore::load(&root)
             .unwrap_or_else(|_| crate::views::ViewsStore::new(&root));
         self.views_store = Some(store);
@@ -10807,6 +10993,27 @@ mod ui_robust_tests {
         (root, s)
     }
 
+    /// Wait for the shell's queued snapshot writes (v0.6.1 startup-io: a cold scan
+    /// hands the JSON encode + write to a worker, so tests that read the cache back
+    /// must let it land first).
+    fn drain_vault_cache_save(s: &mut AppState) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while (s.vault_cache_save.is_some() || s.vault_cache_save_next.is_some())
+            && std::time::Instant::now() < deadline
+        {
+            s.poll_vault_cache_save();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// A GUI-shell state whose first cold scan has fully persisted its snapshot.
+    fn warmed_shell(app_dir: PathBuf, vault_dir: PathBuf) -> AppState {
+        let mut s = AppState::setup_shell(app_dir, Some(vault_dir));
+        s.flush_pending_vault();
+        drain_vault_cache_save(&mut s);
+        s
+    }
+
     // #87 atomic config write: no temp file survives, content is complete.
     #[test]
     fn config_write_is_atomic_and_leaves_no_temp_files() {
@@ -10962,6 +11169,7 @@ mod ui_robust_tests {
         // First run: the cold scan also fills the cache.
         let mut first = AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone()));
         first.flush_pending_vault();
+        drain_vault_cache_save(&mut first);
         assert!(
             matches!(crate::vault_cache::load(&app_dir, &vault_dir), crate::vault_cache::CacheLoad::Hit(_)),
             "a finished scan persists the snapshot"
@@ -11007,6 +11215,7 @@ mod ui_robust_tests {
 
         let mut first = AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone()));
         first.flush_pending_vault();
+        drain_vault_cache_save(&mut first);
         let cache = crate::vault_cache::cache_path(&app_dir, &vault_dir);
         fs::write(&cache, b"{broken").unwrap();
 
@@ -11035,6 +11244,7 @@ mod ui_robust_tests {
         // Warm the cache for vault A.
         let mut first = AppState::setup_shell(app_dir.clone(), Some(a.clone()));
         first.flush_pending_vault();
+        drain_vault_cache_save(&mut first);
         use crate::vault_cache::CacheLoad;
         assert!(matches!(crate::vault_cache::load(&app_dir, &a), CacheLoad::Hit(_)));
         assert!(matches!(crate::vault_cache::load(&app_dir, &b), CacheLoad::Miss | CacheLoad::Invalid(_)));
@@ -11065,8 +11275,8 @@ mod ui_robust_tests {
         }
         let app_dir = root.join("app");
         fs::create_dir_all(&app_dir).unwrap();
-        // First run fills the cache synchronously.
-        AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone())).flush_pending_vault();
+        // First run fills the cache (the write lands on a worker).
+        warmed_shell(app_dir.clone(), vault_dir.clone());
         assert!(matches!(crate::vault_cache::load(&app_dir, &vault_dir), CacheLoad::Hit(_)));
 
         let mut s = AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone()));
@@ -11098,7 +11308,7 @@ mod ui_robust_tests {
         fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
         let app_dir = root.join("app");
         fs::create_dir_all(&app_dir).unwrap();
-        AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone())).flush_pending_vault();
+        warmed_shell(app_dir.clone(), vault_dir.clone());
         fs::write(crate::vault_cache::cache_path(&app_dir, &vault_dir), b"{broken").unwrap();
 
         let mut s = AppState::setup_shell(app_dir, Some(vault_dir));
@@ -11198,7 +11408,7 @@ mod ui_robust_tests {
         fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
         let app_dir = root.join("app");
         fs::create_dir_all(&app_dir).unwrap();
-        AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone())).flush_pending_vault();
+        warmed_shell(app_dir.clone(), vault_dir.clone());
 
         let mut s = AppState::setup_shell(app_dir, Some(vault_dir));
         let path = s.vault_pending.clone().unwrap();
@@ -11226,7 +11436,7 @@ mod ui_robust_tests {
         fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
         let app_dir = root.join("app");
         fs::create_dir_all(&app_dir).unwrap();
-        AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone())).flush_pending_vault();
+        warmed_shell(app_dir.clone(), vault_dir.clone());
         // Added after the cache was written but before the rescan starts: the walk
         // always sees it, so the merge path is deterministic.
         fs::write(vault_dir.join("new.md"), "# New\n").unwrap();
@@ -13034,7 +13244,7 @@ mod ui_robust_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // 延迟扫描的启动路径也在扫描前就从待打开 vault 读对话。
+    // 延迟扫描的启动路径也在扫描前就从待打开 vault 读对话（v0.6.1：后台读，poll 安装）。
     #[test]
     fn deferred_setup_loads_chats_from_the_pending_vault() {
         let root = tmp("ai-chat-deferred");
@@ -13045,12 +13255,155 @@ mod ui_robust_tests {
         let chats: BTreeMap<String, Vec<AiMessage>> =
             BTreeMap::from([("a.md".to_string(), vec![AiMessage::user("先读再扫")])]);
         save_ai_chats(&vault_dir, &chats).unwrap();
-        let mut s = AppState::setup_shell(app_dir, Some(vault_dir.clone()));
+        let mut s = AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone()));
         assert!(s.vault.is_none(), "the scan is deferred");
         assert_eq!(s.ai_chats_root.as_deref(), Some(vault_dir.as_path()));
+        assert!(s.ai_chats_load.is_some(), "the chat read is deferred, not inline");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.ai_chats_load.is_some() && std::time::Instant::now() < deadline {
+            s.poll_startup_work(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         assert_eq!(s.ai_chats, chats);
         assert!(s.flush_pending_vault());
         assert!(s.vault.is_some());
+        let log = fs::read_to_string(crate::log::log_path(&app_dir)).unwrap_or_default();
+        assert!(log.contains("startup: ai chats load"), "{log}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v0.6.1 startup-io：后台读回来的旧对话只补空位，不覆盖读盘期间新产生的会话，
+    // 也不会在读盘期间把不完整的 map 写回 vault。
+    #[test]
+    fn ai_chats_load_merges_under_a_conversation_created_meanwhile() {
+        let root = tmp("ai-chat-load-race");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let chats: BTreeMap<String, Vec<AiMessage>> =
+            BTreeMap::from([("a.md".to_string(), vec![AiMessage::user("磁盘上的旧对话")])]);
+        save_ai_chats(&vault_dir, &chats).unwrap();
+
+        let mut s = AppState::setup_shell(app_dir, Some(vault_dir.clone()));
+        assert!(s.ai_chats_load.is_some());
+        // User starts a conversation before the read lands.
+        s.ai_chat_key = Some("b.md".to_string());
+        s.ai.messages = vec![AiMessage::user("刚发的新消息")];
+        s.flush_ai_chat();
+        assert!(
+            !load_ai_chats(&vault_dir).contains_key("b.md"),
+            "a partial map must not be written while the read is in flight"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.ai_chats_load.is_some() && std::time::Instant::now() < deadline {
+            s.poll_startup_work(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(s.ai_chats["a.md"], vec![AiMessage::user("磁盘上的旧对话")]);
+        assert_eq!(s.ai_chats["b.md"], vec![AiMessage::user("刚发的新消息")]);
+        assert_eq!(s.ai.messages, vec![AiMessage::user("刚发的新消息")], "the new chat is not clobbered");
+        let on_disk = load_ai_chats(&vault_dir);
+        assert!(on_disk.contains_key("a.md") && on_disk.contains_key("b.md"), "{on_disk:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v0.6.1 startup-io：切换 vault 丢弃旧 vault 的后台对话读，新 vault 的对话为准。
+    #[test]
+    fn vault_switch_discards_the_old_vaults_ai_chats_load() {
+        let root = tmp("switch-ai-chats-load");
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let chats_a: BTreeMap<String, Vec<AiMessage>> =
+            BTreeMap::from([("a.md".to_string(), vec![AiMessage::user("A 的对话")])]);
+        let chats_b: BTreeMap<String, Vec<AiMessage>> =
+            BTreeMap::from([("b.md".to_string(), vec![AiMessage::user("B 的对话")])]);
+        save_ai_chats(&a, &chats_a).unwrap();
+        save_ai_chats(&b, &chats_b).unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let mut s = AppState::setup_shell(app_dir, Some(a.clone()));
+        assert!(s.ai_chats_load.is_some());
+        s.switch_vault(&b).unwrap();
+        assert!(s.ai_chats_load.is_none(), "the old read is dropped on switch");
+        assert_eq!(s.ai_chats, chats_b);
+        assert_eq!(s.ai_chats_root.as_deref(), Some(b.as_path()));
+        s.poll_startup_work(0.0);
+        s.poll_startup_work(0.1);
+        assert_eq!(s.ai_chats, chats_b, "no stale result from the old vault lands");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v0.6.1 startup-io：views.json 在安装后由后台读，poll 安装；headless setup 仍是同步的。
+    #[test]
+    fn deferred_shell_loads_views_off_thread_then_installs() {
+        let root = tmp("deferred-views");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(vault_dir.join("a.md"), "# A\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let mut store = crate::views::ViewsStore::new(&vault_dir);
+        store
+            .add(crate::views::View {
+                id: String::new(),
+                name: "热点".to_string(),
+                query: "rust".to_string(),
+                folder: None,
+                tags: None,
+            })
+            .unwrap();
+        store.save().unwrap();
+
+        // The synchronous setup reads views inline.
+        let sync = AppState::setup(app_dir.clone(), Some(vault_dir.clone()));
+        assert_eq!(sync.saved_views().len(), 1);
+        drop(sync);
+
+        let mut s = AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone()));
+        assert!(s.flush_pending_vault());
+        assert!(s.views_load.is_some(), "views read is deferred after install");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.views_load.is_some() && std::time::Instant::now() < deadline {
+            s.poll_startup_work(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(s.saved_views().len(), 1);
+        assert_eq!(s.saved_views()[0].name, "热点");
+        let log = fs::read_to_string(crate::log::log_path(&app_dir)).unwrap_or_default();
+        assert!(log.contains("startup: views load"), "{log}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // v0.6.1 startup-io：冷扫完成后快照写盘走后台队列，不再在 UI 线程 encode。
+    #[test]
+    fn cold_scan_queues_the_snapshot_write() {
+        use crate::vault_cache::CacheLoad;
+        let root = tmp("cold-scan-save");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        for i in 0..20 {
+            fs::write(vault_dir.join(format!("n{i:02}.md")), format!("# n{i}\n")).unwrap();
+        }
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        assert!(matches!(crate::vault_cache::load(&app_dir, &vault_dir), CacheLoad::Miss));
+
+        let mut s = AppState::setup_shell(app_dir.clone(), Some(vault_dir.clone()));
+        let path = s.vault_pending.clone().unwrap();
+        s.begin_vault_load(&path).unwrap();
+        while !s.step_vault_scan(usize::MAX) {}
+        assert!(s.vault.as_ref().unwrap().notes.len() == 20);
+        assert!(s.vault_cache_save.is_some(), "the cold scan queues the write");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.vault_cache_save.is_some() && std::time::Instant::now() < deadline {
+            s.poll_vault_cache_save();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(matches!(crate::vault_cache::load(&app_dir, &vault_dir), CacheLoad::Hit(_)));
         let _ = fs::remove_dir_all(&root);
     }
 
