@@ -11348,7 +11348,10 @@ mod ui_robust_tests {
         assert!(s.vault_cache_load.is_some());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while s.vault.is_none() && std::time::Instant::now() < deadline {
-            s.poll_startup_work(0.0);
+            // Poll only the cache-load task here: polling the rescan in the same tick can
+            // consume its fast result before this assertion, which is a test race, not a
+            // product bug.
+            s.poll_vault_cache_load();
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert_eq!(s.vault.as_ref().expect("installed by poll").notes.len(), 30);
