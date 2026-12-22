@@ -312,6 +312,59 @@ pub fn build(s: &AppState, k: &Kit, window_width: f32, dark: bool) -> El {
     pane
 }
 
+/// Bar shown above the editor for large notes in chunked-edit mode (v23 chunks).
+fn editor_chunk_bar(s: &AppState, chunk: &crate::state::EditorChunk, k: &Kit) -> El {
+    let c = &k.c;
+    let kb = chunk.end.saturating_sub(chunk.start) / 1024;
+    let mut bar = row()
+        .key("editor-chunk-bar")
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .px(12.0)
+        .py(4.0)
+        .fill(c.layer_02);
+    let mut prev = Button::new("上一块")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut AppState| {
+            s.editor_chunk_prev();
+        })
+        .build(k)
+        .key("editor-chunk-prev");
+    if chunk.start == 0 {
+        prev = prev.disabled(true);
+    }
+    let mut next = Button::new("下一块")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut AppState| {
+            s.editor_chunk_next();
+        })
+        .build(k)
+        .key("editor-chunk-next");
+    // Disable 「下一块」 only when the current chunk reaches the end of the draft.
+    let at_end = s
+        .active_tab()
+        .is_some_and(|t| chunk.tab_id == t.id && chunk.end >= t.draft.len());
+    if at_end {
+        next = next.disabled(true);
+    }
+    bar = bar
+        .child(prev)
+        .child(
+            text(format!(
+                "大笔记分块编辑 · 第 {}/{} 块 · 行 {}–{} / 共 {} 行 · 约 {}KB",
+                chunk.index, chunk.total, chunk.line_start, chunk.line_end, chunk.line_total, kb
+            ))
+            .font(k.ty.small)
+            .color(c.text_muted)
+            .key("editor-chunk-info"),
+        )
+        .child(next);
+    bar
+}
+
 /// Editor-only center content: the Markdown TextArea inside its own scroll area.
 fn edit_pane(s: &AppState, k: &Kit) -> El {
     let ek = editor_kit(k, s);
@@ -350,15 +403,35 @@ fn edit_pane(s: &AppState, k: &Kit) -> El {
         )
         .build(&ek)
         .key("editor");
-    col()
-        .key("editor-scroll")
+    let scroll = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .px(12.0)
-        .py(4.0)
-        .child(area)
+        .child(
+            col()
+                .key("editor-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .px(12.0)
+                .py(4.0)
+                .child(area),
+        );
+    if let Some(chunk) = s
+        .editor_chunk
+        .as_ref()
+        .filter(|c| Some(c.tab_id) == s.editor_tab)
+    {
+        return col()
+            .key("editor-chunk-pane")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(editor_chunk_bar(s, chunk, k))
+            .child(scroll);
+    }
+    scroll
 }
 
 /// Placeholder painted while a preview is deferred (v23 open-fast). For a huge note it
@@ -922,6 +995,16 @@ mod tests {
         let t0 = Instant::now();
         rt.update(|s, _| s.set_mode(EditorMode::Edit));
         let t_set_mode = t0.elapsed();
+        let chunk_desc = rt
+            .state
+            .editor_chunk
+            .as_ref()
+            .map(|c| format!("chunk={}/{} {}-{}", c.index, c.total, c.start, c.end))
+            .unwrap_or_else(|| "chunk=none".to_string());
+        assert!(
+            rt.state.editor_chunk.is_some(),
+            "a 455KB note must open in chunked edit mode, not load the whole TextArea"
+        );
         let k = rune_kit::Kit::neutral(true);
         let t0 = Instant::now();
         let el = build(&rt.state, &k, 1280.0, true);
@@ -935,7 +1018,7 @@ mod tests {
         rt.frame(0.0);
         let t_next_frame = t0.elapsed();
         eprintln!(
-            "455KB probe ({} bytes): preview first frame (deferred={deferred_render}) {t_preview_first:?}, TextEdit::new {t_new:?}, set_mode {t_set_mode:?}, view build {t_build:?}, first edit frame {t_first_frame:?}, next frame {t_next_frame:?}",
+            "455KB probe ({} bytes, {chunk_desc}): preview first frame (deferred={deferred_render}) {t_preview_first:?}, TextEdit::new {t_new:?}, set_mode {t_set_mode:?}, view build {t_build:?}, first edit frame {t_first_frame:?}, next frame {t_next_frame:?}",
             draft.len()
         );
         let _ = fs::remove_dir_all(&root);
@@ -1006,5 +1089,43 @@ mod tests {
         let fallback = editor_metrics(&k, 0.0, -1.0);
         assert_eq!(fallback.style.size, 13.0);
         assert!(fallback.style.line_height >= fallback.style.size);
+    }
+
+    // v23 chunks: a >128KB note in edit mode paints the chunk bar with nav buttons;
+    // a normal note keeps the plain editor without the bar.
+    #[test]
+    fn large_note_edit_view_renders_chunk_bar() {
+        use rune::{Env, Runtime};
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("runenote-editor-chunk-ui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let mut big = String::from("# Big\n\n");
+        while big.len() < crate::state::LARGE_EDITOR_MIN_BYTES + 8 * 1024 {
+            big.push_str("一行中文内容 abcdefghijklmnopqrstuvwxyz 0123456789\n");
+        }
+        fs::write(vault.join("big.md"), &big).unwrap();
+        fs::write(vault.join("small.md"), "# Small\n\nhi\n").unwrap();
+        let app_dir = root.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        crate::state::save_config(&app_dir, &crate::state::Config::default()).unwrap();
+        let state = AppState::setup(app_dir, Some(vault));
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| s.open_note("big.md"));
+        rt.update(|s, _| s.set_mode(EditorMode::Edit));
+        rt.frame(0.0);
+        assert!(rt.state.editor_chunk.is_some(), "large note must be chunked");
+        assert!(rt.find("editor-chunk-bar").is_some(), "chunk bar should paint");
+        assert!(rt.find("editor-chunk-prev").is_some());
+        assert!(rt.find("editor-chunk-next").is_some());
+        assert!(rt.find("editor-chunk-info").is_some());
+        rt.update(|s, _| s.open_note("small.md"));
+        rt.update(|s, _| s.set_mode(EditorMode::Edit));
+        rt.frame(0.0);
+        assert!(rt.state.editor_chunk.is_none());
+        assert!(rt.find("editor-chunk-bar").is_none(), "small note keeps the plain editor");
+        let _ = fs::remove_dir_all(&root);
     }
 }

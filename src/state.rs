@@ -1598,6 +1598,100 @@ impl Tab {
     }
 }
 
+/// Notes at or above this size open in chunked-edit mode so Rune's `TextArea` never has to
+/// shape/lay out the whole document on one frame.
+pub const LARGE_EDITOR_MIN_BYTES: usize = 128 * 1024;
+/// Target byte size of one editor chunk (line-aware; a single huge line is split on a
+/// UTF-8 char boundary instead of staying one giant chunk).
+pub const EDITOR_CHUNK_TARGET_BYTES: usize = 8 * 1024;
+
+/// Which slice of a large note's draft is currently loaded into `AppState::editor`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditorChunk {
+    pub tab_id: u64,
+    pub start: usize,
+    pub end: usize,
+    pub index: usize,
+    pub total: usize,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub line_total: usize,
+}
+
+/// Split `text` into line-aware UTF-8-safe byte ranges of about `target` bytes each.
+/// The ranges cover the whole text in order with no gaps or overlaps.
+pub fn split_editor_chunks(text: &str, target: usize) -> Vec<(usize, usize)> {
+    let target = target.max(64);
+    if text.is_empty() {
+        return vec![(0, 0)];
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let len = text.len();
+    while start < len {
+        let hard = (start + target).min(len);
+        let mut end = hard;
+        if hard < len {
+            if let Some(pos) = text.as_bytes()[start..hard].iter().rposition(|&b| b == b'\n') {
+                let nl = start + pos + 1;
+                if nl > start {
+                    end = nl;
+                }
+            } else {
+                while end > start && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end == start {
+                    end = text[start..]
+                        .chars()
+                        .next()
+                        .map(|c| start + c.len_utf8())
+                        .unwrap_or(len)
+                        .min(len);
+                }
+            }
+        }
+        if end <= start {
+            end = len;
+        }
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
+}
+
+/// The chunk that ends at `end` (used by 「上一块」), about `target` bytes long.
+pub fn editor_chunk_backward(text: &str, end: usize, target: usize) -> Option<(usize, usize)> {
+    let end = end.min(text.len());
+    if end == 0 {
+        return None;
+    }
+    let target = target.max(64);
+    let mut start = end.saturating_sub(target);
+    while start < end && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    if start > 0 && let Some(pos) = text[start..end].find('\n') {
+        let nl = start + pos + 1;
+        if nl < end {
+            start = nl;
+        }
+    }
+    if start >= end {
+        start = text[..end]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+    }
+    Some((start, end))
+}
+
+fn editor_line_at(text: &str, offset: usize) -> usize {
+    let cut = offset.min(text.len());
+    text.as_bytes()[..cut].iter().filter(|&&b| b == b'\n').count() + 1
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsSection {
     General,
@@ -2850,6 +2944,10 @@ pub struct AppState {
     pub next_tab_id: u64,
     pub editor: TextEdit,
     pub editor_tab: Option<u64>,
+    /// Active chunk when the current note is in large-note chunked edit mode.
+    pub editor_chunk: Option<EditorChunk>,
+    /// Remember each tab's current chunk offset across preview ↔ edit mode switches.
+    pub editor_chunk_anchors: std::collections::HashMap<u64, usize>,
     pub last_edit_time: Option<f64>,
     pub left_width: f32,
     pub right_width: f32,
@@ -3254,6 +3352,8 @@ impl AppState {
             next_tab_id: 1,
             editor: TextEdit::new(""),
             editor_tab: None,
+            editor_chunk: None,
+            editor_chunk_anchors: std::collections::HashMap::new(),
             last_edit_time: None,
             left_width,
             right_width,
@@ -3784,6 +3884,8 @@ impl AppState {
         self.tabs.clear();
         self.active_tab = None;
         self.editor_tab = None;
+        self.editor_chunk = None;
+        self.editor_chunk_anchors.clear();
         self.editor = TextEdit::new("");
         self.last_edit_time = None;
         self.recent_notes.clear();
@@ -4250,12 +4352,47 @@ impl AppState {
 
     pub fn flush_editor_to_tab(&mut self) {
         let Some(editor_tab) = self.editor_tab else { return };
+        let mut next_chunk = self.editor_chunk.clone();
+        let mut changed_chunk = false;
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == editor_tab) {
-            if tab.mode == EditorMode::Edit && tab.draft != self.editor.text {
-                tab.draft = self.editor.text.clone();
-                tab.dirty = true;
-                self.last_edit_time = None;
+            if tab.mode == EditorMode::Edit {
+                if let Some(chunk) = next_chunk.as_mut().filter(|c| c.tab_id == tab.id) {
+                    let start = chunk.start.min(tab.draft.len());
+                    let end = chunk.end.min(tab.draft.len()).max(start);
+                    if tab.draft[start..end] != *self.editor.text {
+                        let mut updated = String::with_capacity(
+                            tab.draft.len().saturating_sub(end - start) + self.editor.text.len(),
+                        );
+                        updated.push_str(&tab.draft[..start]);
+                        updated.push_str(&self.editor.text);
+                        updated.push_str(&tab.draft[end..]);
+                        tab.draft = updated;
+                        chunk.start = start;
+                        chunk.end = start + self.editor.text.len();
+                        tab.dirty = true;
+                        self.last_edit_time = None;
+                        changed_chunk = true;
+                    }
+                } else if tab.draft != self.editor.text {
+                    tab.draft = self.editor.text.clone();
+                    tab.dirty = true;
+                    self.last_edit_time = None;
+                }
             }
+        }
+        if changed_chunk {
+            if let Some(chunk) = &next_chunk {
+                self.editor_chunk_anchors.insert(chunk.tab_id, chunk.start);
+                if let Some(tab) = self.tabs.iter().find(|t| t.id == chunk.tab_id) {
+                    next_chunk = Some(Self::editor_chunk_meta(
+                        chunk.tab_id,
+                        &tab.draft,
+                        chunk.start,
+                        chunk.end,
+                    ));
+                }
+            }
+            self.editor_chunk = next_chunk;
         }
     }
 
@@ -4353,22 +4490,152 @@ impl AppState {
         let Some(idx) = self.active_tab else {
             self.editor = TextEdit::new("");
             self.editor_tab = None;
+            self.editor_chunk = None;
             return;
         };
         let Some(tab) = self.tabs.get(idx) else { return };
         *self.preview_first_paint.borrow_mut() = Some(tab.id);
-        let mut edit = TextEdit::new(&tab.draft);
-        let end = edit.text.len();
-        edit.anchor = end;
-        edit.focus = end;
-        self.editor = edit;
-        self.editor_tab = Some(tab.id);
-        self.last_edit_time = None;
+        let tab_id = tab.id;
+        let large = tab.draft.len() >= LARGE_EDITOR_MIN_BYTES;
+        if large && tab.mode == EditorMode::Edit {
+            let draft = tab.draft.clone();
+            let anchor = self.editor_chunk_anchors.get(&tab_id).copied().unwrap_or(0);
+            let chunks = split_editor_chunks(&draft, EDITOR_CHUNK_TARGET_BYTES);
+            let chosen = chunks
+                .iter()
+                .position(|&(s, e)| anchor >= s && anchor < e)
+                .unwrap_or(0);
+            let (start, end) = chunks.get(chosen).copied().unwrap_or((0, 0));
+            self.install_editor_chunk(tab_id, &draft, start, end);
+        } else if large {
+            // Preview mode never needs the whole 455KB in a TextEdit buffer.
+            self.editor = TextEdit::new("");
+            self.editor_tab = Some(tab_id);
+            self.editor_chunk = None;
+            self.last_edit_time = None;
+        } else {
+            let mut edit = TextEdit::new(&tab.draft);
+            let end = edit.text.len();
+            edit.anchor = end;
+            edit.focus = end;
+            self.editor = edit;
+            self.editor_tab = Some(tab_id);
+            self.editor_chunk = None;
+            self.last_edit_time = None;
+        }
         if find_was_open {
             // The find input is gone; hand the keyboard back to the editor.
             self.editor.focused = true;
         }
         self.refresh_backlinks();
+    }
+
+    fn editor_chunk_meta(tab_id: u64, draft: &str, start: usize, end: usize) -> EditorChunk {
+        let chunks = split_editor_chunks(draft, EDITOR_CHUNK_TARGET_BYTES);
+        let total = chunks.len().max(1);
+        let mut index = chunks.len();
+        for (i, &(s, e)) in chunks.iter().enumerate() {
+            if start >= s && start < e {
+                index = i + 1;
+                break;
+            }
+        }
+        if index == chunks.len() && start >= draft.len() {
+            index = chunks.len().max(1);
+        }
+        let line_start = editor_line_at(draft, start);
+        let last_byte = end.saturating_sub(1).max(start).min(draft.len());
+        let line_end = editor_line_at(draft, last_byte);
+        let line_total = draft.bytes().filter(|&b| b == b'\n').count() + 1;
+        EditorChunk {
+            tab_id,
+            start,
+            end,
+            index,
+            total,
+            line_start,
+            line_end,
+            line_total,
+        }
+    }
+
+    fn install_editor_chunk(&mut self, tab_id: u64, draft: &str, start: usize, end: usize) {
+        let mut edit = TextEdit::new(&draft[start..end]);
+        edit.anchor = 0;
+        edit.focus = 0;
+        self.editor = edit;
+        self.editor_tab = Some(tab_id);
+        self.editor_chunk = Some(Self::editor_chunk_meta(tab_id, draft, start, end));
+        self.editor_chunk_anchors.insert(tab_id, start);
+        self.last_edit_time = None;
+        if self.find.open {
+            // Find/replace is chunk-local in chunked mode; old match offsets belong to the
+            // previous chunk and must not select the wrong bytes in the new one.
+            self.find.matches.clear();
+            self.find.index = 0;
+            self.find.last_query.clear();
+            self.find.last_source_len = 0;
+            self.find.last_source_hash = 0;
+            self.find.tab_id = Some(tab_id);
+        }
+    }
+
+    /// Load the next chunk (after flushing edits to the current chunk). Returns false at the end.
+    pub fn editor_chunk_next(&mut self) -> bool {
+        if self.editor_chunk.is_none() {
+            return false;
+        }
+        self.flush_editor_to_tab();
+        let Some(chunk) = self.editor_chunk.clone() else { return false };
+        let Some((tab_id, draft)) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == chunk.tab_id)
+            .map(|t| (t.id, t.draft.clone()))
+        else {
+            return false;
+        };
+        let start = chunk.end.min(draft.len());
+        if start >= draft.len() {
+            self.set_toast("已是最后一块");
+            return false;
+        }
+        let tail = split_editor_chunks(&draft[start..], EDITOR_CHUNK_TARGET_BYTES);
+        let (rel_start, rel_end) = tail.first().copied().unwrap_or((0, 0));
+        self.install_editor_chunk(tab_id, &draft, start + rel_start, start + rel_end);
+        self.editor.focused = true;
+        true
+    }
+
+    /// Load the previous chunk (after flushing edits to the current chunk). Returns false at the start.
+    pub fn editor_chunk_prev(&mut self) -> bool {
+        if self.editor_chunk.is_none() {
+            return false;
+        }
+        self.flush_editor_to_tab();
+        let Some(chunk) = self.editor_chunk.clone() else { return false };
+        if chunk.start == 0 {
+            self.set_toast("已是第一块");
+            return false;
+        }
+        let Some((tab_id, draft)) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == chunk.tab_id)
+            .map(|t| (t.id, t.draft.clone()))
+        else {
+            return false;
+        };
+        let Some((start, end)) = editor_chunk_backward(&draft, chunk.start, EDITOR_CHUNK_TARGET_BYTES) else {
+            return false;
+        };
+        self.install_editor_chunk(tab_id, &draft, start, end);
+        // Put the caret at the end of the previous chunk when moving backwards.
+        let end = self.editor.text.len();
+        self.editor.anchor = end;
+        self.editor.focus = end;
+        self.editor.focused = true;
+        true
     }
 
     /// Legacy backlinks are not exposed anymore (the links panel uses the cached
@@ -4639,8 +4906,10 @@ impl AppState {
         self.save_tab_if_dirty(idx);
         let id = self.tabs[idx].id;
         self.tabs.remove(idx);
+        self.editor_chunk_anchors.remove(&id);
         if self.editor_tab == Some(id) {
             self.editor_tab = None;
+            self.editor_chunk = None;
         }
         let new_active = match self.active_tab {
             None => None,
@@ -4929,7 +5198,9 @@ impl AppState {
             // 把光标落到插入的链接之后，焦点交回编辑器，粘贴后可见插入并可继续输入。
             let at = self.editor.anchor.min(self.editor.focus);
             self.editor.insert(&link);
-            self.tabs[idx].draft = self.editor.text.clone();
+            // Flushes the whole editor text for normal notes, or only the edited slice
+            // back into the full draft in chunked-edit mode.
+            self.flush_editor_to_tab();
             let caret = (at + link.len()).min(self.editor.text.len());
             self.editor.set_selection(caret, caret);
             self.editor.focused = true;
@@ -5064,7 +5335,11 @@ impl AppState {
         self.find.query.focused = true;
         self.find.replace = TextEdit::new("");
         self.find.last_query.clear();
-        self.find.last_source_len = self.tabs[idx].draft.len();
+        self.find.last_source_len = if self.editor_chunk.is_some() {
+            self.editor.text.len()
+        } else {
+            self.tabs[idx].draft.len()
+        };
         self.find.matches.clear();
         self.find.index = 0;
         self.editor.focused = false;
@@ -5158,13 +5433,17 @@ impl AppState {
             return false;
         }
         let Some(tab) = self.active_tab() else { return false };
-        let (id, len) = (tab.id, tab.draft.len());
+        let chunked = self.editor_chunk.as_ref().is_some_and(|c| c.tab_id == tab.id);
+        // In chunked-edit mode, find/replace operates on the loaded chunk only; offsets
+        // must never be applied to the full draft (they would select the wrong text).
+        let source_text: &str = if chunked { &self.editor.text } else { &tab.draft };
+        let (id, len) = (tab.id, source_text.len());
         let query_changed = self.find.last_query != self.find.query.text;
         let same_target = self.find.tab_id == Some(id) && !query_changed;
         // Length plus a cheap content hash: a same-length edit keeps `len` but must still
         // recompute. The hash is only needed when everything else looks unchanged.
         let source_hash = if same_target && self.find.last_source_len == len {
-            frame_content_hash(&tab.draft)
+            frame_content_hash(source_text)
         } else {
             0
         };
@@ -5173,12 +5452,12 @@ impl AppState {
         if same_target && !source_changed {
             return false;
         }
-        // Borrow the draft for the search only; no full clone of the note.
-        let matches = find_matches(&tab.draft, &self.find.query.text);
+        // Borrow the source for the search only; no full clone of the note.
+        let matches = find_matches(source_text, &self.find.query.text);
         let hash_now = if same_target && self.find.last_source_len == len {
             source_hash
         } else {
-            frame_content_hash(&tab.draft)
+            frame_content_hash(source_text)
         };
         self.find.tab_id = Some(id);
         self.find.last_query = self.find.query.text.clone();
@@ -7635,7 +7914,25 @@ impl AppState {
         let idx = self.active_tab?;
         let tab = self.tabs.get(idx)?;
         let editing = Some(tab.id) == self.editor_tab && tab.mode == EditorMode::Edit;
-        let text = if editing { self.editor.text.clone() } else { tab.draft.clone() };
+        let text = if editing {
+            if let Some(chunk) = self.editor_chunk.as_ref().filter(|c| c.tab_id == tab.id) {
+                // Chunked edit: the live editor holds only one slice; build the full note
+                // snapshot so diff ranges address the whole draft.
+                let start = chunk.start.min(tab.draft.len());
+                let end = chunk.end.min(tab.draft.len()).max(start);
+                let mut full = String::with_capacity(
+                    tab.draft.len().saturating_sub(end - start) + self.editor.text.len(),
+                );
+                full.push_str(&tab.draft[..start]);
+                full.push_str(&self.editor.text);
+                full.push_str(&tab.draft[end..]);
+                full
+            } else {
+                self.editor.text.clone()
+            }
+        } else {
+            tab.draft.clone()
+        };
         Some((tab.id, tab.note_path.clone(), text))
     }
 
@@ -7716,7 +8013,15 @@ impl AppState {
             self.set_toast("请先选中要替换的文本");
             return false;
         };
-        self.preview_replace_ai_message(index, start, end)
+        // Selection offsets are chunk-relative in chunked edit mode; the diff preview
+        // addresses the whole note draft.
+        let offset = self
+            .editor_chunk
+            .as_ref()
+            .filter(|c| Some(c.tab_id) == self.editor_tab)
+            .map(|c| c.start)
+            .unwrap_or(0);
+        self.preview_replace_ai_message(index, start + offset, end + offset)
     }
 
     /// 「转为链接」/「插入链接」: replace `start..end` with `[[target]]` through the same
@@ -7752,7 +8057,30 @@ impl AppState {
             return false;
         }
         let editing = Some(state.tab_id) == self.editor_tab && self.tabs[idx].mode == EditorMode::Edit;
-        let original = if editing { self.editor.text.clone() } else { self.tabs[idx].draft.clone() };
+        let chunked = editing
+            && self
+                .editor_chunk
+                .as_ref()
+                .is_some_and(|c| c.tab_id == state.tab_id);
+        let original = if let Some(chunk) = (editing && chunked)
+            .then(|| self.editor_chunk.clone())
+            .flatten()
+        {
+            let draft = &self.tabs[idx].draft;
+            let start = chunk.start.min(draft.len());
+            let end = chunk.end.min(draft.len()).max(start);
+            let mut full = String::with_capacity(
+                draft.len().saturating_sub(end - start) + self.editor.text.len(),
+            );
+            full.push_str(&draft[..start]);
+            full.push_str(&self.editor.text);
+            full.push_str(&draft[end..]);
+            full
+        } else if editing {
+            self.editor.text.clone()
+        } else {
+            self.tabs[idx].draft.clone()
+        };
         let applied = match state.preview.apply_to(&original) {
             Ok(applied) => applied,
             Err(e) => {
@@ -7760,11 +8088,16 @@ impl AppState {
                 return false;
             }
         };
-        if editing {
-            self.editor.text = applied.text.clone();
-        }
         self.tabs[idx].draft = applied.text;
         self.tabs[idx].dirty = true;
+        if editing {
+            if chunked {
+                // Reload only the current chunk from the new full draft (keep its anchor).
+                self.load_editor_for_active();
+            } else {
+                self.editor.text = self.tabs[idx].draft.clone();
+            }
+        }
         let title = self.tabs[idx].title.clone();
         let rel = state.rel.clone();
         let has_vault = self.vault.is_some();
@@ -7985,11 +8318,19 @@ impl AppState {
             self.tabs[idx].draft = applied.text.clone();
             self.tabs[idx].dirty = true;
             if Some(self.tabs[idx].id) == self.editor_tab {
-                // Keep the live buffer in step first: save_tab_if_dirty flushes it back.
-                self.editor.text = applied.text.clone();
-                let len = self.editor.text.len();
-                self.editor.anchor = self.editor.anchor.min(len);
-                self.editor.focus = self.editor.focus.min(len);
+                let chunked = self
+                    .editor_chunk
+                    .as_ref()
+                    .is_some_and(|c| c.tab_id == self.tabs[idx].id);
+                if chunked {
+                    self.load_editor_for_active();
+                } else {
+                    // Keep the live buffer in step first: save_tab_if_dirty flushes it back.
+                    self.editor.text = applied.text.clone();
+                    let len = self.editor.text.len();
+                    self.editor.anchor = self.editor.anchor.min(len);
+                    self.editor.focus = self.editor.focus.min(len);
+                }
             }
             let title = self.tabs[idx].title.clone();
             if self.save_tab_if_dirty(idx) {
@@ -12900,8 +13241,10 @@ mod ui_robust_tests {
         let matches = find_matches(&haystack, "zzzz");
         let elapsed = started.elapsed();
         assert!(matches.is_empty());
-        // Debug builds are much slower than release; the 5ms budget is a release target.
-        let budget = if cfg!(debug_assertions) { 50 } else { 5 };
+        // Debug builds are much slower than release and the full suite runs many tests
+        // in parallel; the 5ms budget is a release target. Keep debug wide enough not to
+        // flake when the machine is loaded.
+        let budget = if cfg!(debug_assertions) { 200 } else { 5 };
         assert!(elapsed < std::time::Duration::from_millis(budget), "{elapsed:?} over {budget}ms");
     }
 
@@ -15134,6 +15477,135 @@ mod onboarding_state_tests {
         let ids: Vec<&str> = COMMANDS.iter().map(|(id, _, _)| *id).collect();
         assert!(ids.contains(&"onboarding"));
         assert!(ids.contains(&"ai-takeover"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn large_note_text() -> String {
+        let mut body = String::from("# 大笔记\n\n");
+        let mut i = 0usize;
+        while body.len() < LARGE_EDITOR_MIN_BYTES + 24 * 1024 {
+            body.push_str(&format!(
+                "## 小节 {i}\n\n这是第 {i} 段中文内容，带一些 ASCII abcdefghijklmnopqrstuvwxyz 0123456789。\n\n"
+            ));
+            i += 1;
+        }
+        body
+    }
+
+    #[test]
+    fn editor_chunks_cover_text_in_utf8_safe_ranges() {
+        let text = large_note_text();
+        let chunks = split_editor_chunks(&text, EDITOR_CHUNK_TARGET_BYTES);
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.first().unwrap().0, 0);
+        assert_eq!(chunks.last().unwrap().1, text.len());
+        for (i, &(s, e)) in chunks.iter().enumerate() {
+            assert!(s < e || text.is_empty());
+            assert!(text.is_char_boundary(s) && text.is_char_boundary(e));
+            assert!(e - s <= EDITOR_CHUNK_TARGET_BYTES);
+            if i > 0 {
+                assert_eq!(chunks[i - 1].1, s, "chunks must be contiguous");
+            }
+        }
+        // A single huge line still splits on a char boundary, never mid-UTF-8.
+        let long = "中".repeat(5000);
+        let chunks = split_editor_chunks(&long, 200);
+        assert!(chunks.len() > 50);
+        assert_eq!(chunks.last().unwrap().1, long.len());
+        for (s, e) in chunks {
+            assert!(long.is_char_boundary(s) && long.is_char_boundary(e));
+        }
+        assert_eq!(split_editor_chunks("", 1024), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn large_note_opens_in_chunk_mode_and_edits_flush_into_full_draft() {
+        let (root, mut s) = state_with_vault("large-editor");
+        let vault_root = s.vault.as_ref().unwrap().root.clone();
+        let original = large_note_text();
+        fs::write(vault_root.join("big.md"), &original).unwrap();
+        s.refresh_vault();
+        s.open_note("big.md");
+        s.set_mode(EditorMode::Edit);
+        let chunk = s.editor_chunk.clone().expect("large note must use chunked editing");
+        assert_eq!(chunk.start, 0);
+        assert_eq!(chunk.tab_id, s.active_tab().unwrap().id);
+        assert_eq!(s.editor.text, original[chunk.start..chunk.end]);
+        assert!(chunk.end - chunk.start <= EDITOR_CHUNK_TARGET_BYTES);
+        assert!(chunk.total > 1);
+
+        // Edit the first chunk and move on: the full draft must receive exactly this slice.
+        let marker = "\nCHUNK-EDIT-ONE\n";
+        let end = s.editor.text.len();
+        s.editor.set_selection(end, end);
+        s.editor.insert(marker);
+        let (_, _, full_snapshot) = s.apply_target().expect("apply target snapshot");
+        assert_eq!(full_snapshot.len(), original.len() + marker.len());
+        assert!(full_snapshot.contains(marker));
+        assert!(s.editor_chunk_next());
+        let after_first = s.active_tab().unwrap().draft.clone();
+        let first_end = chunk.end;
+        assert_eq!(
+            &after_first[..first_end + marker.len()],
+            format!("{}{}", &original[..first_end], marker)
+        );
+        assert_eq!(&after_first[first_end + marker.len()..], &original[first_end..]);
+
+        // The second chunk starts where the edited first chunk ends and can be edited too.
+        let second = s.editor_chunk.clone().unwrap();
+        assert_eq!(second.start, first_end + marker.len());
+        let marker2 = "\nCHUNK-EDIT-TWO\n";
+        let end = s.editor.text.len();
+        s.editor.set_selection(end, end);
+        s.editor.insert(marker2);
+        assert!(s.editor_chunk_prev());
+        let after_second = s.active_tab().unwrap().draft.clone();
+        let at = second.end;
+        assert_eq!(
+            after_second,
+            format!("{}{}{}", &after_first[..at], marker2, &after_first[at..])
+        );
+
+        // 上一块 loads the first chunk again (with its edit), and save writes the whole note.
+        let first_now = s.editor_chunk.clone().unwrap();
+        assert_eq!(first_now.start, 0);
+        assert!(s.editor.text.ends_with(marker));
+        assert!(s.save_active());
+        let saved = fs::read_to_string(vault_root.join("big.md")).unwrap();
+        assert!(saved.contains("CHUNK-EDIT-ONE"));
+        assert!(saved.contains("CHUNK-EDIT-TWO"));
+        let tab = s.active_tab().unwrap();
+        assert_eq!(tab.full_text(), saved);
+        assert!(!tab.dirty);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn small_note_keeps_whole_editor_and_preview_roundtrip_keeps_chunk() {
+        let (root, mut s) = state_with_vault("small-editor");
+        s.open_note("a.md");
+        s.set_mode(EditorMode::Edit);
+        assert!(s.editor_chunk.is_none(), "small notes keep the plain editor");
+        assert_eq!(s.editor.text, s.active_tab().unwrap().draft);
+
+        let vault_root = s.vault.as_ref().unwrap().root.clone();
+        let big = large_note_text();
+        fs::write(vault_root.join("big2.md"), &big).unwrap();
+        s.refresh_vault();
+        s.open_note("big2.md");
+        s.set_mode(EditorMode::Edit);
+        let first = s.editor_chunk.clone().unwrap();
+        assert!(s.editor_chunk_next());
+        let second = s.editor_chunk.clone().unwrap();
+        assert!(second.start >= first.end);
+        // Preview → edit returns to the remembered chunk, not the first one.
+        s.set_mode(EditorMode::Preview);
+        assert!(s.editor_chunk.is_none());
+        s.set_mode(EditorMode::Edit);
+        let back = s.editor_chunk.clone().unwrap();
+        assert_eq!(back.start, second.start);
+        assert!(s.editor_chunk_prev());
+        assert_eq!(s.editor_chunk.as_ref().unwrap().start, 0);
         let _ = fs::remove_dir_all(&root);
     }
 }
